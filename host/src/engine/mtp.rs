@@ -23,7 +23,7 @@
 
 use std::time::Instant;
 
-use crate::engine::loaded::Sequence;
+use crate::engine::loaded::{DraftReport, Sequence};
 use crate::engine::speculate::{Round, SpecError};
 use crate::load::LoadError;
 
@@ -126,4 +126,115 @@ pub fn run_round(
     }
     assert_eq!(outcome.emitted.len(), stood + 1);
     Ok(outcome)
+}
+
+/// One speculative round driven by the MTP draft module: the draft chain, the
+/// `k + 1`-row verify, and the accept rule, in the order the module's own
+/// arithmetic allows.
+///
+/// **The chain runs one position behind the verify.** The checkpoint's draft
+/// pairs `(h_t, a_t) -> a_{t+1}` — the target's pre-final-mixer hidden and the
+/// token at the same position — so a round starts from the last *accepted*
+/// position: step 1 is `MTP(h_m, a_m)`, which predicts the `pending` token the
+/// round already holds and leaves the module's own hidden as the next step's
+/// `h`; steps 2..k+1 chain that hidden with the token before each to propose
+/// `k` drafts. The drafts then enter [`run_round`]'s `[pending, drafts..]`
+/// verify unchanged.
+///
+/// `draft_k` is `INFERNO_MTP_K` (1..=4): the model was opened with that row
+/// bound, so the verify's row count and the draft count agree by construction.
+#[derive(Debug, Clone, Default)]
+pub struct MtpRound {
+    /// The ids the round emitted, in order (`drafted + 1` of them).
+    pub emitted: Vec<u32>,
+    /// The `k` drafts the module proposed, in order.
+    pub drafts: Vec<u32>,
+    /// The id the module's first chained step predicted for `pending`: the
+    /// token the round already holds. Counted, never emitted.
+    pub predicted_pending: u32,
+    /// The verify half's own record (row ids, walls, rollback).
+    pub verify: RoundOutcome,
+    /// Wall of each draft step's module pass (tail rank's; zero on a peer) and
+    /// of each band rendezvous, in nanoseconds: `k + 1` entries each.
+    pub draft_ns: Vec<u64>,
+    pub band_ns: Vec<u64>,
+    /// The last accepted position's hidden row in `state.hyper` and the token
+    /// at that position: the next round's seed.
+    pub last_row: u32,
+    pub last_token: u32,
+}
+
+/// Runs one MTP round: `k + 1` draft steps from the seeded position, then
+/// [`run_round`] over `[pending, drafts..]`.
+///
+/// `last_row` and `last_token` are the target's hidden row and the token
+/// at the last accepted position, and `last_position` is that position: the
+/// draft KV cursor is set there and the chain writes `k + 1` rows from it.
+pub fn run_mtp_round(
+    sequence: &mut Sequence<'_>,
+    pending: u32,
+    last_row: u32,
+    last_token: u32,
+    last_position: u32,
+    k: usize,
+) -> Result<MtpRound, RoundError> {
+    assert!((1..=4).contains(&k), "a round drafts 1..=4 ids");
+    sequence.seed_draft(last_row, last_position)?;
+    let mut draft_ns = Vec::with_capacity(k + 1);
+    let mut band_ns = Vec::with_capacity(k + 1);
+    let mut drafts = Vec::with_capacity(k);
+    let mut predicted_pending = 0u32;
+    let mut token = last_token;
+    for index in 0..=k {
+        let (id, report): (u32, DraftReport) = sequence.draft_step(token)?;
+        draft_ns.push(report.draft_ns);
+        band_ns.push(report.band_ns);
+        if index == 0 {
+            // `MTP(h_m, a_m)` predicts the token after the last accepted one:
+            // the `pending` this round already holds.
+            predicted_pending = id;
+            token = pending;
+        } else {
+            drafts.push(id);
+            token = id;
+        }
+    }
+    let verify = run_round(sequence, pending, &drafts)?;
+    let stood = usize::try_from(verify.drafted).expect("a drafted count");
+    let mut rows = Vec::with_capacity(k + 1);
+    rows.push(pending);
+    rows.extend_from_slice(&drafts);
+    Ok(MtpRound {
+        emitted: verify.emitted.clone(),
+        drafts,
+        predicted_pending,
+        last_row: u32::try_from(stood).expect("a hidden row"),
+        last_token: rows[stood],
+        verify,
+        draft_ns,
+        band_ns,
+    })
+}
+
+/// Fills the draft module's own KV over the prompt, teacher-forced: position
+/// `i` is `MTP(h_i, prompt[i])`, the pair the checkpoint's draft reads
+/// (`tools/mtp/mtp_acceptance.py` runs the same chain before its counted
+/// positions). Returns the draft's greedy id at every prompt position.
+///
+/// This is the draft half of a prefill: the module is not part of the target's
+/// prefill, so its KV cache starts empty and is filled one position at a time.
+/// The cost is reported with every measurement (`P` draft steps).
+pub fn draft_prefill(
+    sequence: &mut Sequence<'_>,
+    prompt: &[u32],
+) -> Result<Vec<u32>, RoundError> {
+    assert!(!prompt.is_empty(), "a prompt has tokens");
+    let mut ids = Vec::with_capacity(prompt.len());
+    for (index, token) in prompt.iter().enumerate() {
+        let position = u32::try_from(index).expect("a prompt position");
+        sequence.seed_draft(position, position)?;
+        let (id, _) = sequence.draft_step(*token)?;
+        ids.push(id);
+    }
+    Ok(ids)
 }

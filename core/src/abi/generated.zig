@@ -778,6 +778,22 @@ pub fn verify() void {
     assert(@offsetOf(loaded.SequenceVerifyReport, "fetch_overlapped_ns") == 96);
     assert(fieldIs(loaded.SequenceVerifyReport, "fetch_overlapped_ns", "u64"));
 
+    // loaded.SequenceDraftReport: 40 bytes, align 8.
+    assert(@sizeOf(loaded.SequenceDraftReport) == 40);
+    assert(@alignOf(loaded.SequenceDraftReport) == 8);
+    assert(@offsetOf(loaded.SequenceDraftReport, "elapsed_ns") == 0);
+    assert(fieldIs(loaded.SequenceDraftReport, "elapsed_ns", "u64"));
+    assert(@offsetOf(loaded.SequenceDraftReport, "draft_ns") == 8);
+    assert(fieldIs(loaded.SequenceDraftReport, "draft_ns", "u64"));
+    assert(@offsetOf(loaded.SequenceDraftReport, "band_ns") == 16);
+    assert(fieldIs(loaded.SequenceDraftReport, "band_ns", "u64"));
+    assert(@offsetOf(loaded.SequenceDraftReport, "next_token") == 24);
+    assert(fieldIs(loaded.SequenceDraftReport, "next_token", "u32"));
+    assert(@offsetOf(loaded.SequenceDraftReport, "position") == 28);
+    assert(fieldIs(loaded.SequenceDraftReport, "position", "u32"));
+    assert(@offsetOf(loaded.SequenceDraftReport, "next_position") == 32);
+    assert(fieldIs(loaded.SequenceDraftReport, "next_position", "u32"));
+
     // loaded.Sequence: 8 bytes, align 4.
     assert(@sizeOf(loaded.Sequence) == 8);
     assert(@alignOf(loaded.Sequence) == 4);
@@ -1022,6 +1038,23 @@ pub fn verify() void {
     assert(paramIs(loaded.inferno_model_sequence_verify_loaded, 2, "u32"));
     assert(paramIs(loaded.inferno_model_sequence_verify_loaded, 3, "?[*]u32"));
     assert(paramIs(loaded.inferno_model_sequence_verify_loaded, 4, "?*model.loaded.SequenceVerifyReport"));
+
+    // loaded.inferno_model_sequence_draft_seed_loaded: 3 parameters, i32.
+    assert(isC(loaded.inferno_model_sequence_draft_seed_loaded));
+    assert(arity(loaded.inferno_model_sequence_draft_seed_loaded) == 3);
+    assert(returns(loaded.inferno_model_sequence_draft_seed_loaded, i32));
+    assert(paramIs(loaded.inferno_model_sequence_draft_seed_loaded, 0, "?*model.loaded.Sequence"));
+    assert(paramIs(loaded.inferno_model_sequence_draft_seed_loaded, 1, "u32"));
+    assert(paramIs(loaded.inferno_model_sequence_draft_seed_loaded, 2, "u32"));
+
+    // loaded.inferno_model_sequence_draft_loaded: 4 parameters, i32.
+    assert(isC(loaded.inferno_model_sequence_draft_loaded));
+    assert(arity(loaded.inferno_model_sequence_draft_loaded) == 4);
+    assert(returns(loaded.inferno_model_sequence_draft_loaded, i32));
+    assert(paramIs(loaded.inferno_model_sequence_draft_loaded, 0, "?*model.loaded.Sequence"));
+    assert(paramIs(loaded.inferno_model_sequence_draft_loaded, 1, "u32"));
+    assert(paramIs(loaded.inferno_model_sequence_draft_loaded, 2, "?*u32"));
+    assert(paramIs(loaded.inferno_model_sequence_draft_loaded, 3, "?*model.loaded.SequenceDraftReport"));
 
     // loaded.inferno_model_sequence_snapshot_loaded: 1 parameter, i32.
     assert(isC(loaded.inferno_model_sequence_snapshot_loaded));

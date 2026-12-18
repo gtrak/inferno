@@ -98,8 +98,13 @@ const dynamic_shared_bytes_max: u32 = 99 * 1024;
 /// `hc_count * hidden_size` = 10240, and nothing else in the model is wider.
 const norm_columns_max: u32 = 16384;
 
-/// Largest group the norm kernels handle: one 2560-dim hidden vector.
-const norm_group_max: u32 = 8192;
+/// Largest group the norm kernels handle. The decoder stack's widest is one
+/// 2560-dim head (`ew_rmsnorm_grouped` over `columns = 24 * 256`); the MTP
+/// draft module's `pre_fc_norm_hidden` is **one group over the whole 10,240
+/// multi-stream** (`hc_count * hidden`), so the cap is the column cap: the
+/// block's loop strides `group` by the block's threads and its reduction is
+/// over the threads, so no group length is special to the kernel.
+const norm_group_max: u32 = norm_columns_max;
 
 /// Largest `hc_lowrank` the hyper-connection block is compiled for.
 const hyper_lowrank_max: u32 = 1024;

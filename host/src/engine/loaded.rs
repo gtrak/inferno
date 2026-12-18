@@ -162,7 +162,41 @@ pub struct VerifyReport {
     pub fetch_overlapped_ns: u64,
 }
 
+/// What one **draft** step did. One draft step is a collective command: the
+/// rank that holds the module (the tail of a layer split) runs the module's
+/// arithmetic, then every rank runs the banded head's rendezvous over its
+/// sample row, and only the reduced id crosses to the host. The mirror of
+/// `SequenceDraftReport` in `core/src/model/loaded.zig`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DraftReport {
+    /// Wall time of this rank's whole draft step: module (tail only) + band.
+    pub elapsed_ns: u64,
+    /// The tail's module pass; zero on a rank that holds no module.
+    pub draft_ns: u64,
+    /// The band rendezvous: the sample row pulled to every rank, four band
+    /// argmaxes and the reduce.
+    pub band_ns: u64,
+    /// The reduced greedy id of the draft's sample row, the same on every rank.
+    pub next_token: u32,
+    /// The draft KV row this step wrote.
+    pub position: u32,
+    /// `position + 1`: the next draft step's row.
+    pub next_position: u32,
+}
+
 unsafe extern "C" {
+    fn inferno_model_sequence_draft_seed_loaded(
+        sequence: *mut inferno_loaded_sequence,
+        hidden_row: u32,
+        draft_position: u32,
+    ) -> i32;
+    fn inferno_model_sequence_draft_loaded(
+        sequence: *mut inferno_loaded_sequence,
+        token: u32,
+        out_token: *mut u32,
+        report: *mut DraftReport,
+    ) -> i32;
     fn inferno_model_sequence_verify_loaded(
         sequence: *mut inferno_loaded_sequence,
         ids: *const u32,
@@ -346,6 +380,35 @@ impl Sequence<'_> {
         })?;
         self.position = report.next_position;
         Ok((rows, report))
+    }
+
+    /// Points the draft module at row `hidden_row` of this rank's
+    /// `state.hyper` from the last forward and puts its KV cursor one row
+    /// before the sequence's position. Only the rank that holds the module
+    /// acts; the call is a no-op on the others.
+    pub fn seed_draft(
+        &mut self,
+        hidden_row: u32,
+        draft_position: u32,
+    ) -> Result<(), LoadError> {
+        check(unsafe {
+            inferno_model_sequence_draft_seed_loaded(self.raw, hidden_row, draft_position)
+        })?;
+        Ok(())
+    }
+
+    /// One MTP draft step: the module's arithmetic on the tail and the
+    /// four-rank band rendezvous over its sample row. Every rank calls it with
+    /// the same `token` and every rank receives the same reduced id.
+    pub fn draft_step(&mut self, token: u32) -> Result<(u32, DraftReport), LoadError> {
+        let mut id = 0u32;
+        let mut report = DraftReport::default();
+        // SAFETY: the handle is live (`&mut self`) and the core writes the id
+        // and the report through the pointers it is handed.
+        check(unsafe {
+            inferno_model_sequence_draft_loaded(self.raw, token, &mut id, &mut report)
+        })?;
+        Ok((id, report))
     }
 
     /// Captures a restore point for this sequence: its recurrent state and its
