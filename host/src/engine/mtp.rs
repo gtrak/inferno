@@ -67,15 +67,16 @@ pub enum RoundError {
     /// The accept rule refused the round's shape.
     #[error("the accept rule: {0}")]
     Accept(#[from] SpecError),
-    /// A re-appended row argmaxed to something the verify had already reported:
-    /// the two forwards disagree, which is a finding and not a tolerance.
-    #[error("a re-appended row argmaxed to {replayed}, the verify reported {verified}")]
-    ReplayDisagreement {
-        /// The id the re-append produced.
-        replayed: u32,
-        /// The id the verify produced for the same position.
-        verified: u32,
-    },
+    /// An MTP round was chosen with no seed row: the last accepted position's
+    /// hidden row is not known (a chunked prefill before any verify row, or a
+    /// caller that did not seed one). Refused by name rather than seeded at a
+    /// row the last forward did not write.
+    #[error(
+        "the MTP drafter needs the last accepted position's hidden row, and no seed is known: \
+         a chunked prefill leaves state.hyper holding only the last chunk's rows, which the ABI \
+         does not report (run a suffix or plain step first, or pin INFERNO_CHUNK_TOKENS)"
+    )]
+    MtpSeedUnavailable,
 }
 
 /// Runs one round: verify `[pending, drafts]`, accept the longest agreeing

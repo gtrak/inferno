@@ -8,6 +8,12 @@ existing `engine::mtp::run_round` over `[pending, drafts..]` and
 **Default is off.** `INFERNO_SUFFIX_DRAFT` unset/0 (and `INFERNO_MTP_K` unset/0) is the
 shipped decode loop: the core's plan, state and forwards are `33d33bd`'s, byte for byte.
 
+> **Superseded in part — see §8 (W9-SUFFIX2, 2026-12-18, base `308fbcd`).** W9-ROWBOUND raised
+> `mtp_k_max` to 8 (a nine-row decode form) and MTP-3 made a rejection free, so the k=8
+> round the brief asked for now exists and is measured end to end. §1–§7 are the record of
+> the `33d33bd` tree; §8 is the merged tree's numbers and supersedes the "k=8 needs a core
+> change" item (§7.3) and the 19.6 ms marginal-row reading (§4).
+
 **Verdict in one paragraph.** The drafter is built, wired as a drafter option over the
 unchanged verify path, and gated: the assisted greedy stream is the unassisted stream id
 for id (device-free property test + 4-rank runs), the default-off digest
@@ -307,3 +313,216 @@ rounds would pay a refill.
 `matched` (how much context repeated) and the offline evaluator turns any recorded stream
 into a paired `(k, min_match) → (accept, ids/round)` table with no device, so a k policy
 can be fitted before any arm is run.
+
+---
+
+# W9-SUFFIX2 — the k=8 measurement on the merged tree (2026-12-18)
+
+Lane W9-SUFFIX2, slot-15, base `308fbcd` (W9-SUFFIX merged at `bde49cf`, then the ledger;
+`308fbcd` carries W9-ROWBOUND `mtp_k_max` 4 → 8 / verify rows 5 → 9, MTP-3's reject-free
+rollback + adaptive depth + step-0 band skip, W9-ROW's marginal row, SRV-5's prefix cache).
+Pure Rust, no kernel or Zig change. Defaults unchanged: `INFERNO_SUFFIX_DRAFT` unset/0 is
+the shipped loop.
+
+**Verdict in one paragraph.** The k=8 round is now legal and works: on the structured
+tool-calling prompt it emits **5.09 ids a round at 94.4 % draft accept** (68/72 drafts in the
+measured burst) — exactly the offline prediction (5.05 ids a round), and the
+reject-free rollback takes a rejection from 28.5 ms to **0.14 ms**. It still does **not**
+pay more than k=4 on that prompt: **k=8 31.6–34.0 tok/s against plain 29.3–29.4 (1.07–1.16×),
+k=4 35.4 (1.20×), auto (suffix 8 → MTP 2) 33.7 (1.15×)**. On prompt A's periodic output k=8
+is the best arm measured on this box: **74.9–86.4 tok/s against plain 18.4–34.7 (2.2–4.7×)**,
+8.86 ids a round, α̂ 1.000 at every index, 0 refills. On prompt B the suffix drafter finds 1
+match in 64 rounds and `auto` reduces to MTP k=2 (20.9–24.3 against plain 11.5–23.6). The
+reason k=8 does not reach 2× on the structured prompt is measured and is **the 9-row
+verify's wall, not the accept**: 194–215 ms for 9 rows against 119 ms for 5 and 32.5 ms for
+1 (a marginal row of **21.3 ms** on that prompt), while the same 9 rows on prompt A in the
+gate regime cost **70.8 ms** (6.3 ms a marginal row over 2 rows). k=8 pays where a 9-row
+window fits the pool; on the structured prompt's route set it does not.
+
+## 1. What changed in the lane for this revival (commits on slot-15)
+
+| commit | what |
+|---|---|
+| `a5cf0c2` | **`MAX_DRAFTS` is `MTP_K_MAX` (8), one spelling.** `drafter.rs` still carried its own `MAX_DRAFTS = 4`, so a k=8 suffix round was refused by the *portfolio's* assert while the core admitted it. **`INFERNO_MTP_DRAFT`** is the depth the MTP fallback proposes (default `INFERNO_MTP_K`, refused above it): with `INFERNO_MTP_K=8` for the row bound, `auto`'s MTP fallback still drafts at the measured prose optimum (k=2), not eight. Registered in `config.rs`'s foreign variables. |
+| `4762242` | **The MTP seed is `Option<MtpSeed>`.** A chunked prefill leaves `state.hyper` holding only the last chunk's rows, which the Rust ABI does not report, so `run_drafted_round` takes `&mut Option<MtpSeed>`: a suffix or plain round's verify rows are known and set it, so **`auto` runs on the 1,617-token prompt at chunk 1,024 with no chunk pin**; an MTP round chosen while the seed is still `None` is refused by name (`RoundError::MtpSeedUnavailable`). |
+| `b644cdd` | `suffix_measure` prints the box's load averages at both boundaries of the measured window (rule 11). A first sweep of this lane was **void** (co-tenant load 100–153, its plain arm read 7.24 tok/s); the arms below all opened and closed at load 2.1–7.1. |
+
+## 2. Gates (merged tree, `308fbcd` + the three commits)
+
+| gate | result |
+|---|---|
+| `cargo test --release -p inferno-host --lib` | **199 passed**, 1 ignored. (`engine::handles::tests::a_sequence_is_opened_stepped_reset_and_dropped_without_leaking` fails intermittently when a co-tenant holds card 0 — `driver_out_of_memory` on a 3.5 GiB co-tenant; pre-existing, passes under `tools/gpu-lock.sh`.) |
+| default off, digest | `real_determinism` 16,384 ×2: **`ROW-DIGEST 0fbd2d6b82aea526`** twice, **0 of 248,320 logits differ**, top-1 279 (62.3 s + 45.4 s) |
+| default off, 64 ids | `INFERNO_MTP_K=0 INFERNO_DRAFTER=plain` on S: the same 97 ids as every other arm (`cmp` clean) |
+| identity: suffix k=8 == plain, id for id | **green on all three prompts**: S k=8 ×2, k=4, auto; A k=8 ×2, k=4, auto; B k=8, k=4, auto — each equal to its prompt's plain arm over the plain arm's whole 97-id stream |
+| `mtp_verify` k=3 (digests on) | **green**: 49 control positions, 27 rounds checked, 4-row verify 36.5–42.6 ms, refill **0.105–0.137 ms** |
+| `mtp_verify` k=8 (digests off) | ran: 9-row verify 70.8 ms, 4 rounds, refill 0.106–0.145 ms |
+| `mtp_draft` k=1 | **green**: 12/12 sure positions, α̂ 16/24, draft step 1.39–1.41 ms |
+| lane files rustfmt + clippy | clean |
+
+## 3. The measurements — rank 3, four-rank layer split, 4,096 plan, warm 32 + burst 64
+
+Every line opened and closed at load average 2.1–7.1 (`; load a/b/c -> d/e/f` in the logs).
+Arms are paired (plain and drafted adjacent) or bracketed. **The plain control drifts** —
+the box's own spread on the 1,617-token prompt is 24.9–30.7 tok/s and on prompt B 11.5–24.4
+across identical runs — so the ratio against the bracket is the reading, not the absolute
+rate; the drafted arms are stable (S k=8: 31.6 / 34.0; A k=8: 74.9 / 86.4).
+
+### Prompt S — structured tool-calling, 1,617 tokens, chunk 1,024, row bound 8
+
+| arm | tok/s | ms/token | 1-row step | verify | rounds | ids/round | refills (median) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| plain (1b, bracket) | 29.44 | 33.97 | 32.54 ms | — | 64 | 0.98 | — |
+| **suffix k=8 (1b)** | **31.59** | 31.66 | 36.13 ms | 214.51 ms (9 rows) | 11 (9 suffix, 2 plain) | 5.09 | 4 × 0.14 ms |
+| suffix k=4 (1b) | **35.39** | 28.25 | 34.14 ms | 119.09 ms (5 rows) | 17 (15 suffix, 2 plain) | 3.82 | 3 × 0.14 ms |
+| auto = suffix 8 → MTP 2 (1b) | 33.72 | 29.66 | — | 199.16 ms | 11 (10 suffix, 1 mtp) | 5.73 | 4 × 0.14 ms |
+| **suffix k=8 (2b)** | **33.99** | 29.42 | 32.89 ms | 194.02 ms | 11 | 5.09 | 4 × 0.14 ms |
+| plain (2b, bracket) | 29.32 | 34.11 | 32.79 ms | — | 64 | 0.98 | — |
+| plain, `INFERNO_MTP_K=0` | 30.69 | 32.58 | 31.78 ms | — | 64 | 0.98 | — |
+| plain, chunk pinned 2,048 | 21.72 | 46.05 | 44.35 ms | — | 64 | 0.98 | — |
+| MTP k=2, chunk pinned 2,048 | 19.05 | 52.50 | — | 119.62 ms (3 rows) | 26 | 2.38 | 9 × 0.14 ms |
+
+Paired against the bracket (mean 29.38 tok/s): **k=8 1.07× (1b) and 1.16× (2b); k=4 1.20×;
+auto 1.15×**. k=8 emits more per round (5.09 vs 3.82) but its 9-row verify costs 194–215 ms
+against 119 ms for 5 rows, so the extra 1.27 ids a round costs 80–95 ms.
+
+Accepted-length distribution: **k=8** — 5 rounds emitted 9 ids (all 8 drafts stood), 1
+emitted 5, 1 emitted 3, 4 emitted 1 (2 of them no-match plain rounds): 57 ids in 11 rounds.
+α̂ per draft index (marginal over the proposed drafts): **0.778, 1.000, 0.889, 1.000,
+0.889, 1.000, 1.000, 1.000** — 68 of 72 drafts accepted = **94.4 %** in the burst. Suffix
+match length min 3 / median 21 / max 32 over 9 of 11 rounds.
+**k=4** — 12 rounds emitted 5 ids, 1 emitted 2, 4 emitted 1; α̂ 0.867 / 0.933 / 1.000 /
+1.000 (57/60 = 95.0 %); 3.82 ids a round.
+
+### Prompt A — the periodic output (16 tokens, one chunk)
+
+| arm | tok/s | ms/token | verify | rounds | ids/round | α̂ |
+|---|---:|---:|---:|---:|---:|---|
+| plain (1b, bracket) | 18.41 | 54.31 | — | 64 | 0.98 | — |
+| **suffix k=8 (1b)** | **74.93** | 13.35 | 152.67 ms (9 rows) | 7, all suffix | 8.86 | 1.000 ×8 |
+| suffix k=4 (1b) | 63.80 | 15.67 | 78.47 ms (5 rows) | 13, all suffix | 4.92 | 1.000 ×4 |
+| auto = suffix 8 → MTP 2 (1b) | 82.96 | 12.05 | 131.45 ms | 7, all suffix | 8.86 | 1.000 ×8 |
+| **suffix k=8 (2b)** | **86.42** | 11.57 | 125.77 ms | 7, all suffix | 8.86 | 1.000 ×8 |
+| plain (2b, bracket) | 34.70 | 28.82 | — | 64 | 0.98 | — |
+
+**k=8 / plain: 4.07× (1b), 2.49× (2b)**; k=4 is 63.8 (3.47× / 1.84×). α̂ is 1.000 at every
+index and **0 refills** — the cycle is a suffix the drafter has seen (match length min 3 /
+median 30 / max 32). Here the 9-row verify (126–153 ms for 8.86 ids = 14–17 ms a token) is
+cheaper per token than the 5-row one (78.5 ms for 4.92 ids = 16 ms a token): the cycle's
+9 rows fit the pool.
+
+### Prompt B — normal prose (16 tokens, one chunk)
+
+| arm | tok/s | ms/token | rounds | suffix rounds | ids/round | refills |
+|---|---:|---:|---:|---:|---:|---:|
+| plain (1b) | 11.51 | 86.90 | 64 | — | 0.98 | — |
+| suffix k=8 | 17.45 | 57.31 | 64 | **1** (verify 747.67 ms) | 0.98 | 1 × 0.14 ms |
+| suffix k=4 | 22.76 | 43.93 | 64 | 1 (verify 117.03 ms) | 0.98 | 1 × 0.14 ms |
+| auto = suffix 8 → MTP 2 | 20.92 | 47.80 | 31, all MTP | 0 | 2.00 | 21 × 0.14 ms |
+| plain (2b) | 23.61 | 42.35 | 64 | — | 0.98 | — |
+| auto = suffix 8 → MTP 2 (2b) | 24.33 | 41.09 | 31, all MTP | 0 | 2.00 | 21 × 0.14 ms |
+
+No suffix drafting on prose: 1 match in 64 rounds in the suffix-only arms and **0** in
+`auto` (the MTP rounds advance two ids at a time, so the matching trigram's cursor is never
+reached). `auto` therefore measures MTP k=2 on this tree: **20.9 / 24.3 against a bracket of
+11.5 / 23.6** — consistent with MTP-3's own B k=2 window (23.7–27.2 against 23.3–24.6). The
+plain arm on B is the most variable on the box (11.51 vs 23.61 in adjacent windows).
+
+**The one suffix round on B is a hazard worth naming**: it fires at **round 0**, before any
+warm-up step has filled the pool, so its verify is fully cold — **747.67 ms for 9 rows**
+(117.03 ms for 5 rows in the k=4 arm). 0.75 s of a 3.6 s burst for one rejected round. A
+production portfolio wants either a minimum warm-up before suffix drafting, or a first-round
+depth cap.
+
+## 4. The offline k=8 prediction, checked
+
+`host/tests/suffix_offline.rs` over the recorded greedy streams from this tree (`min_match`
+3, `drafts` = k):
+
+| prompt | k | offline ids/round | offline accept | measured ids/round | measured accept (burst) |
+|---|---:|---:|---:|---:|---:|
+| S | 4 | 3.69 | 81.4 % (70/86) | 3.82 | 95.0 % (57/60) |
+| S | **8** | **5.05** | **64.7 % (77/119)** | **5.09** | **94.4 % (68/72)** |
+| A | 4 | 2.46 | 89.1 % | 4.92 | 100 % |
+| A | **8** | 2.82 | 76.5 % | **8.86** | 100 % |
+| B | 8 | 1.00 | 0.0 % | 0.98 | 0/8 |
+
+**ids/round is confirmed**: 5.05 predicted against 5.09 measured (S), 1.00 against 0.98 (B).
+**Accept is higher in the live burst than offline** because the offline table covers the whole
+96-id stream from position 0 — the first ~13 ids of S are the call's opening, where nothing
+matches yet and the offline loop spends seven 1-id rounds — while the live burst is measured
+after 32 warm ids, inside the repeating region (and on A after the cycle is established). The
+two are different windows of the same stream, not a disagreement: the offline `emitted`
+histogram for k=8 (S) has 7 rounds of 1 id in 19; the live 11-round burst has 2 plain + 2
+drafted-0 rounds. What the offline prediction did get exactly right is the *depth* curve:
+k=8 yields 5.05 ids a round on S, 1.37× k=4's 3.69.
+
+## 5. The verify's marginal row: tree vs harness regime vs chunk pin
+
+| regime | 1–2 rows | 4–5 rows | 9 rows | marginal row |
+|---|---:|---:|---:|---:|
+| **W9-ROW gate**, pre-MTP-3 tree (recorded) | 26.69 (2) | 41.43 (5) | — | 4.92 |
+| **this tree, `mtp_verify` gate** (prompt A, 24 control steps, digest/guard off) | 26.96–26.99 (2) | 36.87–36.88 (4) | **70.84–70.89** | **4.95** (2→4), **6.80** (4→9), 6.27 (2→9) |
+| same, successive 9-row verifies (the gate's wrong-draft arm) | | | **108.8 / 117.8 / 148.0** | 9.6–17.3 |
+| **suffix harness, prompt A** (suffix rounds after 32 warm ids) | 27.3–46.8 (1) | 78.47 (5) | 125.8–238.3 (9) | 12.3–26.4 |
+| **suffix harness, structured prompt S** | 32.5–33.6 (1) | 119.09 (5) | 194.0–214.5 (9) | **21.3** (1→5), 21.3 (5→9) |
+
+**The tree did not widen the gap — it closed the other half of it.** The 2→4 marginal row is
+**4.95 ms** on the merged tree against W9-ROW's 4.92 (the MTP-3 per-row state capture does
+not show as a marginal cost in this range), the 4→9 marginal is 6.80 ms, and a rejection is
+**0.105–0.145 ms** where it was 20–33 ms (`run_round`'s re-append). Its 9-row verify is
+70.8 ms in the gate. (An earlier run of these gate arms printed 20–33 ms refills: that was a
+**stale pre-merge test binary** in the slot's `target/`, not the tree — the rebuilt binary
+reads 0.11–0.15 ms.)
+
+**The harness regime is where the 19.6 ms lived, and it is two things.**
+1. *Successive verifies climb*: in the gate, the first 9-row verify is 70.8 ms and the next
+   ones (the wrong-draft arm, same forward) are 108.8 / 117.8 / 148.0 ms. A 9-row window
+   routes up to 90 distinct experts a layer, so once a second 9-row verify runs with
+   different rows the pool is re-fetching. My harness's median is drawn from 7+ such rounds,
+   which is why prompt A reads 126–238 ms there against the gate's 70.8 (and why
+   `INFERNO_SUFFIX_WARM=160` reads 201 ms, not less than 32's 126–238).
+2. *The structured prompt's route set is wider than the 16-token cycle's*: same harness, same
+   rounds, 5 rows 78.5 ms on A vs 119.1 ms on S; 9 rows 126 on A vs 194–215 on S — +9 ms a
+   row.
+3. *The chunk pin is not the cause of the marginal* (both S kernel arms ran at chunk 1,024).
+   What the pin costs is the **control**: plain at chunk 2,048 reads 21.72 / 25.15 tok/s in
+   the two windows against 29.3–29.4 at 1,024 (39.8–46.1 vs 32.5–34.0 ms/token, +18–36 % — a
+   wider chunk takes fetch-pool slabs). The pinned MTP-k=2 arm reads 19.05 / 24.15 against
+   those (0.96× / 0.88× plain), i.e. MTP k=2 alone is still not a win on the structured
+   prompt. That is why the pinned pair is only read inside its own window, and why this
+   revival removed the pin from `auto` (the optional seed).
+
+**So the honest statement of the marginal row on this tree**: 4.95–6.80 ms a row while a
+9-row window's working set stays resident (the gate's first verify, prompt A's cycle), and
+12–21 ms a row when it does not (repeated 9-row verifies on prompt A; the structured prompt
+at any 9-row window). k=8's wall is set by the second number.
+
+## 6. Does k=8 pay?
+
+- **Structured prompt S: no, not more than k=4.** k=8 31.6–34.0 tok/s (1.07–1.16× plain),
+  k=4 35.4 (1.20×), auto 33.7 (1.15×). The drafter is not the limit — 5.09 ids a round and
+  94.4 % accept are in hand — the 9-row verify is: 194–215 ms against 32.5 ms for one row.
+  **If the 9-row verify cost the gate's 70.8 ms** (6.3 ms a row), the same k=8 rounds would
+  be `(9×70.8 + 2×32.5 + 4×0.14)/57 = 12.3 ms/token = 81 tok/s` = **2.75× plain**; and k=4
+  with a 41.4 ms 5-row verify `(15×41.4 + 2×32.5)/66 = 10.4 ms/token = 96 tok/s` = 3.3×.
+  The 2× target is reachable on this prompt at either depth **once a 9-row (or 5-row)
+  verify's working set stays resident**, i.e. it is a pool/verify-row question, not a drafter
+  question.
+- **Prompt A (periodic output): yes, clearly.** k=8 is 74.9–86.4 tok/s against 18.4–34.7
+  (2.2–4.7×), 8.86 ids a round, 0 refills; the best arm measured on this box at any depth
+  (MTP k=2's 48.4–50.6 on the earlier tree is behind it because the suffix drafts cost no
+  model pass and the 9-row verify is amortised over 8.86 ids).
+- **Prompt B (prose): the suffix drafter does not fire** (1 match in 64 rounds); `auto`
+  reduces to MTP k=2, 20.9–24.3 against an 11.5–23.6 bracket, consistent with MTP-3's
+  window. The one suffix round at round 0 of the suffix-only arm costs 747.67 ms (cold
+  9-row verify) — a first-round cold hazard the portfolio should avoid (warm-up gate or a
+  first-round depth cap).
+
+**Recommended next step for k=8 on the structured lever**: the drafter's side is done
+(accept 94 %, 5.09 ids/round, refills free). What k=8 needs is a 9-row verify whose expert
+working set is resident — either a prefetch/ring over the 9 rows' routes, or a residency
+budget for the verify window on the rank that holds the pool — because `5.09 ids/round` at
+the gate's 70.8 ms verify is 81 tok/s (2.75× plain) and at today's 204 ms it is 32 tok/s
+(1.1×). Also: fix the first-round cold hazard, and (if the pool cannot be made to hold 9
+rows) prefer k=4, which beats k=8 on this prompt at 1.20×.
