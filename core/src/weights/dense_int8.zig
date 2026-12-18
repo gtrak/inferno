@@ -407,6 +407,14 @@ pub fn decodeValue(code: i8, scale: f32) f32 {
 /// alias `source`'s own bytes at a lower address (the load narrows the window it
 /// just filled), which is why the loop runs upwards with the f16 write never
 /// reaching a later f32 read.
+///
+/// **The bound is the format's, not `2^-11` everywhere.** An f16 scale is
+/// round-to-nearest to a 10-bit mantissa, so the error is at most half a step:
+/// `scale / 2048` while the scale is normal (`scale >= 2^-14`), and `2^-25`
+/// once it is subnormal - a block whose amax is below `127 * 2^-14 = 7.75e-3`
+/// narrows there, and its *relative* error can exceed `2^-11` while its
+/// contribution to any product stays bounded by `127 * 2^-25 = 3.8e-6` of a
+/// block whose own maximum is below `7.75e-3`.
 pub fn narrowScales(destination: []f16, source: []const f32) void {
     assert(destination.len == source.len);
     assert(destination.len > 0);
@@ -415,7 +423,9 @@ pub fn narrowScales(destination: []f16, source: []const f32) void {
         assert(std.math.isFinite(scale));
         assert(scale >= 0.0);
         const narrow: f16 = @floatCast(scale);
-        assert(@as(f32, @floatCast(narrow)) <= scale * (1.0 + 1.0 / 2048.0));
+        const restored: f32 = @floatCast(narrow);
+        const step: f32 = @max(scale / 2048.0, 1.0 / @as(f32, 33554432.0));
+        assert(@abs(restored - scale) <= step);
         destination[index] = narrow;
     }
 }
@@ -973,12 +983,20 @@ test "narrowing a block scale moves the grid by at most 2^-11 and keeps the code
     const source = try allocator.alloc(u8, @as(usize, rows) * cols * 2);
     defer allocator.free(source);
     const bits = std.mem.bytesAsSlice(u16, source);
-    // A row whose blocks span magnitudes 100x apart, so the scales are a spread
-    // of f16 exponents rather than one value.
+    // A row whose blocks span 4x in magnitude, so the scales are a spread of f16
+    // exponents rather than one value - and all of them normal (`>= 6.1e-5`),
+    // which is where the 2^-11 relative bound lives. The checkpoint's own block
+    // scales sit just above this floor: the minimum over 21.2 M blocks of
+    // `in_proj_qkv` and `lm_head` is 3.94e-5 (`in_proj_qkv` 23 blocks and
+    // `lm_head` 163 of 20.7 M are subnormal, none rounding to zero), so the
+    // subnormal case is a real one and gets the absolute bound below.
     for (0..rows) |row| {
         for (0..cols) |column| {
             const block: f32 = @floatFromInt(1 + (column / block_elements) % 4);
-            const magnitude: f32 = 0.003 * block;
+            // Interior values as well as the block's maximum, so the grid error
+            // is exercised rather than a row of exact top-of-grid codes.
+            const within: f32 = @as(f32, @floatFromInt(1 + (column % 5))) / 5.0;
+            const magnitude: f32 = 0.04 * block * within;
             const sign: f32 = if ((row + column) % 2 == 0) 1.0 else -1.0;
             bits[row * cols + column] = quant.f32_to_bf16(sign * magnitude);
         }
@@ -993,13 +1011,29 @@ test "narrowing a block scale moves the grid by at most 2^-11 and keeps the code
     defer allocator.free(narrow);
     narrowScales(narrow, converted.scales);
 
-    // Every narrowed scale is the f32 grid's value to 2^-11 relative, and the
-    // dequantised weight stays inside the grid's own half step plus that term.
+    // Every narrowed scale is the f32 grid's value to 2^-11 relative (half an
+    // f16 step of a normal scale), and the dequantised weight stays inside the
+    // grid's own half step plus that term.
     for (narrow, converted.scales) |short, wide| {
         const restored: f32 = @floatCast(short);
         const relative = @abs(restored - wide) / wide;
         try std.testing.expect(relative <= 1.0 / 2048.0);
         try std.testing.expect(restored > 0.0);
+    }
+    // The subnormal case, where the relative bound does not hold and the
+    // absolute one does: a block whose amax is below `127 * 2^-14`, so its scale
+    // lands under f16's smallest normal and keeps `2^-24` resolution.
+    {
+        // 1.0e-6 is 17 subnormal steps, so the absolute resolution is still
+        // `2^-24 = 5.96e-8` while the relative one is 6 % - the case the
+        // checkpoint's smallest block scales (3.94e-5, 661 steps) sit near and
+        // which no relative bound covers.
+        const tiny: f32 = 1.0e-6;
+        const short: f16 = @floatCast(tiny);
+        const restored: f32 = @floatCast(short);
+        try std.testing.expect(restored > 0.0);
+        try std.testing.expect(@abs(restored - tiny) <= 1.0 / 33554432.0);
+        try std.testing.expect(@abs(restored - tiny) / tiny > 1.0 / 2048.0);
     }
     const group: usize = groupElements(cols);
     const blocks: usize = converted.blocks;
@@ -1016,5 +1050,16 @@ test "narrowing a block scale moves the grid by at most 2^-11 and keeps the code
         }
     }
     try std.testing.expect(worst > 0.0);
-    try std.testing.expect(worst <= 1.0 + bound_slack);
+    // The bound is the f32 layout's half step **plus the narrowed scale's own
+    // rounding**, because the codes are the f32 layout's: an element's error is
+    // `|code| * |scale_f16 - scale_f32| + grid_error`, and the first term is at
+    // most `127 * scale / 2048` = `0.062 * scale` = 12.4 % of the second's
+    // `scale / 2`. Both together are what the KLD arm is measuring.
+    const narrowed_factor = 1.0 + max_magnitude * 2.0 / 2048.0;
+    std.debug.print(
+        "    f16 scales: worst element error {d:.4} of the grid's half step, bound {d:.4}\n",
+        .{ worst, narrowed_factor },
+    );
+    try std.testing.expect(worst <= narrowed_factor + bound_slack);
+    try std.testing.expect(worst > 0.5);
 }
