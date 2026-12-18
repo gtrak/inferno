@@ -1237,3 +1237,16 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   `MtpSeedUnavailable` + `Cluster(String)`; `run_round` accepts an empty drafts slice.
 - On main: build clean; host lib 209 passed; server suites green.
 - Still running: W11-HC8 (slot-19, hyper hc8) and W11-Q8S (slot-18, dense Q8 scales).
+
+## 23:15 (12-18) — operator direction: buy back quality to afford hc8; W12-BUYBACK dispatched (slot-20, `efd67a0e`)
+
+- **hc8 status** (W11-HC8, slot-19): −590 MB/token, −1.55 ms/token, T=66 gate 0.05482 → 0.05643
+  (**+0.00161**, bar 0.05568); T=1 4-chunk clean (0.07690 → 0.07626); 100-chunk T=1 pair running.
+- **Exchange rate**: dense E4M3 → Q8_0 bought −0.0133 KLD for +0.36 GB/token ≈ **0.037 KLD/GB**
+  → +0.00161 KLD ≈ **44 MB** (vs hc8's −590 MB). Buy-back is plausibly cheap.
+- **W12-BUYBACK**: price candidates by KLD/byte and pair with hc8: dense Q8_0 per-32 → per-16
+  scales (+0.125 B/param; class subsets), BF16 on selected dense tensors/layers (per-layer
+  allocation, rule 35), partial hc8 (which layers cost least), head per-16 (exonerated?),
+  KV/other precision, and the mirror-rounding hypothesis (hc8's T=66 cost may be the prefill
+  bf16 mirror rounding — a free buy-back). Probe cheap (T=66 16-chunk), gate the winner at
+  T=66 100-chunk; arms default off.
