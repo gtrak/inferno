@@ -46,11 +46,26 @@
 //! **Failure.** Every command the driver sends gets exactly one reply, even
 //! when the rank refused it, so an early failure cannot desynchronise the
 //! four channels. A rank that answers `Failed` fails that one request (the
-//! sequence is closed and the next request opens a new one). A rank that stops
-//! answering — a dead worker or a timeout — is a **lost cluster**: the request
-//! fails, the engine turns permanently not-ready (`/healthz` 503 with the
-//! reason), and `shutdown` leaks the cluster rather than dropping models a
-//! live thread may still be driving.
+//! sequence is closed and the next request opens a new one).
+//!
+//! A rank that stops answering is a **lost cluster**. Its worker is detected
+//! two ways, both inside [`await_reply`]: a worker that has died (or never got
+//! the command) drops its reply channel, so the receive answers `Disconnected`
+//! at once; a worker that is alive but wedged in a driver call answers nothing
+//! and the receive times out after [`OP_TIMEOUT`] (300 s — the core's own stage
+//! rendezvous already refuses a silent peer at 30 s, so a dead peer normally
+//! surfaces as a rank error long before this). Both are the same state: the
+//! model is in an unknown state and no later request can be served.
+//!
+//! What the lost-cluster path does, in one place ([`poison`]): the running
+//! request gets an error token, **every request still queued gets one too**
+//! (so a client never waits out its own `request_timeout_ms` for a slot that
+//! will never open), the slot is freed, the engine turns permanently not-ready
+//! (`/healthz` 503 with the reason), every later `submit` is refused with
+//! `NotInitialised`, and the cluster is leaked rather than dropped — a worker
+//! that is gone or wedged may still be inside a driver call on the models it
+//! owns. Nothing in that path waits longer than [`OP_TIMEOUT`]: the engine
+//! thread exits after draining the queue, and `shutdown` joins it immediately.
 //!
 //! **Seams left for the next lanes.** The driver's decode loop calls exactly
 //! one collective step ([`step_on_ranks`]) and its open path calls exactly one
@@ -545,18 +560,20 @@ fn engine_thread(inner: Arc<Inner>) {
                     .fetch_add(1, Ordering::Relaxed);
                 if failure.lost {
                     // A rank is gone or wedged: the model state is unknown and
-                    // no later request can be served. `/healthz` turns red.
+                    // no later request can be served. Every queued request is
+                    // failed too, and `/healthz` turns red.
                     poisoned = true;
-                    inner.set_phase(Phase::Failed(failure.message));
+                    poison(&inner, failure.message);
                 }
             }
             Err(_) => {
                 // A panic in this thread leaves the four ranks mid-protocol: the
                 // cluster is lost, and the engine is not ready again.
                 poisoned = true;
-                inner.set_phase(Phase::Failed(
+                poison(
+                    &inner,
                     "the engine thread panicked while serving a request".to_owned(),
-                ));
+                );
             }
         }
         inner.finish_request();
@@ -629,17 +646,18 @@ fn warm_up_sequence(
     Ok(())
 }
 
-/// Puts the engine into its permanent not-ready state, naming `failure`, and
-/// holds the thread until `shutdown`.
+/// Fails the engine's state ([`poison`]) and holds the engine thread until
+/// `shutdown`.
 ///
-/// The phase is set before the cluster is released and is never overwritten by
-/// `Stopped` until a shutdown asks for it: `/healthz` has to keep answering with
-/// the failure, not with "the engine is shut down". A `lost` cluster is leaked
-/// rather than dropped — a worker that is gone may still be inside a driver
-/// call on the models it owns, and joining a wedged one would hold the shutdown
-/// open — while a cluster that merely refused the warm-up is dropped normally.
+/// Used when the engine cannot start serving at all (the warm-up failed): the
+/// phase keeps the failure and is only overwritten by `Stopped` once a shutdown
+/// asks for it, so `/healthz` answers with the reason rather than with "the
+/// engine is shut down". A `lost` cluster is leaked rather than dropped — a
+/// worker that is gone may still be inside a driver call on the models it owns,
+/// and joining a wedged one would hold the shutdown open — while a cluster that
+/// merely refused the warm-up is dropped normally.
 fn halt_failed(inner: &Inner, cluster: RankCluster, failure: ServeFailure) {
-    inner.set_phase(Phase::Failed(failure.message));
+    poison(inner, failure.message);
     if failure.lost {
         tracing::error!("the local engine cluster is lost; leaking it instead of dropping it");
         std::mem::forget(cluster);
@@ -1326,7 +1344,19 @@ fn emit_error(sink: &TokenSink, message: &str) -> Result<(), ()> {
 
 /// One reply from one rank, or why the cluster is lost.
 fn receive_reply(cluster: &RankCluster, rank: usize) -> Result<RankReply, ServeFailure> {
-    match cluster.replies[rank].recv_timeout(OP_TIMEOUT) {
+    await_reply(&cluster.replies[rank], rank)
+}
+
+/// Waits for `rank`'s answer on its own reply channel.
+///
+/// **This is the seam a dead rank worker is seen at.** A worker that has died
+/// drops its reply sender, so the receive answers [`RecvTimeoutError::Disconnected`]
+/// at once — no timeout is waited out. A worker that is alive but wedged in a
+/// driver call answers nothing and costs [`OP_TIMEOUT`]. Both are
+/// [`ServeFailure::lost`]: the caller fails the running request, [`poison`]
+/// fails everything queued behind it and turns the engine not-ready.
+fn await_reply(replies: &Receiver<RankReply>, rank: usize) -> Result<RankReply, ServeFailure> {
+    match replies.recv_timeout(OP_TIMEOUT) {
         Ok(reply) => Ok(reply),
         Err(RecvTimeoutError::Timeout) => Err(ServeFailure::lost(format!(
             "rank {rank} did not answer within {} s",
@@ -1335,6 +1365,31 @@ fn receive_reply(cluster: &RankCluster, rank: usize) -> Result<RankReply, ServeF
         Err(RecvTimeoutError::Disconnected) => {
             Err(ServeFailure::lost(format!("rank {rank}'s worker stopped")))
         }
+    }
+}
+
+/// Fails everything still waiting for the slot and turns the engine permanently
+/// not-ready, naming `message` as the reason.
+///
+/// Called when the cluster is lost — a rank worker stopped answering, or the
+/// engine thread panicked mid-protocol. The model state is unknown, so no later
+/// request can be served: a request left in the queue would otherwise wait for
+/// a slot that will never open, and the transport would only find out at its
+/// own `request_timeout_ms`. Both halves of the contract live here so there is
+/// one place to read: every queued request's sink gets an error token, the slot
+/// is freed, the phase is `Failed` (`/healthz` 503 with `message`), and a later
+/// [`Engine::submit`] is refused with `NotInitialised`.
+fn poison(inner: &Inner, message: String) {
+    let waiting: Vec<Queued> = {
+        let mut state = inner.lock_state();
+        state.running = None;
+        state.phase = Phase::Failed(message.clone());
+        state.queue.drain(..).collect()
+    };
+    inner.wake.notify_all();
+    // Outside the lock: each `emit_error` writes into that request's sink.
+    for queued in &waiting {
+        let _ = emit_error(&queued.request.sink, &message);
     }
 }
 
@@ -1620,6 +1675,129 @@ mod tests {
         // Position equals the context: there is no row for the next step, so
         // the token just produced is the last one.
         assert_eq!(policy.absorb(65, 64, 64), TokenEnd::ContextLimit);
+    }
+
+    /// A request whose sink this test keeps the reader of, so a test can read
+    /// what the engine wrote into it.
+    fn request_with_sink() -> (GenerateRequest, tokio::sync::mpsc::Receiver<EngineToken>) {
+        let (sink, receiver) = tokio::sync::mpsc::channel(4);
+        let mut request = base_request();
+        request.sink = sink;
+        (request, receiver)
+    }
+
+    /// An engine handle over `inner`, for the tests that drive the queue and the
+    /// readiness state without a checkpoint.
+    fn handle(inner: &Arc<Inner>) -> LocalEngine {
+        LocalEngine {
+            inner: Arc::clone(inner),
+            version: format!("inferno-local {}", env!("CARGO_PKG_VERSION")),
+        }
+    }
+
+    /// **A dead rank worker is seen at once.** The worker owns the reply
+    /// sender, so its death (or a panic, which unwinds and drops the sender)
+    /// closes the channel; the receive answers `Disconnected` immediately rather
+    /// than waiting out [`OP_TIMEOUT`], and the failure is a lost cluster named
+    /// by rank.
+    #[test]
+    fn a_stopped_rank_worker_is_a_lost_cluster_at_once() {
+        let (sender, receiver) = channel::<RankReply>();
+        drop(sender);
+        let started = Instant::now();
+        let failure = await_reply(&receiver, 2).expect_err("a dead worker cannot answer");
+        assert!(
+            failure.lost,
+            "a dead worker is a lost cluster: {}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("rank 2") && failure.message.contains("stopped"),
+            "the failure must name the rank and the cause: {}",
+            failure.message
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a closed channel must answer at once, not wait out {OP_TIMEOUT:?}"
+        );
+    }
+
+    /// **The lost-cluster path, in one place.** A rank worker dying must fail
+    /// the request holding the slot, fail every request queued behind it (a
+    /// client must not wait out its own timeout for a slot that will never
+    /// open), free the slot, turn `/healthz` red with the reason, and refuse
+    /// every later submit.
+    #[test]
+    fn a_lost_cluster_fails_the_queue_frees_the_slot_and_turns_not_ready() {
+        let inner = Arc::new(Inner::new(LocalConfig {
+            model_path: PathBuf::from("/nonexistent"),
+            context_tokens: 64,
+            tokenizer: fixture(),
+            warmup: None,
+        }));
+        inner.set_phase(Phase::Ready);
+        let engine = handle(&inner);
+
+        // One request takes the slot and two wait behind it.
+        let (running, mut running_receiver) = request_with_sink();
+        let (queued_a, mut queued_a_receiver) = request_with_sink();
+        let (queued_b, mut queued_b_receiver) = request_with_sink();
+        engine.submit(1, running).expect("the engine is ready");
+        engine.submit(2, queued_a).expect("the engine is ready");
+        engine.submit(3, queued_b).expect("the engine is ready");
+        let (taking, held, _cancel) = inner.next_request().expect("a request is queued");
+        assert_eq!(taking, 1, "the queue is FIFO");
+
+        // Rank 1's worker stops answering mid-request: its reply channel closes.
+        // (The engine thread's own call path fails the request that held the
+        // slot before poisoning — dropping `held` here is that half.)
+        drop(held);
+        let (rank_sender, rank_receiver) = channel::<RankReply>();
+        drop(rank_sender);
+        let lost = await_reply(&rank_receiver, 1).expect_err("the dead rank answers nothing");
+        let reason = lost.message.clone();
+        assert!(lost.lost, "{reason}");
+        poison(&inner, lost.message);
+
+        // The queued requests are each told, at once, with an error token that
+        // is also final.
+        for (req_id, receiver) in [(2, &mut queued_a_receiver), (3, &mut queued_b_receiver)] {
+            let token = receiver
+                .try_recv()
+                .unwrap_or_else(|error| panic!("request {req_id} got no error token: {error}"));
+            assert!(token.is_error(), "request {req_id}: {token:?}");
+            assert!(token.is_final(), "request {req_id}: {token:?}");
+            assert!(
+                receiver.try_recv().is_err(),
+                "request {req_id} must get one error token and then see the sink closed"
+            );
+        }
+        // The request that held the slot was failed by its own call path; its
+        // sink is closed with the failure too.
+        assert!(
+            running_receiver.try_recv().is_err(),
+            "the running request's sink must be gone with the failure"
+        );
+
+        // `/healthz` is red with the failure as its reason, the slot and the
+        // queue are empty, and no later request is accepted.
+        assert!(!engine.ready());
+        assert_eq!(engine.not_ready_reason().as_deref(), Some(reason.as_str()));
+        assert!(
+            reason.contains("rank") && reason.contains("stopped"),
+            "{reason}"
+        );
+        let metrics: serde_json::Value =
+            serde_json::from_str(&engine.metrics_json()).expect("metrics are JSON");
+        assert_eq!(metrics["inferno_gpu_local_slot_busy"], 0);
+        assert_eq!(metrics["inferno_gpu_local_queue_depth"], 0);
+        assert_eq!(metrics["inferno_gpu_local_ready"], 0);
+        let (late, _late_receiver) = request_with_sink();
+        assert_eq!(
+            engine.submit(4, late),
+            Err(EngineError::NotInitialised),
+            "a lost cluster accepts no request"
+        );
     }
 
     #[test]
