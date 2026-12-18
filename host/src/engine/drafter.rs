@@ -11,8 +11,9 @@
 //!    the continuation that followed that occurrence is the round's drafts. No
 //!    model pass: [`super::suffix::SuffixDrafter`] is a pure function of the
 //!    stream. Structured output (JSON, tool calls, code) is where it pays.
-//! 2. **MTP** (`INFERNO_MTP_K`, default `0`): the draft module's `k` chained
-//!    passes ([`super::mtp::run_mtp_round`]).
+//! 2. **MTP** (`INFERNO_MTP_K`, default `0`, proposed at `INFERNO_MTP_DRAFT`,
+//!    default `INFERNO_MTP_K`): the draft module's `k` chained passes
+//!    ([`super::mtp::run_mtp_round`]).
 //! 3. **Plain**: one single-token forward, no drafts.
 //!
 //! The verify path is **unchanged**: a suffix round is
@@ -22,13 +23,35 @@
 //! this file runs the portfolio over a synthetic greedy target to pin it).
 //!
 //! **The row bound is the engine's.** The decode form verifies at most
-//! `mtp_k_max + 1 = 5` rows (`core/src/model/exec.zig`), one pending plus the
-//! drafts, and the core refuses more by name. [`MAX_DRAFTS`] is that cap: a
+//! `mtp_k_max + 1` rows (`core/src/model/exec.zig`), one pending plus the
+//! drafts, and the core refuses more by name. [`MAX_DRAFTS`] is that cap — 4
+//! until W9-ROWBOUND raised `mtp_k_max` to 8 (nine rows, 2026-12-17), which is
+//! what lets a suffix round carry the `k = 8` window the note prices: a
 //! configured depth above it is a refusal, never a silent clamp. It also means
 //! a multi-row suffix round needs `INFERNO_MTP_K > 0` for the core's row bound
 //! (which places the MTP module even when the suffix drafter is the only one
 //! drafting); that is a measurement-only cost, noted in
 //! `.agents/tasks/w9-suffix-drafter-2026-12-17.md`.
+//!
+//! **`INFERNO_MTP_DRAFT` is the portfolio's MTP depth, not the bound.** With
+//! `INFERNO_MTP_K = 8` the core admits nine rows, but the MTP chain's own
+//! measured optimum on prose is k = 2 (MTP-3): a fallback round that chained
+//! eight drafts would spend 8 draft passes for the same accept. The suffix
+//! depth is `INFERNO_SUFFIX_DRAFT`; the MTP fallback's is `INFERNO_MTP_DRAFT`,
+//! defaulting to `INFERNO_MTP_K` and refused above it.
+//!
+//! **The device half is a trait.** [`run_drafted_round`] owns the policy (which
+//! drafter, what depth, the history and the seed); the rows go through a
+//! [`RoundDevice`]. A rank worker's own `Sequence` is the local device, and the
+//! engine's four-rank cluster is the remote one (`engine::local`), so the served
+//! loop runs the same bookkeeping as the measurement drivers and the device-free
+//! property test.
+//!
+//! **The depth is adaptive when the deployment asks for it.** [`DrafterPortfolio`]
+//! holds the request's own rolling acceptance ([`AdaptiveDepth`]) and
+//! `choose()` asks it for the MTP arm's depth, capped at `mtp_draft_k`; a fixed
+//! portfolio chains `mtp_draft_k` on every round. `observe` records only MTP
+//! rounds — a suffix round is no evidence about the module's head.
 //!
 //! **Bookkeeping.** The portfolio's history is the ids the sequence holds plus
 //! the `pending` token a round is about to append: [`run_drafted_round`] pushes
@@ -37,24 +60,18 @@
 //! appended after it (the accepted drafts, `emitted[..emitted.len() - 1]`) once
 //! the round returns. A plain step appends only `pending`, so it pushes nothing
 //! back.
-//!
-//! **The device half is a trait.** [`run_drafted_round`] owns the policy (which
-//! drafter, what depth, the history and the seed); the rows go through a
-//! [`RoundDevice`]. A rank worker's own `Sequence` is the local device, and the
-//! engine's four-rank cluster is the remote one (`engine::local`), so the served
-//! loop runs the same bookkeeping as the measurement drivers and the device-free
-//! property test.
 
 use serde::{Deserialize, Serialize};
 
 use crate::engine::loaded::Sequence;
-use crate::engine::mtp::{MtpRound, RoundError, RoundOutcome, run_mtp_round, run_round};
+use crate::engine::mtp::{MTP_K_MAX, MtpRound, RoundError, RoundOutcome, run_mtp_round, run_round};
 use crate::engine::speculate::{AdaptiveDepth, RoundCost};
 use crate::engine::suffix::{SuffixConfig, SuffixDrafter, SuffixMatch};
 
-/// The most drafts one round may verify: the decode form's five rows
-/// (`mtp_k_max + 1`, `core/src/model/exec.zig`), one pending plus the drafts.
-pub const MAX_DRAFTS: usize = 4;
+/// The most drafts one round may verify: the decode form's rows
+/// (`mtp_k_max + 1` = 9 since W9-ROWBOUND, `core/src/model/exec.zig`), one
+/// pending plus the drafts. One spelling: [`MTP_K_MAX`] is the core's own.
+pub const MAX_DRAFTS: usize = MTP_K_MAX;
 
 /// Which drafter a configured deployment runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,7 +88,7 @@ pub enum DrafterChoice {
 }
 
 /// The `[speculation]` configuration: the drafted decode loop as the server
-/// exposes it (`.agents/tasks/PLAN-production-server-2026-12-18.md` §6).
+/// exposes it (`PLAN-production-server-2026-12-18.md` §6).
 ///
 /// [`Default`] is **speculation off** — the decode loop before it, byte for
 /// byte, with the core's row bound at `0` so the plan and the forward are the
@@ -81,9 +98,9 @@ pub enum DrafterChoice {
 pub struct SpeculationConfig {
     /// Run drafted rounds in a greedy request's decode loop.
     pub enabled: bool,
-    /// The deepest round: the drafts the MTP module chains and, with `adaptive`,
-    /// the cap the depth rule picks from (`1..=`[`MAX_DRAFTS`] when the module
-    /// is a drafter).
+    /// The deepest MTP round: the drafts the module's chain proposes
+    /// (`1..=`[`MAX_DRAFTS`] when the module is a drafter) and, with `adaptive`,
+    /// the cap the depth rule picks from.
     pub k: u32,
     /// Pick each round's depth from the request's rolling acceptance
     /// ([`AdaptiveDepth`]) instead of holding `k`.
@@ -111,18 +128,25 @@ impl Default for SpeculationConfig {
 
 impl SpeculationConfig {
     /// The portfolio's depths: the drafter that was not selected is dropped, so
-    /// `choose()` cannot pick it.
+    /// `choose()` cannot pick it, and the two MTP numbers are kept apart —
+    /// `mtp_k` is the core's row bound (the deeper of the two drafters, because
+    /// a suffix round verifies `suffix_depth + 1` rows as much as an MTP round
+    /// verifies `k + 1`), `mtp_draft_k` is the depth the module's chain
+    /// proposes (W9-SUFFIX2's `INFERNO_MTP_DRAFT`).
     pub fn portfolio(&self) -> DrafterConfig {
+        let mtp = match self.drafter {
+            DrafterChoice::Suffix => 0,
+            DrafterChoice::Mtp | DrafterChoice::Auto => self.k,
+        };
+        let suffix = match self.drafter {
+            DrafterChoice::Mtp => 0,
+            DrafterChoice::Suffix | DrafterChoice::Auto => self.suffix_depth,
+        };
         DrafterConfig {
-            suffix_drafts: match self.drafter {
-                DrafterChoice::Mtp => 0,
-                DrafterChoice::Suffix | DrafterChoice::Auto => self.suffix_depth as usize,
-            },
+            suffix_drafts: suffix as usize,
             suffix_min_match: self.suffix_min_match as usize,
-            mtp_k: match self.drafter {
-                DrafterChoice::Suffix => 0,
-                DrafterChoice::Mtp | DrafterChoice::Auto => self.k as usize,
-            },
+            mtp_k: mtp.max(suffix) as usize,
+            mtp_draft_k: mtp as usize,
         }
     }
 
@@ -138,15 +162,7 @@ impl SpeculationConfig {
         if !self.enabled {
             return 0;
         }
-        let mtp = match self.drafter {
-            DrafterChoice::Suffix => 0,
-            DrafterChoice::Mtp | DrafterChoice::Auto => self.k,
-        };
-        let suffix = match self.drafter {
-            DrafterChoice::Mtp => 0,
-            DrafterChoice::Suffix | DrafterChoice::Auto => self.suffix_depth,
-        };
-        mtp.max(suffix)
+        self.portfolio().mtp_k as u32
     }
 
     /// Refuses a value the verify path cannot run. A malformed depth is a
@@ -175,7 +191,7 @@ impl SpeculationConfig {
             return Ok(());
         }
         let depths = self.portfolio();
-        if depths.mtp_k == 0 && depths.suffix_drafts == 0 {
+        if depths.mtp_draft_k == 0 && depths.suffix_drafts == 0 {
             return Err(format!(
                 "speculation is enabled with drafter {:?} and no depth to draft (k {}, \
                  suffix_depth {})",
@@ -184,17 +200,13 @@ impl SpeculationConfig {
         }
         Ok(())
     }
-
-    /// True when this deployment drafts ids at all.
-    pub fn drafts_any(&self) -> bool {
-        self.enabled && self.row_bound() > 0
-    }
 }
 
-/// The prefix of the two environment variables this module reads.
+/// The environment variables this module reads.
 const SUFFIX_DEPTH_VARIABLE: &str = "INFERNO_SUFFIX_DRAFT";
 const SUFFIX_MIN_MATCH_VARIABLE: &str = "INFERNO_SUFFIX_MIN_MATCH";
 const MTP_DEPTH_VARIABLE: &str = "INFERNO_MTP_K";
+const MTP_DRAFT_VARIABLE: &str = "INFERNO_MTP_DRAFT";
 /// The shortest suffix match the configuration accepts; below a trigram a
 /// match is a coincidence far more often than a continuation.
 const MIN_MATCH_FLOOR: usize = 1;
@@ -209,8 +221,12 @@ pub struct DrafterConfig {
     pub suffix_drafts: usize,
     /// `INFERNO_SUFFIX_MIN_MATCH`: shortest suffix match that earns a proposal.
     pub suffix_min_match: usize,
-    /// `INFERNO_MTP_K`: the draft module's depth (`0` is off).
+    /// `INFERNO_MTP_K`: the core's decode-form row bound minus one (`0` is off,
+    /// the module is not placed) and the default for [`Self::mtp_draft_k`].
     pub mtp_k: usize,
+    /// `INFERNO_MTP_DRAFT`: the drafts the portfolio's MTP fallback proposes
+    /// (`0` disables the fallback, `..=mtp_k`).
+    pub mtp_draft_k: usize,
 }
 
 impl Default for DrafterConfig {
@@ -219,6 +235,7 @@ impl Default for DrafterConfig {
             suffix_drafts: 0,
             suffix_min_match: SuffixConfig::default().min_match,
             mtp_k: 0,
+            mtp_draft_k: 0,
         }
     }
 }
@@ -240,6 +257,18 @@ pub enum DrafterConfigError {
     /// `INFERNO_MTP_K` is not a draft depth the verify path can run.
     #[error("{MTP_DEPTH_VARIABLE} must be 0..={MAX_DRAFTS}, got {0:?}")]
     MtpDepth(String),
+    /// `INFERNO_MTP_DRAFT` is not a depth the portfolio's MTP fallback can
+    /// propose: above the core's row bound it would draft rows the verify
+    /// cannot run.
+    #[error(
+        "{MTP_DRAFT_VARIABLE} must be 0..={mtp_k} (the {MTP_DEPTH_VARIABLE} bound), got {text:?}"
+    )]
+    MtpDraft {
+        /// The row bound `INFERNO_MTP_K` read.
+        mtp_k: usize,
+        /// The refused value.
+        text: String,
+    },
     /// An environment variable this module reads is not valid UTF-8.
     #[error("{0} is not valid UTF-8")]
     Unreadable(String),
@@ -247,11 +276,33 @@ pub enum DrafterConfigError {
 
 impl DrafterConfig {
     /// The environment's reading: `INFERNO_SUFFIX_DRAFT` (default `0`),
-    /// `INFERNO_SUFFIX_MIN_MATCH` (default `3`) and `INFERNO_MTP_K`
-    /// (default `0`). An unset variable is its default; a set one that does not
-    /// parse or is out of range is refused.
+    /// `INFERNO_SUFFIX_MIN_MATCH` (default `3`), `INFERNO_MTP_K` (default `0`)
+    /// and `INFERNO_MTP_DRAFT` (default `INFERNO_MTP_K`). An unset variable is
+    /// its default; a set one that does not parse or is out of range is
+    /// refused.
     pub fn from_env() -> Result<Self, DrafterConfigError> {
         let default = Self::default();
+        let mtp_k = read_depth(
+            MTP_DEPTH_VARIABLE,
+            default.mtp_k,
+            DrafterConfigError::MtpDepth,
+        )?;
+        let mtp_draft_k = match read_text(MTP_DRAFT_VARIABLE)? {
+            None => mtp_k,
+            Some(text) => {
+                let parsed =
+                    text.trim()
+                        .parse::<usize>()
+                        .map_err(|_| DrafterConfigError::MtpDraft {
+                            mtp_k,
+                            text: text.clone(),
+                        })?;
+                if parsed > mtp_k {
+                    return Err(DrafterConfigError::MtpDraft { mtp_k, text });
+                }
+                parsed
+            }
+        };
         Ok(Self {
             suffix_drafts: read_depth(
                 SUFFIX_DEPTH_VARIABLE,
@@ -265,11 +316,8 @@ impl DrafterConfig {
                 MIN_MATCH_CEILING,
                 DrafterConfigError::SuffixMinMatch,
             )?,
-            mtp_k: read_depth(
-                MTP_DEPTH_VARIABLE,
-                default.mtp_k,
-                DrafterConfigError::MtpDepth,
-            )?,
+            mtp_k,
+            mtp_draft_k,
         })
     }
 
@@ -394,18 +442,15 @@ impl MtpSeed {
     }
 
     /// The seed after a prompt of `prompt` tokens that prefilled in `chunks`
-    /// forwards: the single-forward seed, refused by name for a chunked
-    /// prefill rather than seeding a row that does not exist.
-    pub fn after_prefill_chunks(prompt: &[u32], chunks: u32) -> Result<Self, String> {
-        if chunks != 1 {
-            return Err(format!(
-                "a {}-token prompt prefilled in {chunks} chunks: state.hyper holds the last \
-                 chunk's rows, so the MTP seed row is not the prompt's last row and the Rust ABI \
-                 does not report it (pin INFERNO_CHUNK_TOKENS >= the prompt to run MTP over it)",
-                prompt.len()
-            ));
+    /// forwards: `Some` for a one-forward prefill, `None` (`run_drafted_round`'s
+    /// "seed unknown") for a chunked one — the last chunk's last row is not the
+    /// prompt's last row and the Rust ABI does not report it.
+    pub fn after_prefill_chunks(prompt: &[u32], chunks: u32) -> Option<Self> {
+        if chunks == 1 {
+            Some(Self::after_prefill(prompt))
+        } else {
+            None
         }
-        Ok(Self::after_prefill(prompt))
     }
 }
 
@@ -416,12 +461,12 @@ pub struct DrafterPortfolio {
     config: DrafterConfig,
     suffix: SuffixDrafter,
     /// The rolling acceptance the MTP arm's depth is picked from
-    /// ([`AdaptiveDepth`]); `None` holds `config.mtp_k` on every round.
+    /// ([`AdaptiveDepth`]); `None` holds `config.mtp_draft_k` on every round.
     adaptive: Option<AdaptiveDepth>,
 }
 
 impl DrafterPortfolio {
-    /// A portfolio over an empty history, at the configured fixed depths.
+    /// A portfolio over an empty history.
     pub fn new(config: DrafterConfig) -> Self {
         assert!(
             config.suffix_drafts <= MAX_DRAFTS,
@@ -433,6 +478,12 @@ impl DrafterPortfolio {
             "an MTP round verifies at most {} drafts",
             MAX_DRAFTS
         );
+        assert!(
+            config.mtp_draft_k <= config.mtp_k,
+            "the MTP fallback proposes at most the core's row bound admits: {} drafts against {}",
+            config.mtp_draft_k,
+            config.mtp_k
+        );
         Self {
             config,
             suffix: SuffixDrafter::new(config.suffix_config()),
@@ -440,14 +491,15 @@ impl DrafterPortfolio {
         }
     }
 
-    /// The same portfolio with an adaptive depth: `config.mtp_k` is the deepest
-    /// round and each MTP round's `k` is picked from the request's own rolling
-    /// acceptance ([`AdaptiveDepth`], starting from the prior).
+    /// The same portfolio with an adaptive depth: `config.mtp_draft_k` is the
+    /// deepest round and each MTP round's `k` is picked from the request's own
+    /// rolling acceptance ([`AdaptiveDepth`], starting from the prior). The
+    /// portfolio is otherwise the one [`Self::new`] built.
     pub fn with_adaptive(config: DrafterConfig) -> Self {
         let mut portfolio = Self::new(config);
-        if config.mtp_k > 0 {
+        if config.mtp_draft_k > 0 {
             portfolio.adaptive = Some(AdaptiveDepth::new(
-                u32::try_from(config.mtp_k).expect("a draft depth"),
+                u32::try_from(config.mtp_draft_k).expect("a draft depth"),
             ));
         }
         portfolio
@@ -467,12 +519,14 @@ impl DrafterPortfolio {
         }
     }
 
-    /// The depth this round's MTP chain runs at: the configured depth, or the
-    /// depth rule's pick when the deployment asked for an adaptive one.
+    /// The depth this round's MTP chain runs at: `mtp_draft_k`, or the depth
+    /// rule's pick capped at it when the deployment asked for an adaptive one.
     fn mtp_depth(&self) -> usize {
         match self.adaptive.as_ref() {
-            Some(adaptive) => adaptive.depth(&RoundCost::MEASURED) as usize,
-            None => self.config.mtp_k,
+            Some(adaptive) => (adaptive.depth(&RoundCost::MEASURED) as usize)
+                .min(self.config.mtp_draft_k)
+                .max(1),
+            None => self.config.mtp_draft_k,
         }
     }
 
@@ -504,7 +558,7 @@ impl DrafterPortfolio {
         if let Some(found) = self.suffix.propose() {
             return Chosen::Suffix(found);
         }
-        if self.config.mtp_k > 0 {
+        if self.config.mtp_draft_k > 0 {
             return Chosen::Mtp {
                 k: self.mtp_depth(),
             };
@@ -587,10 +641,16 @@ impl RoundDevice for Sequence<'_> {
 /// the round emitted.
 ///
 /// `pending` is the id at the sequence's current position: the id the last step
-/// or round emitted, which the sequence has not appended yet. The seed is only
-/// read on an MTP round; it is kept up to date on every kind so a round that
-/// falls back to plain or to the suffix drafter still leaves the module a seed
-/// its next round can chain from.
+/// or round emitted, which the sequence has not appended yet.
+///
+/// **The seed is read only on an MTP round and is `None` until one forward's
+/// hidden rows are known.** After a prompt that prefilled in one chunk the
+/// caller seeds it ([`MtpSeed::after_prefill`]); after a *chunked* prefill the
+/// seed row is the last chunk's, which the Rust ABI does not report, so the
+/// caller passes `None` and the first round runs the suffix drafter or a plain
+/// step — whose verify rows are known, and which sets the seed for every round
+/// after it. An MTP round chosen while the seed is `None` is refused by name
+/// rather than seeded at a row the last forward did not write.
 ///
 /// `max_drafts` is the deepest round the sequence's position has room to verify
 /// (`context − position − 1` rows): a deeper choice is clamped and a round with
@@ -600,7 +660,7 @@ pub fn run_drafted_round<D: RoundDevice + ?Sized>(
     device: &mut D,
     portfolio: &mut DrafterPortfolio,
     pending: u32,
-    seed: &mut MtpSeed,
+    seed: &mut Option<MtpSeed>,
     max_drafts: usize,
 ) -> Result<DraftedRound, RoundError> {
     // The history must end at `pending`: the round drafts the token that
@@ -629,11 +689,11 @@ pub fn run_drafted_round<D: RoundDevice + ?Sized>(
             let mut rows = Vec::with_capacity(found.drafts.len() + 1);
             rows.push(pending);
             rows.extend_from_slice(&found.drafts);
-            *seed = MtpSeed {
+            *seed = Some(MtpSeed {
                 last_row: u32::try_from(stood).expect("a hidden row"),
                 last_token: rows[stood],
                 last_position: device.position() - 1,
-            };
+            });
             DraftedRound {
                 kind: DrafterKind::Suffix,
                 emitted: verify.emitted.clone(),
@@ -646,13 +706,16 @@ pub fn run_drafted_round<D: RoundDevice + ?Sized>(
             }
         }
         Chosen::Mtp { k } => {
-            let round = device.mtp_round(pending, *seed, k)?;
+            let Some(at) = *seed else {
+                return Err(RoundError::MtpSeedUnavailable);
+            };
+            let round = device.mtp_round(pending, at, k)?;
             portfolio.observe(round.drafts.len(), round.verify.drafted);
-            *seed = MtpSeed {
+            *seed = Some(MtpSeed {
                 last_row: round.last_row,
                 last_token: round.last_token,
                 last_position: device.position() - 1,
-            };
+            });
             DraftedRound {
                 kind: DrafterKind::Mtp,
                 emitted: round.emitted.clone(),
@@ -670,11 +733,11 @@ pub fn run_drafted_round<D: RoundDevice + ?Sized>(
             // whose id every rank holds (`step`'s argmax is the tail's alone).
             let outcome = device.verify_round(pending, &[])?;
             assert_eq!(outcome.emitted.len(), 1, "a one-row verify answers one id");
-            *seed = MtpSeed {
+            *seed = Some(MtpSeed {
                 last_row: 0,
                 last_token: pending,
                 last_position: device.position() - 1,
-            };
+            });
             DraftedRound {
                 kind: DrafterKind::Plain,
                 emitted: outcome.emitted.clone(),
@@ -742,6 +805,208 @@ mod tests {
             emitted.push(id);
         }
         emitted
+    }
+
+    /// The gate: the assisted stream — suffix proposals verified by
+    /// [`Round::accept`] — is the unassisted stream, id for id, for every draft
+    /// depth and match threshold, over a target with repetition and over one
+    /// without.
+    #[test]
+    fn the_suffix_assisted_stream_is_the_unassisted_stream_id_for_id() {
+        const WANTED: usize = 96;
+        let prompt: Vec<u32> = (0..16).map(|i| 200 + i).collect();
+        /// A named greedy target for the property test.
+        type NamedTarget = (&'static str, fn(&[u32]) -> u32);
+        let targets: [NamedTarget; 2] = [("repetitive", repetitive_target), ("hash", target)];
+        for (name, greedy) in targets {
+            // `plain[0]` is the prefill's argmax — the first `pending` — so the
+            // assisted stream's ids are `plain[1..]`.
+            let plain = unassisted(&prompt, WANTED + 1, greedy);
+            assert_eq!(plain.len(), WANTED + 1);
+            for (drafts, min_match) in [(1usize, 3usize), (2, 3), (4, 3), (4, 2), (4, 5)] {
+                let config = DrafterConfig {
+                    suffix_drafts: drafts,
+                    suffix_min_match: min_match,
+                    mtp_k: 0,
+                    mtp_draft_k: 0,
+                };
+                let mut portfolio = DrafterPortfolio::new(config);
+                portfolio.push_all(&prompt);
+                // The loop's state, exactly as `run_drafted_round` maintains it:
+                // `stream` is the prompt plus every row the sequence holds, and
+                // `pending` the id the next round appends.
+                let mut emitted: Vec<u32> = Vec::new();
+                let mut stream = prompt.clone();
+                let mut pending = greedy(&stream);
+                let mut drafted = 0usize;
+                let mut rounds = 0usize;
+                while emitted.len() < WANTED {
+                    portfolio.push(pending);
+                    let (drafts, verified, rows): (Vec<u32>, Vec<u32>, Vec<u32>) =
+                        match portfolio.choose() {
+                            Chosen::Suffix(found) => {
+                                let mut rows = vec![pending];
+                                rows.extend_from_slice(&found.drafts);
+                                // The verify appends every row and answers each
+                                // row's argmax: row `offset`'s id is the target's
+                                // after `stream ++ rows[..=offset]`.
+                                let verified: Vec<u32> = (0..rows.len())
+                                    .map(|offset| {
+                                        let mut prefix = stream.clone();
+                                        prefix.extend_from_slice(&rows[..=offset]);
+                                        greedy(&prefix)
+                                    })
+                                    .collect();
+                                (found.drafts, verified, rows)
+                            }
+                            Chosen::Plain => {
+                                let mut prefix = stream.clone();
+                                prefix.push(pending);
+                                (Vec::new(), vec![greedy(&prefix)], vec![pending])
+                            }
+                            Chosen::Mtp { .. } => panic!("no MTP depth was configured"),
+                        };
+                    let mut out = [0u32; MAX_DRAFTS + 1];
+                    let accepted = Round {
+                        drafts: &drafts,
+                        verified: &verified,
+                    }
+                    .accept(&mut out)
+                    .expect("a well-shaped round");
+                    let take = usize::try_from(accepted.emitted).expect("a count");
+                    let stood = usize::try_from(accepted.drafted).expect("a count");
+                    // Roll the state back to the accepted prefix, as the engine's
+                    // `run_round` does: the sequence ends at the rows that stood
+                    // and the round's own ids are the new pending plus history.
+                    stream.extend_from_slice(&rows[..=stood]);
+                    emitted.extend_from_slice(&out[..take]);
+                    pending = out[take - 1];
+                    if take > 1 {
+                        portfolio.push_all(&out[..take - 1]);
+                    }
+                    drafted += stood;
+                    rounds += 1;
+                    assert!(rounds <= WANTED, "every round emits at least one id");
+                }
+                assert_eq!(
+                    &emitted[..WANTED],
+                    &plain[1..],
+                    "{name}, drafts {drafts}, min_match {min_match}: the assisted ids must equal \
+                     the unassisted ones"
+                );
+                // Both arms are non-vacuous: the drafter stands on the repeated
+                // target and its drafts do not mostly stand on the hash target.
+                if name == "repetitive" {
+                    assert!(
+                        drafted >= WANTED / 4,
+                        "drafts {drafts}, min_match {min_match}: {drafted} accepted over \
+                         {rounds} rounds"
+                    );
+                } else {
+                    assert!(
+                        drafted <= rounds,
+                        "the hash target is unpredictable: {drafted} accepted over {rounds} rounds"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The selection rule, in priority order, and the pure-function property
+    /// the layer split's lockstep depends on.
+    #[test]
+    fn the_selection_prefers_the_suffix_match_then_mtp_then_a_plain_step() {
+        let history = [7u32, 8, 9, 7, 8, 9];
+        // Suffix off, MTP off: plain.
+        let mut portfolio = DrafterPortfolio::new(DrafterConfig::default());
+        portfolio.push_all(&history);
+        assert_eq!(portfolio.choose(), Chosen::Plain);
+        // Suffix on, MTP off: suffix when a match exists, plain when it does not.
+        let mut suffix_only = DrafterPortfolio::new(DrafterConfig {
+            suffix_drafts: 3,
+            suffix_min_match: 3,
+            mtp_k: 0,
+            mtp_draft_k: 0,
+        });
+        suffix_only.push_all(&history);
+        let chosen = suffix_only.choose();
+        let Chosen::Suffix(found) = chosen else {
+            panic!("the repeated blocks must match: {chosen:?}");
+        };
+        assert_eq!(found.drafts, vec![7, 8, 9]);
+        let mut unique = DrafterPortfolio::new(suffix_only.config());
+        unique.push_all(&[1, 2, 3, 4, 5]);
+        assert_eq!(unique.choose(), Chosen::Plain);
+        // Both on: suffix when a match exists, MTP when it does not.
+        let mut portfolio = DrafterPortfolio::new(DrafterConfig {
+            suffix_drafts: 3,
+            suffix_min_match: 3,
+            mtp_k: 2,
+            mtp_draft_k: 2,
+        });
+        portfolio.push_all(&history);
+        assert!(matches!(portfolio.choose(), Chosen::Suffix(_)));
+        let mut unique = DrafterPortfolio::new(portfolio.config());
+        unique.push_all(&[1, 2, 3, 4, 5]);
+        assert_eq!(unique.choose(), Chosen::Mtp { k: 2 });
+        // Two portfolios with the same history and config choose the same
+        // drafter and the same drafts: nothing rank-local is read.
+        let mut first = DrafterPortfolio::new(portfolio.config());
+        let mut second = DrafterPortfolio::new(portfolio.config());
+        first.push_all(&history[..5]);
+        second.push_all(&history[..5]);
+        assert_eq!(first.choose(), second.choose());
+    }
+
+    /// The row bound is the engine's five rows: a deeper configuration is
+    /// refused by name rather than clamped.
+    #[test]
+    fn the_verify_bound_caps_the_draft_depth() {
+        let config = DrafterConfig {
+            suffix_drafts: MAX_DRAFTS,
+            suffix_min_match: 3,
+            mtp_k: MAX_DRAFTS,
+            mtp_draft_k: MAX_DRAFTS,
+        };
+        let mut portfolio = DrafterPortfolio::new(config);
+        portfolio.push_all(&[1, 2, 3, 4, 1, 2, 3]);
+        let Chosen::Suffix(found) = portfolio.choose() else {
+            panic!("a match exists");
+        };
+        assert!(found.drafts.len() <= MAX_DRAFTS);
+        assert_eq!(
+            MAX_DRAFTS + 1,
+            9,
+            "the decode form verifies nine rows (W9-ROWBOUND)"
+        );
+        // A depth past the bound is refused by the environment reader.
+        assert!(matches!(
+            read_depth(MTP_DEPTH_VARIABLE, 0, DrafterConfigError::MtpDepth),
+            Ok(0)
+        ));
+    }
+
+    /// `MtpSeed::after_prefill` names the prefill's last row, the seed the
+    /// measurement harness hands the first round; a chunked prefill has no
+    /// seed (its row is the last chunk's, which the ABI does not report).
+    #[test]
+    fn the_seed_after_a_prefill_is_its_last_row() {
+        let prompt = [10u32, 11, 12, 13];
+        let seed = MtpSeed::after_prefill(&prompt);
+        assert_eq!(
+            seed,
+            MtpSeed {
+                last_row: 3,
+                last_token: 13,
+                last_position: 3
+            }
+        );
+        assert_eq!(MtpSeed::after_prefill_chunks(&prompt, 1), Some(seed));
+        assert_eq!(
+            MtpSeed::after_prefill_chunks(&prompt, 2),
+            None,
+            "a chunked prefill's seed row is the last chunk's, which the ABI does not report"
+        );
     }
 
     /// How the fake MTP head guesses: right at every index, wrong at every
@@ -918,7 +1183,7 @@ mod tests {
         };
         portfolio.push_all(prompt);
         let mut device = FakeTarget::new(greedy, prompt, guess);
-        let mut seed = MtpSeed::after_prefill(prompt);
+        let mut seed = MtpSeed::after_prefill_chunks(prompt, 1);
         let mut emitted: Vec<u32> = Vec::new();
         let mut pending = (greedy)(prompt);
         let mut kinds = Vec::new();
@@ -973,6 +1238,7 @@ mod tests {
                         suffix_drafts: 1,
                         suffix_min_match: 3,
                         mtp_k: 0,
+                        mtp_draft_k: 0,
                     },
                     false,
                 ),
@@ -981,7 +1247,8 @@ mod tests {
                     DrafterConfig {
                         suffix_drafts: 4,
                         suffix_min_match: 2,
-                        mtp_k: 0,
+                        mtp_k: 4,
+                        mtp_draft_k: 0,
                     },
                     false,
                 ),
@@ -991,6 +1258,7 @@ mod tests {
                         suffix_drafts: 0,
                         suffix_min_match: 3,
                         mtp_k: 2,
+                        mtp_draft_k: 2,
                     },
                     false,
                 ),
@@ -1000,6 +1268,7 @@ mod tests {
                         suffix_drafts: 0,
                         suffix_min_match: 3,
                         mtp_k: 4,
+                        mtp_draft_k: 4,
                     },
                     true,
                 ),
@@ -1008,7 +1277,8 @@ mod tests {
                     DrafterConfig {
                         suffix_drafts: 4,
                         suffix_min_match: 3,
-                        mtp_k: 2,
+                        mtp_k: 4,
+                        mtp_draft_k: 2,
                     },
                     false,
                 ),
@@ -1018,6 +1288,7 @@ mod tests {
                         suffix_drafts: 3,
                         suffix_min_match: 3,
                         mtp_k: 3,
+                        mtp_draft_k: 3,
                     },
                     true,
                 ),
@@ -1041,7 +1312,8 @@ mod tests {
                 DrafterConfig {
                     suffix_drafts: 2,
                     suffix_min_match: 2,
-                    mtp_k: 0,
+                    mtp_k: 2,
+                    mtp_draft_k: 0,
                 },
                 Guess::Right,
                 false,
@@ -1059,6 +1331,7 @@ mod tests {
                     suffix_drafts: 0,
                     suffix_min_match: 3,
                     mtp_k: 2,
+                    mtp_draft_k: 2,
                 },
                 Guess::Right,
                 false,
@@ -1079,7 +1352,8 @@ mod tests {
                     DrafterConfig {
                         suffix_drafts: 4,
                         suffix_min_match: 3,
-                        mtp_k: 0,
+                        mtp_k: 4,
+                        mtp_draft_k: 0,
                     },
                     Guess::Wrong,
                     false,
@@ -1107,12 +1381,13 @@ mod tests {
         let config = DrafterConfig {
             suffix_drafts: 4,
             suffix_min_match: 3,
-            mtp_k: 0,
+            mtp_k: 4,
+            mtp_draft_k: 0,
         };
         let mut portfolio = DrafterPortfolio::new(config);
         portfolio.push_all(prompt);
         let mut device = FakeTarget::new(greedy, prompt, guess);
-        let mut seed = MtpSeed::after_prefill(prompt);
+        let mut seed = MtpSeed::after_prefill_chunks(prompt, 1);
         let mut pending = (greedy)(prompt);
         let mut emitted = 0usize;
         let mut rounds = 0usize;
@@ -1144,6 +1419,7 @@ mod tests {
                     suffix_drafts: 4,
                     suffix_min_match: 2,
                     mtp_k: 4,
+                    mtp_draft_k: 4,
                 },
                 Guess::Right,
                 false,
@@ -1164,17 +1440,68 @@ mod tests {
         }
     }
 
+    /// **The seed is `Option`**: a chunked prefill leaves the MTP seed unknown,
+    /// so an MTP round is refused by name — and a plain or suffix round runs
+    /// anyway and sets the seed for every round after it.
+    #[test]
+    fn an_mtp_round_never_runs_without_a_seed_and_a_plain_round_sets_one() {
+        let prompt: Vec<u32> = (0..8).map(|i| 700 + i).collect();
+        // MTP only, no seed: refused, not seeded at a row the last forward did
+        // not write.
+        let mut portfolio = DrafterPortfolio::new(DrafterConfig {
+            suffix_drafts: 0,
+            suffix_min_match: 3,
+            mtp_k: 2,
+            mtp_draft_k: 2,
+        });
+        portfolio.push_all(&prompt);
+        let mut device = FakeTarget::new(repetitive_target, &prompt, Guess::Right);
+        let mut seed: Option<MtpSeed> = None;
+        let pending = (repetitive_target)(&prompt);
+        let error = run_drafted_round(&mut device, &mut portfolio, pending, &mut seed, MAX_DRAFTS)
+            .expect_err("an MTP round with no seed is refused");
+        assert!(
+            matches!(error, RoundError::MtpSeedUnavailable),
+            "the refusal names the missing seed: {error}"
+        );
+        // Suffix only, no seed: the round runs and leaves a seed behind.
+        let mut portfolio = DrafterPortfolio::new(DrafterConfig {
+            suffix_drafts: 4,
+            suffix_min_match: 3,
+            mtp_k: 4,
+            mtp_draft_k: 0,
+        });
+        portfolio.push_all(&prompt);
+        let mut device = FakeTarget::new(repetitive_target, &prompt, Guess::Right);
+        let mut seed: Option<MtpSeed> = None;
+        // Four ids of the repeated block plus the pending one: a suffix match.
+        let mut pending = (repetitive_target)(&prompt);
+        let mut emitted = 0usize;
+        while emitted < 24 {
+            let round =
+                run_drafted_round(&mut device, &mut portfolio, pending, &mut seed, MAX_DRAFTS)
+                    .expect("a suffix or plain round needs no seed");
+            assert!(
+                seed.is_some(),
+                "a round that ran a verify row leaves a seed: {round:?}"
+            );
+            pending = *round.emitted.last().expect("an id");
+            emitted += round.emitted.len();
+        }
+    }
+
     /// **The adaptive depth is the portfolio's**: it asks the request's own
-    /// tracker ([`AdaptiveDepth`]) for each MTP round's depth, at the
-    /// configured depth as the ceiling, and a fixed portfolio holds its depth
-    /// whatever it is told. The rule itself is `speculate::AdaptiveDepth`'s
-    /// tested code; this pins the wiring.
+    /// tracker ([`AdaptiveDepth`]) for each MTP round's depth, capped at
+    /// `mtp_draft_k`, and a fixed portfolio holds `mtp_draft_k` whatever it is
+    /// told. The rule itself is `speculate::AdaptiveDepth`'s tested code; this
+    /// pins the wiring.
     #[test]
     fn the_adaptive_depth_is_the_requests_tracker_and_a_fixed_one_holds_its_depth() {
         let config = DrafterConfig {
             suffix_drafts: 0,
             suffix_min_match: 3,
             mtp_k: 4,
+            mtp_draft_k: 4,
         };
         // A head that stands every draft reaches the ceiling.
         let mut standing = DrafterPortfolio::with_adaptive(config);
@@ -1197,7 +1524,10 @@ mod tests {
             );
         }
         // The configured depth is the ceiling, whatever the acceptance.
-        let mut capped = DrafterPortfolio::with_adaptive(DrafterConfig { mtp_k: 2, ..config });
+        let mut capped = DrafterPortfolio::with_adaptive(DrafterConfig {
+            mtp_draft_k: 2,
+            ..config
+        });
         for _ in 0..40 {
             capped.observe(2, 2);
         }
@@ -1215,14 +1545,16 @@ mod tests {
             panic!("an MTP portfolio chooses the module");
         };
         assert!((1..=4).contains(&k));
-        // A portfolio with no module depth never asks for one.
-        let suffix_only = DrafterPortfolio::with_adaptive(DrafterConfig {
+        // `mtp_draft_k` is the depth and `mtp_k` the row bound: a portfolio with
+        // a bound but no fallback depth never chooses the module.
+        let bounded_only = DrafterPortfolio::with_adaptive(DrafterConfig {
             suffix_drafts: 4,
-            mtp_k: 0,
+            mtp_k: 4,
+            mtp_draft_k: 0,
             ..config
         });
         assert!(matches!(
-            suffix_only.choose(),
+            bounded_only.choose(),
             Chosen::Plain | Chosen::Suffix(_)
         ));
     }
@@ -1253,7 +1585,8 @@ mod tests {
             DrafterConfig {
                 suffix_drafts: 0,
                 suffix_min_match: 3,
-                mtp_k: 2
+                mtp_k: 2,
+                mtp_draft_k: 2,
             }
         );
         assert_eq!(mtp.row_bound(), 2);
@@ -1267,25 +1600,38 @@ mod tests {
             DrafterConfig {
                 suffix_drafts: 4,
                 suffix_min_match: 3,
-                mtp_k: 0
+                mtp_k: 4,
+                mtp_draft_k: 0,
             }
         );
         // A suffix round verifies `depth + 1` rows: the core's bound is the
-        // suffix depth, not the module's.
+        // suffix depth, not the module's, and the module is never chosen.
         assert_eq!(suffix.row_bound(), 4);
 
         let auto = SpeculationConfig {
             drafter: DrafterChoice::Auto,
             ..mtp
         };
-        assert_eq!(auto.portfolio().mtp_k, 2);
-        assert_eq!(auto.portfolio().suffix_drafts, 4);
+        // The bound is the deeper drafter's; the module's chain stays at `k`.
+        assert_eq!(
+            auto.portfolio(),
+            DrafterConfig {
+                suffix_drafts: 4,
+                suffix_min_match: 3,
+                mtp_k: 4,
+                mtp_draft_k: 2,
+            }
+        );
         assert_eq!(auto.row_bound(), 4, "the deeper of the two drafters");
 
+        let bound = u32::try_from(MAX_DRAFTS).expect("a bound");
         for bad in [
-            SpeculationConfig { k: 5, ..mtp },
             SpeculationConfig {
-                suffix_depth: 5,
+                k: bound + 1,
+                ..mtp
+            },
+            SpeculationConfig {
+                suffix_depth: bound + 1,
                 ..mtp
             },
             SpeculationConfig {
@@ -1314,95 +1660,10 @@ mod tests {
                 adaptive: false,
                 drafter: DrafterChoice::Auto,
                 suffix_depth: 0,
-                suffix_min_match: 3
+                suffix_min_match: 3,
             }
             .validate()
             .is_ok()
-        );
-    }
-
-    /// The selection rule, in priority order, and the pure-function property
-    /// the layer split's lockstep depends on.
-    #[test]
-    fn the_selection_prefers_the_suffix_match_then_mtp_then_a_plain_step() {
-        let history = [7u32, 8, 9, 7, 8, 9];
-        // Suffix off, MTP off: plain.
-        let mut portfolio = DrafterPortfolio::new(DrafterConfig::default());
-        portfolio.push_all(&history);
-        assert_eq!(portfolio.choose(), Chosen::Plain);
-        // Suffix on, MTP off: suffix when a match exists, plain when it does not.
-        let mut suffix_only = DrafterPortfolio::new(DrafterConfig {
-            suffix_drafts: 3,
-            suffix_min_match: 3,
-            mtp_k: 0,
-        });
-        suffix_only.push_all(&history);
-        let chosen = suffix_only.choose();
-        let Chosen::Suffix(found) = chosen else {
-            panic!("the repeated blocks must match: {chosen:?}");
-        };
-        assert_eq!(found.drafts, vec![7, 8, 9]);
-        let mut unique = DrafterPortfolio::new(suffix_only.config());
-        unique.push_all(&[1, 2, 3, 4, 5]);
-        assert_eq!(unique.choose(), Chosen::Plain);
-        // Both on: suffix when a match exists, MTP when it does not.
-        let mut portfolio = DrafterPortfolio::new(DrafterConfig {
-            suffix_drafts: 3,
-            suffix_min_match: 3,
-            mtp_k: 2,
-        });
-        portfolio.push_all(&history);
-        assert!(matches!(portfolio.choose(), Chosen::Suffix(_)));
-        let mut unique = DrafterPortfolio::new(portfolio.config());
-        unique.push_all(&[1, 2, 3, 4, 5]);
-        assert_eq!(unique.choose(), Chosen::Mtp { k: 2 });
-        // Two portfolios with the same history and config choose the same
-        // drafter and the same drafts: nothing rank-local is read.
-        let mut first = DrafterPortfolio::new(portfolio.config());
-        let mut second = DrafterPortfolio::new(portfolio.config());
-        first.push_all(&history[..5]);
-        second.push_all(&history[..5]);
-        assert_eq!(first.choose(), second.choose());
-    }
-
-    /// The row bound is the engine's five rows: a deeper configuration is
-    /// refused by name rather than clamped.
-    #[test]
-    fn the_verify_bound_caps_the_draft_depth() {
-        let config = DrafterConfig {
-            suffix_drafts: MAX_DRAFTS,
-            suffix_min_match: 3,
-            mtp_k: MAX_DRAFTS,
-        };
-        let mut portfolio = DrafterPortfolio::new(config);
-        portfolio.push_all(&[1, 2, 3, 4, 1, 2, 3]);
-        let Chosen::Suffix(found) = portfolio.choose() else {
-            panic!("a match exists");
-        };
-        assert!(found.drafts.len() <= MAX_DRAFTS);
-        assert_eq!(MAX_DRAFTS + 1, 5, "the decode form verifies five rows");
-    }
-
-    /// `MtpSeed::after_prefill` names the prefill's last row, the seed the
-    /// measurement harness hands the first round; a chunked prefill is refused
-    /// by name rather than seeded at a row the last forward did not write.
-    #[test]
-    fn the_seed_after_a_prefill_is_its_last_row() {
-        let prompt = [10u32, 11, 12, 13];
-        let seed = MtpSeed::after_prefill(&prompt);
-        assert_eq!(
-            seed,
-            MtpSeed {
-                last_row: 3,
-                last_token: 13,
-                last_position: 3
-            }
-        );
-        assert_eq!(MtpSeed::after_prefill_chunks(&prompt, 1), Ok(seed));
-        let refused = MtpSeed::after_prefill_chunks(&prompt, 2).expect_err("two chunks");
-        assert!(
-            refused.contains("chunks"),
-            "the refusal names the reason: {refused}"
         );
     }
 

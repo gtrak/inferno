@@ -2127,9 +2127,15 @@ fn run_open_sequence(
 /// The drafted decode loop's state for one request: the portfolio (which
 /// drafter, at which depth, over which history), the MTP seed and the four
 /// ranks as the round's device.
+///
+/// The seed is `Some` because this loop only runs over a prompt that prefilled
+/// in one forward ([`speculation_refusal`]): the prompt's last row is the last
+/// forward's, so `MtpSeed::after_prefill` names a row that exists. (A chunked
+/// prefill is the case W9-SUFFIX2's `Option<MtpSeed>` and
+/// `RoundError::MtpSeedUnavailable` exist for.)
 struct Drafted<'a> {
     portfolio: DrafterPortfolio,
-    seed: MtpSeed,
+    seed: Option<MtpSeed>,
     device: ClusterRounds<'a>,
 }
 
@@ -2241,7 +2247,10 @@ fn start_drafted<'a>(
         }
         return Ok(None);
     }
-    if settings.portfolio().mtp_k > 0 {
+    // The draft module's KV is filled only when the portfolio can choose the
+    // module: `mtp_draft_k` is the depth its fallback chains (`mtp_k` is the
+    // core's row bound and may be non-zero for a suffix-only deployment).
+    if settings.portfolio().mtp_draft_k > 0 {
         let nanos = draft_prefill_on_ranks(cluster, prompt)?;
         inner
             .stats
@@ -2260,7 +2269,7 @@ fn start_drafted<'a>(
     portfolio.push_all(prompt);
     Ok(Some(Drafted {
         portfolio,
-        seed: MtpSeed::after_prefill(prompt),
+        seed: Some(MtpSeed::after_prefill(prompt)),
         device: ClusterRounds {
             cluster,
             position: opened.position,

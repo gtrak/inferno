@@ -283,7 +283,7 @@ include!(concat!(env!("OUT_DIR"), "/core_variables.rs"));
 /// The generated half above cannot take a name away from this one, so the
 /// hand-maintained list shrinks only when a name's reader stops being spelled
 /// as a bare `getenv` call in `core/src`.
-const FOREIGN_VARIABLES: [(&str, &str); 67] = [
+const FOREIGN_VARIABLES: [(&str, &str); 68] = [
     ("alloc_debug", "core/testing_alloc.zig"),
     ("allow_stale", "host/perf/freshness.rs (I-086 escape hatch)"),
     ("bench", "core/kernels/{gemv,moe}.zig benchmark switch"),
@@ -469,6 +469,11 @@ const FOREIGN_VARIABLES: [(&str, &str); 67] = [
     (
         "shard_load",
         "core/weights/shard.zig, host/load/*: the opt-in load",
+    ),
+    (
+        "mtp_draft",
+        "host/src/engine/drafter.rs: the depth the drafter portfolio's MTP \\
+         fallback proposes (`INFERNO_MTP_DRAFT`, default `INFERNO_MTP_K`, W9-SUFFIX2)",
     ),
     (
         "suffix_draft",

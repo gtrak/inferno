@@ -1126,3 +1126,84 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
 - Merged into main (one conflict in host/tests/mtp_measure.rs resolved to MTP-3's conditional
   per-index loop), build clean; re-gated: digest ×2, `mtp_verify` k=3 pass (refill 0.104 ms,
   56.5 s).
+
+## 17:35 (12-18) — wave W10 dispatched (main `308fbcd`): MTP-4 (re-fit adaptive depth), W9-SUFFIX2 (suffix at k=8 on the merged tree), SRV-6 (MTP in the server)
+
+- **MTP-4** (slot-20, resumed MTP-3 lane `f1ae2cfa`): re-fit `RoundCost` from a bracketed
+  k=0..3 window (per-row cost growing with row count — adaptive picks k=3 on B where the measured
+  optimum is k=2, because the constant 5.45 ms vs measured Δ_row 10–17 ms), re-run the bracket;
+  drop the now-unused `snapshot.Snapshot` reservation (36 MB).
+- **W9-SUFFIX2** (slot-15, resumed W9-SUFFIX lane `4a48474f`): re-measure the suffix drafter at
+  **k=8** on the merged tree (W9-ROWBOUND k=8 bound + MTP-3 reject-free rollback + W9-ROW 4.92 ms
+  row) on the structured prompt, A and B, plus the `auto` portfolio; check the offline k=8
+  prediction (64.7 % accept / 5.05 ids/round).
+- **SRV-6** (slot-16, `e98b68fd`): MTP in the server — speculative round in LocalEngine behind
+  config (drafter mtp|suffix|auto, adaptive k, per-token SSE emission), metrics (acceptance,
+  tokens/round, depth, refill), HTTP identity gate (spec on == off id-for-id), end-to-end tok/s.
+
+## 19:40 (12-18) — operator direction: close the base decode gap first; W10-BASE dispatched (slot-19, `90aac098`)
+
+- The base step is 19.94 ms vs basalt's 16.14 ms fixed (+ their 2.80 ms/row vs our 4.92).
+- **W10-BASE**: re-audit the warm step on main `1631f2d` (SKIP=300, four ranks summed); build the
+  per-family **byte budget** from the shapes (bytes/token, achieved GB/s, % of the 474.3 GB/s
+  ceiling); compare with basalt's ~4.4 GB/token at 448 GB/s and their hyper 153 GB/s (34 %);
+  rank the levers (utilization gap, dtype changes — router f32, hyper bf16, dense Q8/FP8/per-layer
+  FP4, PLE — with a KLD risk each; structural re-reads); land the first KLD-neutral arm and run a
+  T=1 probe for any arithmetic arm (rule 20; margin 0.00086).
+
+## 19:50 (12-18) — W9-SUFFIX2 merged (`e3f0811`, `a5cf0c2`+`4762242`+`b644cdd`+`d660a6c`): k=8 measured on the merged tree; the drafter is done, the 9-row verify's working set is the blocker
+
+- `MAX_DRAFTS` aliases `MTP_K_MAX` (8, nine rows); `INFERNO_MTP_DRAFT` is the MTP fallback depth
+  (default `INFERNO_MTP_K`); the MTP seed is `Option<MtpSeed>` so `auto` runs with no chunk pin.
+- Structured prompt S (1,617 tokens): **suffix k=8: 5.09 ids/round, 94.4 % accept (α̂ per index
+  0.778/1.000/0.889/1.000/0.889/1.000/1.000/1.000), 31.59/33.99 tok/s (1.07–1.16× plain
+  29.4)**; **k=4: 35.39 tok/s (1.20×), 3.82 ids/round, 95.0 % accept**; auto 33.72 (1.15×);
+  plain 29.4. k=8 does not beat k=4: its 9-row verify costs 194–215 ms in that regime (5-row
+  119 ms) — a 9-row window routes up to ~90 distinct experts a layer and repeated verifies churn
+  the pool (the gate's first 9-row verify is 70.8 ms → 4.95 ms/row 2→4, 6.80 ms/row 4→9;
+  repeated 108–148 ms). If the 9-row verify cost the gate's 70.8 ms, k=8 would be 81 tok/s
+  (2.75× plain) and k=4 96 tok/s (3.3×) — a pool/verify-row residency question, not a drafter
+  question.
+- Prompt A (periodic): **k=8 74.9–86.4 tok/s (2.2–4.7×), 8.86 ids/round, 0 refills** — the best
+  arm measured on this box at any depth. Prompt B (prose): suffix doesn't fire; auto reduces to
+  MTP k=2 (20.9–24.3 vs 11.5–23.6 bracket).
+- Merged into main, build clean, host lib 199 passed.
+
+## 19:55 (12-18) — MTP-4 merged (`a564277`, `3cf7689`+`d475cfc`+`5d7795a`): dead Snapshot reservation dropped; adaptive depth re-fit
+
+- `3cf7689`: removed the whole-sequence `snapshot.Snapshot` reservation (36 MB/rank) and the
+  unused `inferno_model_sequence_snapshot/restore_loaded` ABI pair; `Snapshot` itself stays (the
+  prefix cache's block checkpoints use it); `reserveVerifyRowPoints` is the per-row region only.
+- `d475cfc`: adaptive depth re-fit — three model errors fixed: expectation is the chain product
+  (not the sum of conditional acceptances); cost fitted on the verify path (fixed 41.7 ms, first
+  added row 13.2 ms, row_decay 0.73, sampling 1.46, advance 0.87; the unassisted k=0 step is
+  excluded from the fit); the per-row cost **falls** with row index in 2–4 rows (A walls
+  43.50/57.63/61.85 → deltas 14.13 → 4.22) because the expert-slab union saturates (231 distinct
+  at 2 rows, 388 at 4). Bracketed window: A k=1 37.39, **k=2 51.50**, k=3 45.50; B k=1 24.54,
+  **k=2 25.81**, k=3 21.77. Adaptive picks k=2 on A → 49.92 tok/s (optimum ✓); on B it settles
+  at k=1 (21.41, contended window) where the measured optimum is k=2 by 5–14 % — residual is
+  arithmetic (k=1/k=2 within 1–2 %/token; threshold needs α₀ > 0.634, B's is 0.63–0.77).
+- Gates: mtp_verify k=3 (refill 0.110 ms), digest ×2, mtp_measure identity k=3 == k=0, host lib
+  202 passed. Merged, build clean.
+
+## 20:00 (12-18) — W10-BASE merged (`deb5183`, `d87102e`): the base step priced — 6.76 GB/token, 80.5 % of the read ceiling; W11 dispatched (HC8, Q8 scales)
+
+- Clean decode 20.098 ms/token (control reproduces 19.94–19.99 to +0.5 %); audit 1,027 launches,
+  19.627 ms recorded in a 22.444 ms audited forward; 0 cold fetches, 0 PCIe slabs.
+- Byte budget: **6,584 MB/token serial + 179 MB head = 6.76 GB/window → 13.88 ms at 474.3 GB/s**;
+  net of the audit's event bracket (2.35 ms) the kernels are **17.27 ms = 382 GB/s = 80.5 % of
+  ceiling**. Step = 13.88 (bytes at ceiling) + 3.40 (ramp/drain) + 2.82 (inter-launch gaps).
+  Every family > 100 MB is at 85–99 % of the ceiling.
+- vs basalt: their 4.4 GB/token is a back-solve of a 22.68 ms window at 448 GB/s (their stage-0
+  families measured 2.6 GB/window ≈ 1.1 GB/token at 170 GB/s aggregate = 38 %); on the served
+  Q8_0-dense + hc8 pack our budget at T=1 is 6.17 GB vs our 6.76 (1.10×). The one like-for-like
+  format excess: **hyper bf16 1,258 MB vs their hc8 712 MB (1.77×)**.
+- Ranked levers: (1) hyper bf16 → hc8 −590 MB, **−1.55 ms/token** (KLD arm; basalt prices it
+  lossless −0.0002 [−0.0014,+0.0011]); (2) dense Q8_0 scales f32 → fp16 −193 MB, −0.45 ms;
+  (3) dense fold-free per layer −383 MB, −0.84 ms (needs a per-layer budget); (4) utilization
+  ~3.4 ms gross but every family sits at its bench/launch floor (only `gemv_bf16_rows` grid 3
+  blocks ~0.15–0.2 ms and router ~0.07 ms are real) — none above the 0.38 ms bar; (5) no weight
+  read twice. Together (1)+(2)+(3) close 2.84 ms of the 3.96 ms base gap.
+- **W11 dispatched**: W11-HC8 (slot-19, `1bcd63d0`) hyper bf16 → int8 (hc8, fp16 scale per 32),
+  default off, T=1 4-chunk probe → 100-chunk T=1 pair → T=66 if flipped; W11-Q8S (slot-18,
+  `0b82dded`) dense Q8_0 scales f32 → fp16 (or bf16), same gate discipline. SRV-6 still running.

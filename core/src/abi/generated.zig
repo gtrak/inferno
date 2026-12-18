@@ -1099,18 +1099,6 @@ pub fn verify() void {
     assert(paramIs(loaded.inferno_model_sequence_draft_advance_loaded, 1, "u32"));
     assert(paramIs(loaded.inferno_model_sequence_draft_advance_loaded, 2, "?*model.loaded.SequenceDraftReport"));
 
-    // loaded.inferno_model_sequence_snapshot_loaded: 1 parameter, i32.
-    assert(isC(loaded.inferno_model_sequence_snapshot_loaded));
-    assert(arity(loaded.inferno_model_sequence_snapshot_loaded) == 1);
-    assert(returns(loaded.inferno_model_sequence_snapshot_loaded, i32));
-    assert(paramIs(loaded.inferno_model_sequence_snapshot_loaded, 0, "?*model.loaded.Sequence"));
-
-    // loaded.inferno_model_sequence_restore_loaded: 1 parameter, i32.
-    assert(isC(loaded.inferno_model_sequence_restore_loaded));
-    assert(arity(loaded.inferno_model_sequence_restore_loaded) == 1);
-    assert(returns(loaded.inferno_model_sequence_restore_loaded, i32));
-    assert(paramIs(loaded.inferno_model_sequence_restore_loaded, 0, "?*model.loaded.Sequence"));
-
     // loaded.inferno_model_sequence_restore_row_loaded: 2 parameters, i32.
     assert(isC(loaded.inferno_model_sequence_restore_row_loaded));
     assert(arity(loaded.inferno_model_sequence_restore_row_loaded) == 2);

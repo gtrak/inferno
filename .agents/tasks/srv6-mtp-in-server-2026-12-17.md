@@ -274,3 +274,64 @@ drafted loop's identity gate over `FakeTarget`.
    `speculate::AdaptiveDepth`'s existing tests plus the portfolio wiring test
    here; the "independent slots" half is vacuous while `LocalEngine` serves one
    request at a time.
+
+---
+
+## 5. The merge with W9-SUFFIX2 + MTP-4 (`1d8fddc`)
+
+Main gained `W9-SUFFIX2` (`e3f0811`: `MAX_DRAFTS = MTP_K_MAX` = 8 drafts / 9
+verify rows, `DrafterConfig.mtp_draft_k` = `INFERNO_MTP_DRAFT` the portfolio's
+MTP fallback depth, `MtpSeed::after_prefill_chunks` returning `Option`, and
+`RoundError::MtpSeedUnavailable` for an MTP round with no seed) and `MTP-4`
+(`a564277`: `speculate::AdaptiveDepth` re-fit — chain-product
+`expected_tokens`, a rolling-mean acceptance with rate 0.25 and a `[f64;
+MTP_K_MAX]` state, the fitted `RoundCost` with `fixed_ns`/`row_decay`/
+`advance_ns` — and `ReplayDisagreement` removed). Merged, not rebased.
+
+**How the two sides combine.**
+
+* `speculate.rs` is main's MTP-4 version (the re-fit and its tests). SRV-6's
+  only change there was a clippy lint.
+* `mtp.rs` keeps `MtpSeedUnavailable` and drops `ReplayDisagreement`, and adds
+  `RoundError::Cluster(String)` — the engine's cluster failure, which the
+  policy sees while the adapter keeps the `ServeFailure` (and its `lost` flag).
+  `run_round` still takes an empty `drafts` slice (SRV-6's plain round).
+* `drafter.rs` keeps both sides' configuration: `SpeculationConfig` /
+  `DrafterChoice` (SRV-6) and `mtp_draft_k` (W9-SUFFIX2) with `MAX_DRAFTS =
+  MTP_K_MAX`. `SpeculationConfig::portfolio()` now fills both MTP numbers:
+  `mtp_k` is the core's row bound (the deeper of the two drafters — a suffix
+  round verifies `suffix_depth + 1` rows) and `mtp_draft_k` the depth the
+  module's chain proposes. `row_bound()` is `portfolio().mtp_k` when enabled.
+* The portfolio keeps SRV-6's adaptive depth (`with_adaptive` / `observe` /
+  `mtp_depth`) over W9-SUFFIX2's `mtp_draft_k`: `choose()` uses `mtp_depth()`
+  when `mtp_draft_k > 0`, which is the adaptive pick capped at `mtp_draft_k`,
+  or `mtp_draft_k` when the portfolio is fixed. `observe` still records only MTP
+  rounds.
+* `run_drafted_round<D: RoundDevice + ?Sized>(device, portfolio, pending, seed:
+  &mut Option<MtpSeed>, max_drafts)`: the suffix and plain arms run with or
+  without a seed and leave `Some(...)`; the MTP arm requires one
+  (`MtpSeedUnavailable` otherwise) and leaves `Some(...)`.
+* `local.rs`'s drafted loop seeds `Some(MtpSeed::after_prefill(prompt))` — it
+  only runs over a prompt that prefilled in one forward (`speculation_refusal`),
+  so the W9-SUFFIX2 `None` path is the refused case there — and fills the draft
+  module's KV only when `portfolio().mtp_draft_k > 0` (the module is chosen only
+  when the fallback depth is non-zero; `mtp_k` may be non-zero for a
+  suffix-only deployment).
+
+**Re-run on the merged tree** (all under `tools/gpu-lock.sh`; the box was
+loaded by another lane's `zig test`, so the walls are not quotable and the
+digests/ids are the gate):
+
+| gate | result |
+|---|---|
+| `cargo build --release`, `cargo clippy --workspace --all-targets -D warnings`, `cargo fmt --check` | clean |
+| `cargo test --release -p inferno-host --lib` | **209 passed**, 0 failed |
+| `cargo test -p inferno-server --release` | all green |
+| `mtp_verify` k = 3 | **green**: 25 control positions, 13 rounds, refill 0.139 ms, ids the recorded chain |
+| `server/tests/mtp_server_identity.rs` (HTTP identity, `k = 2`, adaptive, auto) | **green, 154.4 s**: ids id for id on A/B/structured, deltas 19/19, 24/24, 32/32, raw prompt A the recorded chain; assisted arm 77 rounds, 161 ids, 84 accepted (0.600), 2.09 ids a round, mean depth 1.82, 31 refills at 0.106 ms, draft prefill 789.3 ms — MTP-4's rolling-mean tracker runs one round shallower than MTP-3's beta posterior did (depth 1.82 against 2.14) |
+| `real_determinism` 16,384 | **green**: `ROW-DIGEST 0fbd2d6b82aea526` ×3, 0 of 248,320 logits differ, top-1 279 |
+| `perfbench --scenario decode … --steps 64 --samples 6 --warmup 1` (`INFERNO_DECODE_IDS=1`) | **green**: the same 65 ids in all 7 bursts (`279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237, 866, 1970, 25, 248046, …`), warm step 19.97-20.00 ms/token |
+
+The throughput table in §0 was measured before the merge (MTP-3's tracker);
+the merged tracker is MTP-4's, whose note reports the re-fitted adaptive re-run,
+and the identity arm above is the merged tree's own reading.
