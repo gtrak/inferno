@@ -14,6 +14,7 @@
 //! here may depend on `axum` in return.
 
 pub mod admission;
+pub mod cache;
 pub mod config;
 pub mod engine;
 pub mod load;
