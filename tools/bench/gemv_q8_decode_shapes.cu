@@ -144,12 +144,13 @@ void launch(const Case &c, Buffers &b, int copy) {
             b.codes[copy], b.scales[copy],
             static_cast<const __nv_bfloat16 *>(b.x),
             static_cast<__nv_bfloat16 *>(b.y), c.n, c.k, 1, nullptr, nullptr,
-            c.n);
+            c.n, 0, nullptr, nullptr, nullptr, 0, 0);
     } else if (c.kind == Kind::RowsF32x) {
         gemv_q8_rows_f32x<<<dim3((c.n + kRowsPerBlock - 1) / kRowsPerBlock, 1, 1),
                             kThreads>>>(
             b.codes[copy], b.scales[copy], static_cast<const float *>(b.x),
-            static_cast<float *>(b.y), c.n, c.k, 1, nullptr, nullptr, c.n, 0);
+            static_cast<float *>(b.y), c.n, c.k, 1, nullptr, nullptr, c.n, 0,
+            nullptr, nullptr, nullptr, 0, 0);
     } else if (c.kind == Kind::PairF32x) {
         gemv_q8_pair_f32x<<<dim3((c.n + kRowsPerBlock - 1) / kRowsPerBlock, 2, 1),
                             kThreads>>>(

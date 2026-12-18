@@ -519,11 +519,13 @@ pub const Kernels = struct {
     rope_table_build: kernel.Function,
     rope_apply_rotary: kernel.Function,
     rope_apply_rotary_f16: kernel.Function,
+    rope_apply_rotary_pair: kernel.Function,
     indexer_project: kernel.Function,
     indexer_project_tiled: kernel.Function,
     indexer_project_staged: kernel.Function,
     indexer_norm_rope_q: kernel.Function,
     indexer_append_key: kernel.Function,
+    indexer_norm_rope_q_append_key: kernel.Function,
     indexer_pool_blocks: kernel.Function,
     indexer_block_scores: kernel.Function,
     indexer_block_scores_tc: kernel.Function,
@@ -559,6 +561,7 @@ pub const Kernels = struct {
             .rope_table_build = try module.function("rope_table_build"),
             .rope_apply_rotary = try module.function("rope_apply_rotary"),
             .rope_apply_rotary_f16 = try module.function("rope_apply_rotary_f16"),
+            .rope_apply_rotary_pair = try module.function("rope_apply_rotary_pair"),
             .indexer_project = try module.function("indexer_project"),
             .indexer_project_tiled = try module.function("indexer_project_tiled"),
             .indexer_project_staged = try module.function(
@@ -566,6 +569,7 @@ pub const Kernels = struct {
             ),
             .indexer_norm_rope_q = try module.function("indexer_norm_rope_q"),
             .indexer_append_key = try module.function("indexer_append_key"),
+            .indexer_norm_rope_q_append_key = try module.function("indexer_norm_rope_q_append_key"),
             .indexer_pool_blocks = try module.function("indexer_pool_blocks"),
             .indexer_block_scores = try module.function(
                 "indexer_block_scores",
@@ -922,6 +926,66 @@ pub const Attention = struct {
         );
     }
 
+    /// Both bf16 rotations of a decode step - the query's and the key's - in
+    /// one launch (`rope_apply_rotary_pair`).
+    ///
+    /// Each element's rotation is `applyRope`'s own: the pair kernel calls the
+    /// same per-pair body with each buffer's flat index, so a word here is the
+    /// word two launches wrote. It is the bf16 arm only: the fp16 KV cache's key
+    /// rounds to ten mantissa bits, which is another kernel and another
+    /// rounding, so that arm keeps its two launches.
+    pub fn applyRopePair(
+        self: *const Attention,
+        first: RopeApplyArgs,
+        second: RopeApplyArgs,
+    ) !void {
+        assert(first.values != 0 and second.values != 0);
+        assert(first.rows > 0 and first.rows == second.rows);
+        assert(first.heads > 0 and second.heads > 0);
+        assert(first.head_dim == second.head_dim);
+        assert(first.rotary_dim == second.rotary_dim);
+        assert(first.rotary_dim % 2 == 0);
+        assert(first.cos.pointer == second.cos.pointer);
+        assert(first.sin.pointer == second.sin.pointer);
+        assert(first.positions == second.positions);
+        assert(!first.kv_fp16 and !second.kv_fp16);
+
+        try epochs.check("attention.apply_rope", &.{
+            .{ .label = "rope_cos", .pointer = first.cos.pointer, .access = .read },
+            .{ .label = "rope_sin", .pointer = first.sin.pointer, .access = .read },
+        });
+        var first_values = first.values;
+        var first_heads: u32 = first.heads;
+        var second_values = second.values;
+        var second_heads: u32 = second.heads;
+        var cos = first.cos.pointer;
+        var sin = first.sin.pointer;
+        var positions = first.positions;
+        var rows: u32 = first.rows;
+        var head_dim: u32 = first.head_dim;
+        var rotary_dim: u32 = first.rotary_dim;
+        const pairs = rotaryPairs(first.rotary_dim);
+        const total: u64 = @as(u64, first.rows) *
+            (first.heads + second.heads) * pairs;
+        const blocks: u32 = @intCast(
+            std.math.divCeil(u64, total, rope_apply_threads) catch unreachable,
+        );
+        const arguments = [_]?*anyopaque{
+            @ptrCast(&first_values),  @ptrCast(&first_heads),
+            @ptrCast(&second_values), @ptrCast(&second_heads),
+            @ptrCast(&cos),           @ptrCast(&sin),
+            @ptrCast(&positions),     @ptrCast(&rows),
+            @ptrCast(&head_dim),      @ptrCast(&rotary_dim),
+        };
+        try self.kernels.rope_apply_rotary_pair.launch(
+            .{ blocks, 1, 1 },
+            .{ rope_apply_threads, 1, 1 },
+            0,
+            self.stream.handle,
+            arguments[0..],
+        );
+    }
+
     /// Runs the six indexer stages: project, norm+rotate, append, pool, score,
     /// select.
     ///
@@ -945,8 +1009,10 @@ pub const Attention = struct {
         const blocks = args.arena_length / shapes.compress_ratio;
         assert(args.first_block <= blocks);
         try self.project(&args, width);
-        try self.normQueries(&args);
-        try self.appendKeys(&args);
+        // Stages two and three in **one launch**: the per-head query norm and
+        // rotation, and the raw key append, both read this step's projected row
+        // (`indexer_norm_rope_q_append_key`).
+        try self.normQueriesAndAppendKeys(&args);
         if (blocks > args.first_block) {
             try self.poolBlocks(&args, blocks - args.first_block);
         } else {
@@ -1092,6 +1158,52 @@ pub const Attention = struct {
         };
         try self.kernels.indexer_norm_rope_q.launch(
             .{ args.rows, shapes.index_heads, 1 },
+            .{ index_threads, 1, 1 },
+            0,
+            self.stream.handle,
+            arguments[0..],
+        );
+    }
+
+    /// Stages two and three in one launch: `normQueries`' blocks on
+    /// `blockIdx.y < index_heads` and `appendKeys`' on the grid's last column.
+    /// Each block runs the single-stage kernel's own body, so a word here is the
+    /// word two launches wrote.
+    fn normQueriesAndAppendKeys(
+        self: *const Attention,
+        args: *const IndexerArgs,
+    ) !void {
+        assert(args.rows > 0);
+        assert(args.arena_length > 0);
+        assert(args.shapes.index_heads > 0);
+
+        const shapes = args.shapes;
+        var projected = args.projected;
+        var q_layernorm = args.q_layernorm;
+        var queries = args.queries;
+        var index_keys = args.index_keys;
+        var cos = args.cos;
+        var sin = args.sin;
+        var positions = args.positions;
+        var rows: u32 = args.rows;
+        var index_heads: u32 = shapes.index_heads;
+        var index_kv_heads: u32 = shapes.index_kv_heads;
+        var index_dim: u32 = shapes.index_dim;
+        var rotary_dim: u32 = shapes.rotary_dim;
+        var arena_length: u32 = args.arena_length;
+        var eps: f32 = shapes.eps;
+        const arguments = [_]?*anyopaque{
+            @ptrCast(&projected),    @ptrCast(&q_layernorm),
+            @ptrCast(&queries),      @ptrCast(&index_keys),
+            @ptrCast(&cos),          @ptrCast(&sin),
+            @ptrCast(&positions),    @ptrCast(&rows),
+            @ptrCast(&index_heads),  @ptrCast(&index_kv_heads),
+            @ptrCast(&index_dim),    @ptrCast(&rotary_dim),
+            @ptrCast(&arena_length), @ptrCast(&eps),
+        };
+        assert(arguments.len == 14);
+        try self.kernels.indexer_norm_rope_q_append_key.launch(
+            .{ args.rows, shapes.index_heads + 1, 1 },
             .{ index_threads, 1, 1 },
             0,
             self.stream.handle,
@@ -5399,6 +5511,225 @@ test "rope tables and rotation match the fp32 reference" {
     try checkRope(&harness, shapesFromConfig(config), 12);
     try checkRopeFp16(&harness, Shapes.real, 37);
     try checkRopeFp16(&harness, shapesFromConfig(config), 12);
+}
+
+/// Byte-for-byte comparison of the paired bf16 rotation against the two
+/// launches: the decode step rotates the query and the key over the same
+/// positions and tables, and the pair kernel runs each element's own rotation,
+/// so every word must be the word `applyRope` wrote.
+fn checkRopePair(harness: *Harness, shapes: Shapes, rows: u32, first_heads: u32, second_heads: u32) !void {
+    assert(rows > 0 and first_heads > 0 and second_heads > 0);
+    assert(shapes.rotary_dim > 0);
+
+    const allocator = harness.allocator;
+    const rotary = shapes.rotary_dim;
+    shapes.validate();
+    const cos = try allocator.alloc(f32, rows * rotary);
+    defer allocator.free(cos);
+    const sin = try allocator.alloc(f32, rows * rotary);
+    defer allocator.free(sin);
+    try buildTables(harness, shapes, rows, .{ 0, 7, 13 }, cos, sin);
+    const position_ids = try allocator.alloc(i32, rows);
+    defer allocator.free(position_ids);
+    for (position_ids, 0..) |*slot, row| slot.* = @intCast(row);
+
+    const first_count = @as(usize, rows) * first_heads * shapes.head_dim;
+    const second_count = @as(usize, rows) * second_heads * shapes.head_dim;
+    const first_values = try randomValues(allocator, first_count, 0x51ce_0101);
+    defer allocator.free(first_values);
+    const second_values = try randomValues(allocator, second_count, 0x51ce_0102);
+    defer allocator.free(second_values);
+    roundTripBf16(first_values);
+    roundTripBf16(second_values);
+
+    // The two launches, on one pair of buffers.
+    const scan_first = try harness.uploadBf16(first_values);
+    const scan_second = try harness.uploadBf16(second_values);
+    const device_positions = try harness.uploadI32(position_ids);
+    const device_cos = try harness.uploadF32(cos);
+    const device_sin = try harness.uploadF32(sin);
+    const rotation = RopeApplyArgs{
+        .values = scan_first,
+        .cos = try harness.seal("rope_cos", device_cos, @as(u64, rows) * rotary * 4),
+        .sin = try harness.seal("rope_sin", device_sin, @as(u64, rows) * rotary * 4),
+        .positions = device_positions,
+        .rows = rows,
+        .heads = first_heads,
+        .head_dim = shapes.head_dim,
+        .rotary_dim = rotary,
+    };
+    try harness.attention.applyRope(rotation);
+    var second_rotation = rotation;
+    second_rotation.values = scan_second;
+    second_rotation.heads = second_heads;
+    try harness.attention.applyRope(second_rotation);
+
+    // The one launch, on a second pair holding the same words.
+    const pair_first = try harness.uploadBf16(first_values);
+    const pair_second = try harness.uploadBf16(second_values);
+    var pair_args = rotation;
+    pair_args.values = pair_first;
+    var pair_second_args = rotation;
+    pair_second_args.values = pair_second;
+    pair_second_args.heads = second_heads;
+    try harness.attention.applyRopePair(pair_args, pair_second_args);
+    try harness.attention.stream.synchronize();
+
+    const scan_first_raw = try allocator.alloc(u16, first_count);
+    defer allocator.free(scan_first_raw);
+    const pair_first_raw = try allocator.alloc(u16, first_count);
+    defer allocator.free(pair_first_raw);
+    const scan_second_raw = try allocator.alloc(u16, second_count);
+    defer allocator.free(scan_second_raw);
+    const pair_second_raw = try allocator.alloc(u16, second_count);
+    defer allocator.free(pair_second_raw);
+    try harness.download(scan_first, std.mem.sliceAsBytes(scan_first_raw));
+    try harness.download(pair_first, std.mem.sliceAsBytes(pair_first_raw));
+    try harness.download(scan_second, std.mem.sliceAsBytes(scan_second_raw));
+    try harness.download(pair_second, std.mem.sliceAsBytes(pair_second_raw));
+
+    // Non-vacuity: the rotation moved every head that it touches.
+    const untouched = try randomValues(allocator, first_count, 0x51ce_0101);
+    defer allocator.free(untouched);
+    roundTripBf16(untouched);
+    var moved: u32 = 0;
+    for (untouched) |value| {
+        const bits: u16 = quant.f32_to_bf16(value);
+        if (bits != scan_first_raw[moved]) moved += 1;
+    }
+    try std.testing.expect(moved > 0);
+    try std.testing.expectEqualSlices(u16, scan_first_raw, pair_first_raw);
+    try std.testing.expectEqualSlices(u16, scan_second_raw, pair_second_raw);
+}
+
+/// Byte-for-byte comparison of `normQueriesAndAppendKeys` against the two
+/// single-stage launches: the query rows the norm writes and the raw key rows
+/// the append writes must be the same words.
+fn checkIndexerNormAppendPair(
+    harness: *Harness,
+    shapes: Shapes,
+    rows: u32,
+    arena_length: u32,
+) !void {
+    assert(rows > 0 and arena_length > 0);
+    shapes.validate();
+
+    const allocator = harness.allocator;
+    const width = shapes.projectedWidth();
+    const projected = try randomValues(
+        allocator,
+        @as(usize, rows) * width,
+        0x51ce_0201,
+    );
+    defer allocator.free(projected);
+    const q_layernorm = try randomValues(allocator, shapes.index_dim, 0x51ce_0202);
+    defer allocator.free(q_layernorm);
+    const k_layernorm = try randomValues(allocator, shapes.index_dim, 0x51ce_0203);
+    defer allocator.free(k_layernorm);
+    const tables = try allocator.alloc(f32, rows * shapes.rotary_dim);
+    defer allocator.free(tables);
+    const tables_sin = try allocator.alloc(f32, rows * shapes.rotary_dim);
+    defer allocator.free(tables_sin);
+    try buildTables(harness, shapes, rows, .{ 0, 3, 5 }, tables, tables_sin);
+    const position_ids = try allocator.alloc(i32, rows);
+    defer allocator.free(position_ids);
+    for (position_ids, 0..) |*slot, row| slot.* = @intCast(row);
+
+    const queries_elements = @as(usize, rows) * shapes.index_heads * shapes.index_dim;
+    const keys_elements = @as(usize, arena_length) * shapes.index_dim;
+    // The cache starts as a pattern, so an append that wrote nothing would show.
+    const keys_seed = try randomValues(allocator, keys_elements, 0x51ce_0204);
+    defer allocator.free(keys_seed);
+
+    const projected_device = try harness.uploadF32(projected);
+    const q_layernorm_device = try harness.uploadF32(q_layernorm);
+    const cos_device = try harness.uploadF32(tables);
+    const sin_device = try harness.uploadF32(tables_sin);
+    const positions_device = try harness.uploadI32(position_ids);
+
+    // The two launches, on one set of destinations.
+    const scan_queries = try harness.allocate(@as(u64, queries_elements) * 2);
+    const scan_keys = try harness.uploadBf16(keys_seed);
+    const args = IndexerArgs{
+        .hidden = scan_keys,
+        .weight = scan_keys,
+        .projected = projected_device,
+        .q_layernorm = q_layernorm_device,
+        .k_layernorm = q_layernorm_device,
+        .queries = scan_queries,
+        .index_keys = scan_keys,
+        .pooled = scan_keys,
+        .scores = scan_keys,
+        .partial = scan_keys,
+        .selected = scan_keys,
+        .positions = positions_device,
+        .cos = cos_device,
+        .sin = sin_device,
+        .rows = rows,
+        .in_features = shapes.index_dim,
+        .arena_length = arena_length,
+        .first_block = 0,
+        .shapes = shapes,
+    };
+    try harness.attention.normQueries(&args);
+    try harness.attention.appendKeys(&args);
+
+    // The one launch, on its own destinations over the same inputs.
+    const pair_queries = try harness.allocate(@as(u64, queries_elements) * 2);
+    const pair_keys = try harness.uploadBf16(keys_seed);
+    var pair_args = args;
+    pair_args.queries = pair_queries;
+    pair_args.index_keys = pair_keys;
+    try harness.attention.normQueriesAndAppendKeys(&pair_args);
+    try harness.attention.stream.synchronize();
+
+    const scan_query_words = try allocator.alloc(u16, queries_elements);
+    defer allocator.free(scan_query_words);
+    const pair_query_words = try allocator.alloc(u16, queries_elements);
+    defer allocator.free(pair_query_words);
+    const scan_key_words = try allocator.alloc(u16, keys_elements);
+    defer allocator.free(scan_key_words);
+    const pair_key_words = try allocator.alloc(u16, keys_elements);
+    defer allocator.free(pair_key_words);
+    try harness.download(scan_queries, std.mem.sliceAsBytes(scan_query_words));
+    try harness.download(pair_queries, std.mem.sliceAsBytes(pair_query_words));
+    try harness.download(scan_keys, std.mem.sliceAsBytes(scan_key_words));
+    try harness.download(pair_keys, std.mem.sliceAsBytes(pair_key_words));
+
+    // Non-vacuity: both stages wrote something and the append changed the cache.
+    var query_magnitude: f32 = 0.0;
+    for (scan_query_words) |word| {
+        query_magnitude = @max(query_magnitude, @abs(quant.bf16_to_f32(word)));
+    }
+    try std.testing.expect(query_magnitude > 0.0);
+    var key_moved: u32 = 0;
+    for (scan_key_words, keys_seed) |word, seed| {
+        if (word != quant.f32_to_bf16(seed)) key_moved += 1;
+    }
+    try std.testing.expect(key_moved == rows * shapes.index_dim);
+    try std.testing.expectEqualSlices(u16, scan_query_words, pair_query_words);
+    try std.testing.expectEqualSlices(u16, scan_key_words, pair_key_words);
+}
+
+test "the paired indexer norm and key append are two launches word for word" {
+    var harness = try Harness.open(std.testing.allocator);
+    defer harness.deinit();
+
+    // The real model's indexer over a 256-token arena, more than one row and a
+    // single row: the decode step is the one-row case.
+    try checkIndexerNormAppendPair(&harness, Shapes.real, 3, 256);
+    try checkIndexerNormAppendPair(&harness, Shapes.real, 1, 256);
+}
+
+test "the paired bf16 rope is two launches word for word" {
+    var harness = try Harness.open(std.testing.allocator);
+    defer harness.deinit();
+
+    // The real model's own head counts (24 query heads, 2 KV heads) and the
+    // tiny fixture's, over more than one position so the position lookup is
+    // exercised.
+    try checkRopePair(&harness, Shapes.real, 5, 24, 2);
+    try checkRopePair(&harness, Shapes.real, 1, 24, 2);
 }
 
 test "the indexer selection matches the brute-force reference top-k" {

@@ -2011,6 +2011,31 @@ fn checkQ8OutExtent(
     }
 }
 
+/// The residual-injection tail a one-token `out_proj` GEMV carries in
+/// `model_inject`'s place.
+///
+/// The thread that holds an output row's product word is the column
+/// `model_inject` would have read back out of the destination, so the
+/// hyper-connection update (`residual += value * weight`, one term a stream) is
+/// that launch's tail rather than a kernel after it. `block_f32` is the f32 row
+/// a bf16 destination is widened into, which is what the phase probes read a
+/// block's output out of; a kernel whose destination row is already f32 names
+/// none (`0`).
+///
+/// The launcher refuses a record whose geometry the tail cannot address: one
+/// token, a whole `hidden`-wide row at offset 0, and the row-batched kernel (not
+/// a token tile, which covers its rows from a second axis).
+pub const RowInjection = struct {
+    /// `streams` f32 weights for the token, `state.injection`.
+    weights: cuda_driver.DevicePtr,
+    /// The residual `[streams][hidden]` f32 the update lands in.
+    residual: cuda_driver.DevicePtr,
+    /// The f32 row a bf16 destination is widened into, or `0`.
+    block_f32: cuda_driver.DevicePtr,
+    streams: u32,
+    hidden: u32,
+};
+
 /// The launch every q8 entry point shares: the six differ only in which
 /// `blockIdx` axis strides the tokens and in the dtypes their arguments name, so
 /// one body is what keeps their argument lists from drifting apart. `out` is the
@@ -2078,10 +2103,102 @@ fn launchQ8(
     );
 }
 
+/// `launchQ8`'s argument list plus the residual-injection tail of the two
+/// row-batched kernels that carry one (`gemv_q8_rows`, `gemv_q8_rows_f32x`),
+/// which have the same argument list: `y_first`, then the five tail arguments.
+///
+/// The five extra arguments are zero when no record is given, so the kernel's
+/// own `inject_weight == nullptr` test is the only branch it takes: one argument
+/// list for both sides keeps a launch that dropped the record from reading the
+/// next argument as a pointer.
+fn launchQ8Injected(
+    function: *const kernel.Function,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+    out: Q8Out,
+    inject: ?RowInjection,
+) kernel.KernelError!void {
+    assert(shape.n > 0);
+    assert(shape.k > 0);
+    assert(rows > 0);
+
+    if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
+    checkQ8OutExtent(y, y_rows, y_row_stride, y_first, shape, rows, out);
+    if (inject) |record| {
+        assert(rows == 1);
+        assert(shape.n == record.hidden);
+        assert(y_row_stride == record.hidden);
+        assert(y_first == 0);
+        assert(y_rows == null and x_rows == null);
+        assert(record.weights != 0 and record.residual != 0);
+        assert(record.streams > 0 and record.hidden > 0);
+        assert(out == .bf16 or record.block_f32 == 0);
+    } else {
+        assert(inject == null);
+    }
+
+    var weight_arg = weight.pointer;
+    var scale_arg = block_scale.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = 0;
+    var y_rows_arg: u64 = 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var first_arg: c_int = @intCast(y_first);
+    var weights_arg: u64 = if (inject) |record| record.weights else 0;
+    var residual_arg: u64 = if (inject) |record| record.residual else 0;
+    var block_f32_arg: u64 = if (inject) |record| record.block_f32 else 0;
+    var streams_arg: c_int = if (inject) |record| @intCast(record.streams) else 0;
+    var hidden_arg: c_int = if (inject) |record| @intCast(record.hidden) else 0;
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+        @ptrCast(&weights_arg),
+        @ptrCast(&residual_arg),
+        @ptrCast(&block_f32_arg),
+        @ptrCast(&streams_arg),
+        @ptrCast(&hidden_arg),
+    };
+    assert(parameters.len == 16);
+
+    try function.launch(
+        .{ gridRows(shape.n, rows_per_block), rows, 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
 /// Launches `gemv_q8_rows`: `m` BF16 activation rows through one int8 weight
 /// matrix with one FP32 scale per 32 contracted elements, into BF16 products.
 /// The BF16 and E4M3 siblings are `launchGemvBf16Rows` / `launchGemvFp8Rows`,
 /// argument for argument.
+///
+/// A one-token `out_proj` passes its residual injection (`RowInjection`) and the
+/// kernel writes the hyper-connection update as its tail, so no `model_inject`
+/// follows the launch.
 pub fn launchGemvQ8Rows(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -2094,9 +2211,10 @@ pub fn launchGemvQ8Rows(
     y_row_stride: u32,
     shape: Shape,
     rows: u32,
+    inject: ?RowInjection,
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
-    try launchQ8(&kernels.q8_rows, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, 0, shape, rows, .bf16, false);
+    try launchQ8Injected(&kernels.q8_rows, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, 0, shape, rows, .bf16, inject);
 }
 
 /// Launches `gemv_q8_rows_f32`: the same product with the head's f32 output.
@@ -2157,7 +2275,7 @@ pub fn launchGemvQ8RowsTiledF32(
 }
 
 /// Launches `gemv_q8_rows_f32x`: `m` **f32** activation rows through one int8
-/// weight matrix, into f32 products.
+/// weight matrix, into f32 products. `RowInjection` is `gemv_q8_rows`'s tail.
 pub fn launchGemvQ8RowsF32x(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -2171,9 +2289,10 @@ pub fn launchGemvQ8RowsF32x(
     y_first: u32,
     shape: Shape,
     rows: u32,
+    inject: ?RowInjection,
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_f32);
-    try launchQ8(&kernels.q8_rows_f32x, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, false);
+    try launchQ8Injected(&kernels.q8_rows_f32x, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, inject);
 }
 
 /// Launches `gemv_q8_qsplit_f32x`: **one launch for every row block of an
@@ -2257,6 +2376,7 @@ pub fn launchGemvQ8PairF32x(
     second_weight: *const cuda_context.DeviceBuffer,
     second_scale: *const cuda_context.DeviceBuffer,
     second_out: *const cuda_context.DeviceBuffer,
+    second_bf16: ?*const cuda_context.DeviceBuffer,
     x: *const cuda_context.DeviceBuffer,
     shape: Shape,
 ) kernel.KernelError!void {
@@ -2266,6 +2386,16 @@ pub fn launchGemvQ8PairF32x(
     assert(second_out.pointer % vector_alignment == 0);
     assert(first_out.bytes >= @as(u64, shape.n) * f32_bytes);
     assert(second_out.bytes >= @as(u64, shape.n) * f32_bytes);
+    // The bf16 copy of the second half is `model_cast_f32_bf16`'s word for the
+    // length the second product covers, and nothing else: a short buffer is a
+    // state carve that disagrees with this shape, not a partial write.
+    if (second_bf16) |narrow| {
+        assert(narrow.pointer % vector_alignment == 0);
+        assert(narrow.pointer != 0);
+        assert(narrow.bytes >= @as(u64, shape.n) * 2);
+    } else {
+        assert(second_bf16 == null);
+    }
 
     var first_weight_arg = first_weight.pointer;
     var first_scale_arg = first_scale.pointer;
@@ -2273,6 +2403,10 @@ pub fn launchGemvQ8PairF32x(
     var second_weight_arg = second_weight.pointer;
     var second_scale_arg = second_scale.pointer;
     var second_out_arg = second_out.pointer;
+    var second_bf16_arg: cuda_driver.DevicePtr = if (second_bf16) |narrow|
+        narrow.pointer
+    else
+        0;
     var x_arg = x.pointer;
     var n_arg: c_int = @intCast(shape.n);
     var k_arg: c_int = @intCast(shape.k);
@@ -2283,11 +2417,12 @@ pub fn launchGemvQ8PairF32x(
         @ptrCast(&second_weight_arg),
         @ptrCast(&second_scale_arg),
         @ptrCast(&second_out_arg),
+        @ptrCast(&second_bf16_arg),
         @ptrCast(&x_arg),
         @ptrCast(&n_arg),
         @ptrCast(&k_arg),
     };
-    assert(parameters.len == 9);
+    assert(parameters.len == 10);
 
     try kernels.q8_pair_f32x.launch(
         .{ gridRows(shape.n, rows_per_block), 2, 1 },
@@ -5216,6 +5351,7 @@ test "the int8 block-scaled gemv matches the fp32 oracle at the dense shapes" {
             0,
             shape,
             tokens,
+            null,
         );
         try harness.stream.synchronize();
         const measured = try allocator.alloc(f32, @as(usize, tokens) * shape.n);
@@ -9385,6 +9521,7 @@ fn checkQHeadsQ8Split(harness: *Harness, heads: u32, head_dim: u32, k: u32) !voi
             @intCast(head * head_dim),
             block_shape,
             1,
+            null,
         );
         try launchGemvQ8RowsF32x(
             &harness.kernels,
@@ -9399,6 +9536,7 @@ fn checkQHeadsQ8Split(harness: *Harness, heads: u32, head_dim: u32, k: u32) !voi
             @intCast(head * head_dim),
             block_shape,
             1,
+            null,
         );
     }
     // Grouped: one launch for all `2 * heads` blocks.
@@ -9584,12 +9722,12 @@ fn checkPairQ8F32x(harness: *Harness, shape: Shape) !void {
     defer outputs.free();
 
     // Eager: the two launches `denseF32RowPair` issues for a Q8 pair today.
-    try launchGemvQ8RowsF32x(&harness.kernels, &harness.stream, &first_weights, &first_scales, &x, null, &outputs, null, shape.n, 0, shape, 1);
+    try launchGemvQ8RowsF32x(&harness.kernels, &harness.stream, &first_weights, &first_scales, &x, null, &outputs, null, shape.n, 0, shape, 1, null);
     try harness.stream.synchronize();
     const expected_first = try allocator.alloc(f32, shape.n);
     defer allocator.free(expected_first);
     try download(&harness.stream, &outputs, std.mem.sliceAsBytes(expected_first));
-    try launchGemvQ8RowsF32x(&harness.kernels, &harness.stream, &second_weights, &second_scales, &x, null, &outputs, null, shape.n, 0, shape, 1);
+    try launchGemvQ8RowsF32x(&harness.kernels, &harness.stream, &second_weights, &second_scales, &x, null, &outputs, null, shape.n, 0, shape, 1, null);
     try harness.stream.synchronize();
     const expected_second = try allocator.alloc(f32, shape.n);
     defer allocator.free(expected_second);
@@ -9604,6 +9742,10 @@ fn checkPairQ8F32x(harness: *Harness, shape: Shape) !void {
         allocBytes(@as(u64, shape.n) * f32_bytes),
     );
     defer paired_second.free();
+    const paired_second_bf16 = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * 2),
+    );
+    defer paired_second_bf16.free();
     try launchGemvQ8PairF32x(
         &harness.kernels,
         &harness.stream,
@@ -9613,6 +9755,9 @@ fn checkPairQ8F32x(harness: *Harness, shape: Shape) !void {
         &second_weights,
         &second_scales,
         &paired_second,
+        // The second half's bf16 copy, which `model_cast_f32_bf16` would round
+        // out of the f32 row: the same value this launch already holds.
+        &paired_second_bf16,
         &x,
         shape,
     );
@@ -9634,6 +9779,14 @@ fn checkPairQ8F32x(harness: *Harness, shape: Shape) !void {
     try std.testing.expect(magnitude > 0);
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_first), std.mem.sliceAsBytes(measured_first));
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_second), std.mem.sliceAsBytes(measured_second));
+
+    // The bf16 copy is the cast of the f32 word beside it, element for element.
+    const measured_bf16 = try allocator.alloc(u16, shape.n);
+    defer allocator.free(measured_bf16);
+    try download(&harness.stream, &paired_second_bf16, std.mem.sliceAsBytes(measured_bf16));
+    for (measured_second, measured_bf16) |value, bits| {
+        try std.testing.expectEqual(quant.f32_to_bf16(value), bits);
+    }
 }
 
 test "the paired int8 f32x gemv is bit-identical to two single-matrix launches" {

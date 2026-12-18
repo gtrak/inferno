@@ -44,6 +44,7 @@ const cubin_name = "elementwise";
 
 /// Kernel names, which are the `extern "C"` symbols inside the cubin.
 const name_rmsnorm = "ew_rmsnorm_grouped";
+const name_rmsnorm_pair = "ew_rmsnorm_grouped_pair";
 const name_rmsnorm_bf16 = "ew_rmsnorm_grouped_bf16";
 const name_rmsnorm_gated = "ew_rmsnorm_gated";
 const name_rope_build = "ew_rope_build_tables";
@@ -364,6 +365,7 @@ pub const SamplerTensors = struct {
 pub const Kernels = struct {
     module: kernel.Module,
     rmsnorm: kernel.Function,
+    rmsnorm_pair: kernel.Function,
     rmsnorm_bf16: kernel.Function,
     rmsnorm_gated: kernel.Function,
     rope_build: kernel.Function,
@@ -403,6 +405,7 @@ pub const Kernels = struct {
         const kernels = Kernels{
             .module = module,
             .rmsnorm = entry.rmsnorm,
+            .rmsnorm_pair = entry.rmsnorm_pair,
             .rmsnorm_bf16 = entry.rmsnorm_bf16,
             .rmsnorm_gated = entry.rmsnorm_gated,
             .rope_build = entry.rope_build,
@@ -468,6 +471,7 @@ pub const Kernels = struct {
 /// by the caller's `errdefer`.
 const EntryPoints = struct {
     rmsnorm: kernel.Function,
+    rmsnorm_pair: kernel.Function,
     rmsnorm_bf16: kernel.Function,
     rmsnorm_gated: kernel.Function,
     rope_build: kernel.Function,
@@ -501,6 +505,7 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
 
     return .{
         .rmsnorm = try module.function(name_rmsnorm),
+        .rmsnorm_pair = try module.function(name_rmsnorm_pair),
         .rmsnorm_bf16 = try module.function(name_rmsnorm_bf16),
         .rmsnorm_gated = try module.function(name_rmsnorm_gated),
         .rope_build = try module.function(name_rope_build),
@@ -1118,6 +1123,64 @@ pub fn launchRmsnorm(
 
     try kernels.rmsnorm.launch(
         .{ shape.blocks(), 1, 1 },
+        .{ norm_threads, 1, 1 },
+        normSharedBytes(),
+        stream,
+        parameters[0..],
+    );
+}
+
+/// Launches `ew_rmsnorm_grouped_pair`: two tensors' grouped norms in one launch,
+/// the `first` tensor's `first_shape.blocks()` blocks and then the second's.
+///
+/// Each block is `ew_rmsnorm_grouped`'s own body over its own tensor, so a word
+/// here is the word two launches wrote. The decode step's query and key norms are
+/// the pair: a 24-block grid and a 2-block one that read the same row of their
+/// own projections.
+pub fn launchRmsnormPair(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    first: NormTensors,
+    first_shape: NormShape,
+    second: NormTensors,
+    second_shape: NormShape,
+    epsilon: f32,
+) kernel.KernelError!void {
+    first.check();
+    second.check();
+    first_shape.check();
+    second_shape.check();
+    assert(epsilon > 0.0);
+
+    var first_x = first.x;
+    var first_weight = first.weight;
+    var first_out = first.out;
+    var first_out_bf16 = first.out_bf16;
+    var first_rows: i32 = @intCast(first_shape.rows);
+    var first_columns: i32 = @intCast(first_shape.columns);
+    var first_group: i32 = @intCast(first_shape.group);
+    var second_x = second.x;
+    var second_weight = second.weight;
+    var second_out = second.out;
+    var second_out_bf16 = second.out_bf16;
+    var second_rows: i32 = @intCast(second_shape.rows);
+    var second_columns: i32 = @intCast(second_shape.columns);
+    var second_group: i32 = @intCast(second_shape.group);
+    var variance_epsilon = epsilon;
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&first_x),          @ptrCast(&first_weight),
+        @ptrCast(&first_out),        @ptrCast(&first_out_bf16),
+        @ptrCast(&first_rows),       @ptrCast(&first_columns),
+        @ptrCast(&first_group),      @ptrCast(&second_x),
+        @ptrCast(&second_weight),    @ptrCast(&second_out),
+        @ptrCast(&second_out_bf16),  @ptrCast(&second_rows),
+        @ptrCast(&second_columns),   @ptrCast(&second_group),
+        @ptrCast(&variance_epsilon),
+    };
+    assert(parameters.len == 15);
+
+    try kernels.rmsnorm_pair.launch(
+        .{ first_shape.blocks() + second_shape.blocks(), 1, 1 },
         .{ norm_threads, 1, 1 },
         normSharedBytes(),
         stream,
@@ -2931,6 +2994,134 @@ fn checkRmsnorm(
         try std.testing.expectEqual(quant.f32_to_bf16(value), bits);
     }
     try harness.reset();
+}
+
+/// Byte-for-byte comparison of `launchRmsnormPair` against two `launchRmsnorm`
+/// launches: the pair kernel runs each block's own norm, so both outputs and
+/// both bf16 copies must be the words the two launches wrote.
+fn checkRmsnormPair(
+    harness: *Harness,
+    allocator: std.mem.Allocator,
+    first_shape: NormShape,
+    second_shape: NormShape,
+    epsilon: f32,
+    seed: u64,
+) !void {
+    first_shape.check();
+    second_shape.check();
+    assert(epsilon > 0.0);
+
+    const first_elements = first_shape.rows * first_shape.columns;
+    const second_elements = second_shape.rows * second_shape.columns;
+    const first_x = try allocator.alloc(f32, first_elements);
+    defer allocator.free(first_x);
+    const second_x = try allocator.alloc(f32, second_elements);
+    defer allocator.free(second_x);
+    const first_weight = try allocator.alloc(f32, first_shape.columns);
+    defer allocator.free(first_weight);
+    const second_weight = try allocator.alloc(f32, second_shape.columns);
+    defer allocator.free(second_weight);
+    fillRandom(first_x, seed, 2.0);
+    fillRandom(second_x, seed +% 1, 2.0);
+    fillRandom(first_weight, seed +% 2, 0.08);
+    fillRandom(second_weight, seed +% 3, 0.08);
+
+    // The two launches, into the scan buffers.
+    const scan_first_out = try harness.reserve(f32, first_elements);
+    const scan_first_bf16 = try harness.reserve(u16, first_elements);
+    const scan_second_out = try harness.reserve(f32, second_elements);
+    const scan_second_bf16 = try harness.reserve(u16, second_elements);
+    try launchRmsnorm(&harness.kernels, harness.stream.handle, .{
+        .x = try harness.upload(f32, first_x),
+        .weight = try harness.upload(f32, first_weight),
+        .out = scan_first_out,
+        .out_bf16 = scan_first_bf16,
+    }, first_shape, epsilon);
+    try launchRmsnorm(&harness.kernels, harness.stream.handle, .{
+        .x = try harness.upload(f32, second_x),
+        .weight = try harness.upload(f32, second_weight),
+        .out = scan_second_out,
+        .out_bf16 = scan_second_bf16,
+    }, second_shape, epsilon);
+
+    // The one launch, into its own buffers over the same inputs.
+    const pair_first_out = try harness.reserve(f32, first_elements);
+    const pair_first_bf16 = try harness.reserve(u16, first_elements);
+    const pair_second_out = try harness.reserve(f32, second_elements);
+    const pair_second_bf16 = try harness.reserve(u16, second_elements);
+    try launchRmsnormPair(
+        &harness.kernels,
+        harness.stream.handle,
+        .{
+            .x = try harness.upload(f32, first_x),
+            .weight = try harness.upload(f32, first_weight),
+            .out = pair_first_out,
+            .out_bf16 = pair_first_bf16,
+        },
+        first_shape,
+        .{
+            .x = try harness.upload(f32, second_x),
+            .weight = try harness.upload(f32, second_weight),
+            .out = pair_second_out,
+            .out_bf16 = pair_second_bf16,
+        },
+        second_shape,
+        epsilon,
+    );
+    try harness.stream.synchronize();
+
+    const scan_first_words = try allocator.alloc(u16, first_elements * 2);
+    defer allocator.free(scan_first_words);
+    const pair_first_words = try allocator.alloc(u16, first_elements * 2);
+    defer allocator.free(pair_first_words);
+    const scan_second_words = try allocator.alloc(u16, second_elements * 2);
+    defer allocator.free(scan_second_words);
+    const pair_second_words = try allocator.alloc(u16, second_elements * 2);
+    defer allocator.free(pair_second_words);
+    try harness.download(u16, scan_first_out, scan_first_words);
+    try harness.download(u16, pair_first_out, pair_first_words);
+    try harness.download(u16, scan_second_out, scan_second_words);
+    try harness.download(u16, pair_second_out, pair_second_words);
+    try std.testing.expectEqualSlices(u16, scan_first_words, pair_first_words);
+    try std.testing.expectEqualSlices(u16, scan_second_words, pair_second_words);
+
+    // Non-vacuity: the outputs are neither zero nor each other.
+    var magnitude: f32 = 0.0;
+    for (scan_first_words) |word| {
+        magnitude = @max(magnitude, @abs(quant.bf16_to_f32(word)));
+    }
+    try std.testing.expect(magnitude > 0.0);
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        std.mem.sliceAsBytes(scan_first_words),
+        std.mem.sliceAsBytes(scan_second_words),
+    ));
+    try harness.reset();
+}
+
+test "the paired grouped rmsnorm is two launches word for word" {
+    var harness = try Harness.init();
+    defer harness.deinit();
+    const allocator = std.testing.allocator;
+
+    // The real model's indexed-attention decode shapes: a 24-head query norm
+    // and the 2-KV-head key norm over one row, then the tiny fixture's group.
+    try checkRmsnormPair(
+        &harness,
+        allocator,
+        .{ .rows = 1, .columns = 6144, .group = 256 },
+        .{ .rows = 1, .columns = 512, .group = 256 },
+        1e-6,
+        0x12_31,
+    );
+    try checkRmsnormPair(
+        &harness,
+        allocator,
+        .{ .rows = 3, .columns = 256, .group = 128 },
+        .{ .rows = 2, .columns = 128, .group = 64 },
+        1e-6,
+        0x12_32,
+    );
 }
 
 test "rmsnorm matches the oracle with a group size and the 1 + w convention" {

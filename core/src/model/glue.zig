@@ -56,6 +56,7 @@ pub const Kernels = struct {
     cast_f32_bf16: kernel.Function,
     cast_f32_fp16: kernel.Function,
     gather_bf16: kernel.Function,
+    gather_key_value_bf16: kernel.Function,
     inject: kernel.Function,
     inject_bf16: kernel.Function,
     record_finite: kernel.Function,
@@ -81,6 +82,7 @@ pub const Kernels = struct {
             .cast_f32_bf16 = try module.function("model_cast_f32_bf16"),
             .cast_f32_fp16 = try module.function("model_cast_f32_fp16"),
             .gather_bf16 = try module.function("model_gather_bf16"),
+            .gather_key_value_bf16 = try module.function("model_gather_key_value_bf16"),
             .inject = try module.function("model_inject"),
             .inject_bf16 = try module.function("model_inject_bf16"),
             .record_finite = try module.function("model_record_finite"),
@@ -214,6 +216,50 @@ pub fn launchGatherBf16(
         @ptrCast(&to),
     };
     try kernels.gather_bf16.launch(
+        .{ flatGrid(@as(u64, count) * width), 1, 1 },
+        .{ glue_threads, 1, 1 },
+        0,
+        stream,
+        arguments[0..],
+    );
+}
+
+/// Launches `model_gather_key_value_bf16`: the attention row's key and value
+/// gathers, which share one selection list, in one launch.
+pub fn launchGatherKeyValueBf16(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    key_source: cuda_driver.DevicePtr,
+    value_source: cuda_driver.DevicePtr,
+    index: cuda_driver.DevicePtr,
+    count: u32,
+    width: u32,
+    key_destination: cuda_driver.DevicePtr,
+    value_destination: cuda_driver.DevicePtr,
+) KernelError!void {
+    assert(key_source != 0 and value_source != 0);
+    assert(index != 0);
+    assert(key_destination != 0 and value_destination != 0);
+    assert(count > 0);
+    assert(width > 0);
+
+    var key_from = key_source;
+    var value_from = value_source;
+    var rows = index;
+    var row_count: i32 = @intCast(count);
+    var row_width: i32 = @intCast(width);
+    var key_to = key_destination;
+    var value_to = value_destination;
+    const arguments = [_]?*anyopaque{
+        @ptrCast(&key_from),
+        @ptrCast(&value_from),
+        @ptrCast(&rows),
+        @ptrCast(&row_count),
+        @ptrCast(&row_width),
+        @ptrCast(&key_to),
+        @ptrCast(&value_to),
+    };
+    try kernels.gather_key_value_bf16.launch(
         .{ flatGrid(@as(u64, count) * width), 1, 1 },
         .{ glue_threads, 1, 1 },
         0,
@@ -2278,6 +2324,312 @@ fn finiteMaskAfter(values: []const f32, scope: u64, layer: u32) u64 {
         }
     }
     return mask;
+}
+
+test "the key and value gathers are one launch word for word" {
+    var gpu = try TestGpu.open();
+    defer gpu.close();
+    var generator = Generator{ .state = 0x51ce_9008 };
+
+    // 40 rows of a 512-wide bf16 cache gathered by 9 selection slots, one of
+    // them a negative padding index, so the zero row is compared too.
+    const cache_rows: u32 = 40;
+    const width: u32 = 512;
+    const count: u32 = 9;
+    var key_cache: [cache_rows * width]f32 = undefined;
+    var value_cache: [cache_rows * width]f32 = undefined;
+    var key_words: [cache_rows * width]u16 = undefined;
+    var value_words: [cache_rows * width]u16 = undefined;
+    for (&key_cache, &value_cache, &key_words, &value_words) |*key, *value, *key_bits, *value_bits| {
+        key.* = generator.signed();
+        value.* = generator.signed();
+        key_bits.* = quant.f32_to_bf16(key.*);
+        value_bits.* = quant.f32_to_bf16(value.*);
+    }
+    var selection: [count]i32 = undefined;
+    for (&selection, 0..) |*row, index| {
+        row.* = if (index == 4) -1 else @intCast((index * 5 + 3) % cache_rows);
+    }
+
+    const key_source = try uploadBf16(&gpu, &key_words);
+    const value_source = try uploadBf16(&gpu, &value_words);
+    const index_device = try gpu.upload(std.mem.sliceAsBytes(&selection));
+
+    // The two launches.
+    const scan_key = try gpu.allocate(count * width * 2);
+    const scan_value = try gpu.allocate(count * width * 2);
+    try launchGatherBf16(
+        &gpu.kernels,
+        gpu.stream.handle,
+        key_source.pointer,
+        index_device.pointer,
+        count,
+        width,
+        scan_key.pointer,
+    );
+    try launchGatherBf16(
+        &gpu.kernels,
+        gpu.stream.handle,
+        value_source.pointer,
+        index_device.pointer,
+        count,
+        width,
+        scan_value.pointer,
+    );
+
+    // The one launch.
+    const pair_key = try gpu.allocate(count * width * 2);
+    const pair_value = try gpu.allocate(count * width * 2);
+    try launchGatherKeyValueBf16(
+        &gpu.kernels,
+        gpu.stream.handle,
+        key_source.pointer,
+        value_source.pointer,
+        index_device.pointer,
+        count,
+        width,
+        pair_key.pointer,
+        pair_value.pointer,
+    );
+    try gpu.stream.synchronize();
+
+    const scan_key_words = try std.testing.allocator.alloc(u16, count * width);
+    defer std.testing.allocator.free(scan_key_words);
+    const scan_value_words = try std.testing.allocator.alloc(u16, count * width);
+    defer std.testing.allocator.free(scan_value_words);
+    const pair_key_words = try std.testing.allocator.alloc(u16, count * width);
+    defer std.testing.allocator.free(pair_key_words);
+    const pair_value_words = try std.testing.allocator.alloc(u16, count * width);
+    defer std.testing.allocator.free(pair_value_words);
+    try downloadBf16(&gpu, &scan_key, scan_key_words);
+    try downloadBf16(&gpu, &scan_value, scan_value_words);
+    try downloadBf16(&gpu, &pair_key, pair_key_words);
+    try downloadBf16(&gpu, &pair_value, pair_value_words);
+
+    // Non-vacuity: a gathered row is the cache's row and the padded slot is zero.
+    try std.testing.expectEqualSlices(
+        u16,
+        key_words[@as(usize, @intCast(selection[0])) * width ..][0..width],
+        pair_key_words[0..width],
+    );
+    for (pair_key_words[4 * width ..][0..width]) |word| {
+        try std.testing.expectEqual(@as(u16, 0), word);
+    }
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        std.mem.sliceAsBytes(pair_key_words),
+        std.mem.sliceAsBytes(pair_value_words),
+    ));
+    try std.testing.expectEqualSlices(u16, scan_key_words, pair_key_words);
+    try std.testing.expectEqualSlices(u16, scan_value_words, pair_value_words);
+}
+
+test "the decode out_proj gemv carries model_inject in the same launch" {
+    assert(glue_threads == 256);
+    var gpu = try TestGpu.open();
+    defer gpu.close();
+    const gemv = @import("../kernels/gemv.zig");
+    const dense_int8 = @import("../weights/dense_int8.zig");
+    var gemv_kernels = try gemv.Kernels.load();
+    defer gemv_kernels.unload();
+    // The shipped per-32 scale layout: the fold-free arm has no row-batched
+    // FFMA form, so a test that inherited it would measure another layout.
+    dense_int8.setFoldfreeForTest(false);
+    defer dense_int8.setFoldfreeForTest(null);
+    var generator = Generator{ .state = 0x51ce_9007 };
+
+    // One token of the model's own `out_proj` shape class: a whole hidden row
+    // (256 columns) out of a 256-deep contraction, four residual streams.
+    const hidden: u32 = 256;
+    const k: u32 = 256;
+    const streams: u32 = 4;
+    const elements: usize = @as(usize, hidden) * k;
+    const blocks_per_row: u32 = k / dense_int8.block_elements;
+
+    const codes = try std.testing.allocator.alloc(i8, elements);
+    defer std.testing.allocator.free(codes);
+    for (codes) |*code| {
+        code.* = @intCast(@as(i32, @intFromFloat(generator.signed() * 100.0)));
+    }
+    const scales = try std.testing.allocator.alloc(f32, @as(usize, hidden) * blocks_per_row);
+    defer std.testing.allocator.free(scales);
+    for (scales) |*scale| scale.* = 0.001 + @abs(generator.signed()) * 0.01;
+    var activation_f32: [k]f32 = undefined;
+    var activation_bf16: [k]u16 = undefined;
+    for (&activation_f32, &activation_bf16) |*value, *bits| {
+        value.* = generator.signed();
+        bits.* = quant.f32_to_bf16(value.*);
+        value.* = quant.bf16_to_f32(bits.*);
+    }
+    var injection_values: [streams]f32 = undefined;
+    for (&injection_values) |*value| value.* = generator.signed();
+    var hyper_before: [streams * hidden]f32 = undefined;
+    for (&hyper_before) |*value| value.* = generator.signed();
+
+    const code_device = try gpu.upload(std.mem.sliceAsBytes(codes));
+    const scale_device = try uploadF32(&gpu, scales);
+    const injection_device = try uploadF32(&gpu, &injection_values);
+    const shape = gemv.Shape{ .n = hidden, .k = k };
+
+    // Case 0 is the Gated DeltaNet's form - a bf16 destination row and the f32
+    // widen `model_inject_bf16` writes beside it - and case 1 the indexed
+    // attention's, whose destination row is already f32.
+    const bf16_x = try uploadBf16(&gpu, &activation_bf16);
+    const f32_x = try uploadF32(&gpu, &activation_f32);
+    for (0..2) |case| {
+        const bf16_out = case == 0;
+        // The two launches: the GEMV, then `model_inject*` over its output.
+        const scan_y = try gpu.allocate(@as(u64, hidden) * 4);
+        const scan_hyper = try uploadF32(&gpu, &hyper_before);
+        const scan_widen = try gpu.allocate(@as(u64, hidden) * 4);
+        if (bf16_out) {
+            try gemv.launchGemvQ8Rows(
+                &gemv_kernels,
+                &gpu.stream,
+                &code_device,
+                &scale_device,
+                &bf16_x,
+                null,
+                &scan_y,
+                null,
+                hidden,
+                shape,
+                1,
+                null,
+            );
+            // The widen row `model_inject_bf16` writes, from the bf16 row the
+            // scan launch left in `scan_y`'s low half: the scan form reads the
+            // bf16 words, so the comparison uploads them to a bf16 view.
+            try gpu.stream.synchronize();
+            var widened_words: [hidden]u16 = undefined;
+            try downloadBf16(&gpu, &scan_y, &widened_words);
+            const scan_bf16 = try uploadBf16(&gpu, &widened_words);
+            try launchInjectBf16(
+                &gpu.kernels,
+                gpu.stream.handle,
+                scan_bf16.pointer,
+                injection_device.pointer,
+                scan_hyper.pointer,
+                scan_widen.pointer,
+                1,
+                hidden,
+                streams,
+                null,
+            );
+        } else {
+            try gemv.launchGemvQ8RowsF32x(
+                &gemv_kernels,
+                &gpu.stream,
+                &code_device,
+                &scale_device,
+                &f32_x,
+                null,
+                &scan_y,
+                null,
+                hidden,
+                0,
+                shape,
+                1,
+                null,
+            );
+            try launchInject(
+                &gpu.kernels,
+                gpu.stream.handle,
+                scan_y.pointer,
+                injection_device.pointer,
+                scan_hyper.pointer,
+                1,
+                hidden,
+                0,
+                hidden,
+                streams,
+                null,
+            );
+        }
+
+        // The one launch: the GEMV with the residual injection as its tail.
+        const fused_y = try gpu.allocate(@as(u64, hidden) * 4);
+        const fused_hyper = try uploadF32(&gpu, &hyper_before);
+        const fused_widen = try gpu.allocate(@as(u64, hidden) * 4);
+        const record = gemv.RowInjection{
+            .weights = injection_device.pointer,
+            .residual = fused_hyper.pointer,
+            .block_f32 = if (bf16_out) fused_widen.pointer else 0,
+            .streams = streams,
+            .hidden = hidden,
+        };
+        if (bf16_out) {
+            try gemv.launchGemvQ8Rows(
+                &gemv_kernels,
+                &gpu.stream,
+                &code_device,
+                &scale_device,
+                &bf16_x,
+                null,
+                &fused_y,
+                null,
+                hidden,
+                shape,
+                1,
+                record,
+            );
+        } else {
+            try gemv.launchGemvQ8RowsF32x(
+                &gemv_kernels,
+                &gpu.stream,
+                &code_device,
+                &scale_device,
+                &f32_x,
+                null,
+                &fused_y,
+                null,
+                hidden,
+                0,
+                shape,
+                1,
+                record,
+            );
+        }
+        try gpu.stream.synchronize();
+
+        var scan_words: [hidden * 2]u16 = undefined;
+        var fused_words: [hidden * 2]u16 = undefined;
+        try downloadBf16(&gpu, &scan_y, &scan_words);
+        try downloadBf16(&gpu, &fused_y, &fused_words);
+        if (bf16_out) {
+            // The bf16 destination row is the low half of the f32 allocation.
+            try std.testing.expectEqualSlices(
+                u16,
+                scan_words[0..hidden],
+                fused_words[0..hidden],
+            );
+        } else {
+            var scan_f32: [hidden]f32 = undefined;
+            var fused_f32: [hidden]f32 = undefined;
+            try downloadF32(&gpu, &scan_y, &scan_f32);
+            try downloadF32(&gpu, &fused_y, &fused_f32);
+            try std.testing.expectEqualSlices(f32, &scan_f32, &fused_f32);
+        }
+        var scan_residual: [streams * hidden]f32 = undefined;
+        var fused_residual: [streams * hidden]f32 = undefined;
+        try downloadF32(&gpu, &scan_hyper, &scan_residual);
+        try downloadF32(&gpu, &fused_hyper, &fused_residual);
+        try std.testing.expectEqualSlices(f32, &scan_residual, &fused_residual);
+        // Non-vacuity: the residual actually moved, so an equality of two
+        // untouched buffers cannot pass this.
+        var moved: u32 = 0;
+        for (scan_residual, hyper_before) |after, before| {
+            if (after != before) moved += 1;
+        }
+        try std.testing.expect(moved == streams * hidden);
+        if (bf16_out) {
+            var scan_widened: [hidden]f32 = undefined;
+            var fused_widened: [hidden]f32 = undefined;
+            try downloadF32(&gpu, &scan_widen, &scan_widened);
+            try downloadF32(&gpu, &fused_widen, &fused_widened);
+            try std.testing.expectEqualSlices(f32, &scan_widened, &fused_widened);
+        }
+    }
 }
 
 test "the finiteness reduction clears one layer's bit, and only for what it scans" {

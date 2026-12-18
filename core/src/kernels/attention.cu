@@ -657,9 +657,12 @@ extern "C" __global__ void rope_table_build(
 /// cache's dtype: the rotation runs in fp32 and the result is rounded once into
 /// the buffer, which is the cache's own rounding under either arm.
 ///
-/// One thread per rotated pair: `rows * heads * rotary_dim / 2` threads.
+/// One thread per rotated pair: `rows * heads * rotary_dim / 2` threads. `index`
+/// is the pair's flat index in `values`'s own `[rows][heads][half]` space, so a
+/// launch that rotates two buffers (the decode step's query and key) calls this
+/// once for each without changing a word.
 template <bool kFp16>
-__device__ __forceinline__ void rope_apply_rotary_body(
+__device__ __forceinline__ void rope_apply_rotary_pair_at(
     kv_element<kFp16>* values,
     const float* cos_table,
     const float* sin_table,
@@ -667,15 +670,9 @@ __device__ __forceinline__ void rope_apply_rotary_body(
     int rows,
     int heads,
     int head_dim,
-    int rotary_dim) {
+    int rotary_dim,
+    long long index) {
     const int half = rotary_dim / 2;
-    const long long total =
-        static_cast<long long>(rows) * heads * static_cast<long long>(half);
-    const long long index =
-        static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index >= total) {
-        return;
-    }
     const int slot = static_cast<int>(index % half);
     const long long above = index / half;
     const int head = static_cast<int>(above % heads);
@@ -715,9 +712,17 @@ extern "C" __global__ void rope_apply_rotary(
     int heads,
     int head_dim,
     int rotary_dim) {
-    rope_apply_rotary_body<false>(
+    const int half = rotary_dim / 2;
+    const long long total =
+        static_cast<long long>(rows) * heads * static_cast<long long>(half);
+    const long long index =
+        static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total) {
+        return;
+    }
+    rope_apply_rotary_pair_at<false>(
         values, cos_table, sin_table, positions, rows, heads, head_dim,
-        rotary_dim);
+        rotary_dim, index);
 }
 
 extern "C" __global__ void rope_apply_rotary_f16(
@@ -729,9 +734,56 @@ extern "C" __global__ void rope_apply_rotary_f16(
     int heads,
     int head_dim,
     int rotary_dim) {
-    rope_apply_rotary_body<true>(
+    const int half = rotary_dim / 2;
+    const long long total =
+        static_cast<long long>(rows) * heads * static_cast<long long>(half);
+    const long long index =
+        static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total) {
+        return;
+    }
+    rope_apply_rotary_pair_at<true>(
         values, cos_table, sin_table, positions, rows, heads, head_dim,
-        rotary_dim);
+        rotary_dim, index);
+}
+
+// Both bf16 rotations of a decode step in one launch: the query's `heads` and
+// the key's, over the same positions and tables. The launch is
+// `rope_apply_rotary`'s per-element body, called with each buffer's own flat
+// index, so a word here is the word two launches wrote. Only the bf16 arm: the
+// fp16 KV cache rounds the key to ten mantissa bits through
+// `rope_apply_rotary_f16`, which keeps its own launch.
+extern "C" __global__ void rope_apply_rotary_pair(
+    __nv_bfloat16* first_values,
+    int first_heads,
+    __nv_bfloat16* second_values,
+    int second_heads,
+    const float* cos_table,
+    const float* sin_table,
+    const int* positions,
+    int rows,
+    int head_dim,
+    int rotary_dim) {
+    const int half = rotary_dim / 2;
+    const long long per_head =
+        static_cast<long long>(rows) * static_cast<long long>(half);
+    const long long first_total = per_head * static_cast<long long>(first_heads);
+    const long long total =
+        first_total + per_head * static_cast<long long>(second_heads);
+    const long long index =
+        static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total) {
+        return;
+    }
+    if (index < first_total) {
+        rope_apply_rotary_pair_at<false>(
+            first_values, cos_table, sin_table, positions, rows, first_heads,
+            head_dim, rotary_dim, index);
+        return;
+    }
+    rope_apply_rotary_pair_at<false>(
+        second_values, cos_table, sin_table, positions, rows, second_heads,
+        head_dim, rotary_dim, index - first_total);
 }
 
 /// `out = hidden @ weight^T`, bf16 operands with fp32 accumulation.
@@ -1082,7 +1134,11 @@ extern "C" __global__ void indexer_project_tiled(
 ///
 /// One block per (row, index head). The raw token keys stay untouched: the
 /// reference caches them un-normalised and normalises the pooled reads.
-extern "C" __global__ void indexer_norm_rope_q(
+/// One `(row, head)` of `indexer_norm_rope_q`: the per-head RMSNorm of the
+/// index query and its partial rotation, written bf16. Extracted so that the
+/// launch which also appends the step's raw index keys runs this exact body per
+/// `(row, head)` block - a word is the word the single-stage launch wrote.
+__device__ __forceinline__ void indexer_norm_rope_q_at(
     const float* projected,
     const float* q_layernorm,
     __nv_bfloat16* queries,
@@ -1094,12 +1150,12 @@ extern "C" __global__ void indexer_norm_rope_q(
     int index_kv_heads,
     int index_dim,
     int rotary_dim,
-    float eps) {
+    float eps,
+    int row,
+    int head) {
     __shared__ float scratch[warp_size];
     __shared__ float scale;
 
-    const int row = blockIdx.x;
-    const int head = blockIdx.y;
     if (row >= rows || head >= index_heads) {
         return;
     }
@@ -1135,8 +1191,28 @@ extern "C" __global__ void indexer_norm_rope_q(
     }
 }
 
-/// Appends this step's raw index keys to the per-sequence index key cache.
-extern "C" __global__ void indexer_append_key(
+extern "C" __global__ void indexer_norm_rope_q(
+    const float* projected,
+    const float* q_layernorm,
+    __nv_bfloat16* queries,
+    const float* cos_table,
+    const float* sin_table,
+    const int* positions,
+    int rows,
+    int index_heads,
+    int index_kv_heads,
+    int index_dim,
+    int rotary_dim,
+    float eps) {
+    indexer_norm_rope_q_at(
+        projected, q_layernorm, queries, cos_table, sin_table, positions, rows,
+        index_heads, index_kv_heads, index_dim, rotary_dim, eps,
+        static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y));
+}
+
+/// One `row` of `indexer_append_key`: the step's raw index key row cast to the
+/// cache dtype at its position, or nothing for a position outside the arena.
+__device__ __forceinline__ void indexer_append_key_at(
     const float* projected,
     __nv_bfloat16* index_keys,
     const int* positions,
@@ -1144,8 +1220,8 @@ extern "C" __global__ void indexer_append_key(
     int index_heads,
     int index_kv_heads,
     int index_dim,
-    int arena_length) {
-    const int row = blockIdx.x;
+    int arena_length,
+    int row) {
     if (row >= rows) {
         return;
     }
@@ -1162,6 +1238,55 @@ extern "C" __global__ void indexer_append_key(
     for (int dim = threadIdx.x; dim < index_dim; dim += blockDim.x) {
         target[dim] = __float2bfloat16(source[dim]);
     }
+}
+
+/// Appends this step's raw index keys to the per-sequence index key cache.
+extern "C" __global__ void indexer_append_key(
+    const float* projected,
+    __nv_bfloat16* index_keys,
+    const int* positions,
+    int rows,
+    int index_heads,
+    int index_kv_heads,
+    int index_dim,
+    int arena_length) {
+    indexer_append_key_at(
+        projected, index_keys, positions, rows, index_heads, index_kv_heads,
+        index_dim, arena_length, static_cast<int>(blockIdx.x));
+}
+
+/// The two stages in one launch: the per-head query norm+rotation for
+/// `blockIdx.y < index_heads` and the raw key append on the last column of the
+/// grid. Both read the same `projected` row of this step's projection, and each
+/// block runs the single-stage kernel's own body, so a word here is the word two
+/// launches wrote.
+extern "C" __global__ void indexer_norm_rope_q_append_key(
+    const float* projected,
+    const float* q_layernorm,
+    __nv_bfloat16* queries,
+    __nv_bfloat16* index_keys,
+    const float* cos_table,
+    const float* sin_table,
+    const int* positions,
+    int rows,
+    int index_heads,
+    int index_kv_heads,
+    int index_dim,
+    int rotary_dim,
+    int arena_length,
+    float eps) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int head = static_cast<int>(blockIdx.y);
+    if (head < index_heads) {
+        indexer_norm_rope_q_at(
+            projected, q_layernorm, queries, cos_table, sin_table, positions,
+            rows, index_heads, index_kv_heads, index_dim, rotary_dim, eps, row,
+            head);
+        return;
+    }
+    indexer_append_key_at(
+        projected, index_keys, positions, rows, index_heads, index_kv_heads,
+        index_dim, arena_length, row);
 }
 
 /// Pools, normalises and rotates `blocks` completed blocks of index keys,
