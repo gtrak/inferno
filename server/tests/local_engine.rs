@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use inferno_server::engine::{
-    Engine, EngineToken, GenerateRequest, LocalConfig, LocalEngine, TOKEN_CHANNEL_DEPTH,
+    Engine, EngineToken, GenerateRequest, LocalConfig, LocalEngine, TOKEN_CHANNEL_DEPTH, Warmup,
 };
 use inferno_server::tokenizer::Tokenizer;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -184,6 +184,13 @@ fn the_local_engine_serves_the_recorded_greedy_chain_frees_its_slot_and_samples_
         model_path: directory.clone(),
         context_tokens: CONTEXT_TOKENS,
         tokenizer: Arc::clone(&tokenizer),
+        // The warm-up is on, as the server ships it: this test is also the
+        // real-checkpoint proof that the pass runs and that the first request
+        // after it still gets the recorded chain.
+        warmup: Some(Warmup {
+            prompt_tokens: PROMPT_A.to_vec(),
+            decode_steps: 4,
+        }),
     })
     .expect("the local engine starts");
 

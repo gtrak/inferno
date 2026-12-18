@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use inferno_server::api::generate::{GenerationPlan, SamplingParams, generate};
-use inferno_server::config::{Config, EngineKind, LogConfig, LogFormat, MetricsConfig};
+use inferno_server::config::{
+    Config, EngineKind, LogConfig, LogFormat, MetricsConfig, WarmupConfig,
+};
 use inferno_server::engine::{
     Engine, EngineError, EngineToken, GenerateRequest, TOKEN_FLAG_FINAL, TOKEN_FLAG_FIRST,
 };
@@ -139,6 +141,7 @@ fn fixture_config() -> Config {
         metrics: MetricsConfig { enabled: true },
         request_timeout_ms: 30_000,
         drain_timeout_ms: 2_000,
+        warmup: WarmupConfig::default(),
     }
 }
 

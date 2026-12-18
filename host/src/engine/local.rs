@@ -28,6 +28,14 @@
 //! and the tail's row — the only one of the four the driver reads — is
 //! sampled with [`crate::sampling::Sampler`].
 //!
+//! **Warm-up.** Before the engine reports ready it runs one short sequence
+//! ([`warm_up`]): a prefill of the configured warm-up prompt and a few decode
+//! steps, then the sequence is closed. The pools start empty, so whatever
+//! sequence comes first pays for the expert fetches its example touches; doing
+//! that at boot, while `/healthz` is still 503, is the difference between a
+//! 7.0 s first-turn TTFT and a 0.7 s one (SRV-1's smoke). `None` in
+//! [`LocalConfig::warmup`] turns it off.
+//!
 //! **Who owns which lifetime.** `LoadedModel` is `!Send` on purpose: the core's
 //! CUDA context is one thread's at a time. So each rank's model is created on
 //! the engine thread, handed to its own worker as a [`RankModel`] pointer that
@@ -67,7 +75,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::engine::loaded::{OpenReport, Sequence, StepReport};
 use crate::engine::{
@@ -117,6 +125,29 @@ pub struct LocalConfig {
     /// The checkpoint's tokenizer: its EOS id ends a run, and its incremental
     /// decode is what the stop strings are matched on.
     pub tokenizer: Arc<Tokenizer>,
+    /// The warm-up to run after the load and before [`Engine::ready`]. `None`
+    /// skips it (configuration `[warmup] enabled = false`).
+    pub warmup: Option<Warmup>,
+}
+
+/// The startup warm-up: one short prefill and a few decode steps, run after
+/// the load and before the engine reports ready.
+///
+/// The reason it exists is the expert pool. A rank's pool starts empty, so the
+/// first sequence's example is the one that fetches its hot experts from the
+/// checkpoint: SRV-1's smoke measured a **7.0 s** first-request TTFT against
+/// **0.69 s** for the same request warm. That cost belongs at boot, where
+/// `/healthz` is 503, not on the operator's first turn.
+///
+/// The pass is one sequence: the prompt's prefill and `decode_steps` decode
+/// steps, each fed the argmax the previous row produced, then the sequence is
+/// closed. It emits no token, moves no request counter and is not visible to
+/// the queue: it is a warm-up, not a request.
+pub struct Warmup {
+    /// Token ids of the warm-up prompt.
+    pub prompt_tokens: Vec<u32>,
+    /// Decode steps after the warm-up prefill (`0` warms the prefill alone).
+    pub decode_steps: u32,
 }
 
 /// The engine as the control plane sees it.
@@ -147,6 +178,21 @@ impl LocalEngine {
             return Err(EngineError::Failed(
                 "max_context must be at least one token".to_owned(),
             ));
+        }
+        if let Some(warmup) = config.warmup.as_ref() {
+            if warmup.prompt_tokens.is_empty() {
+                return Err(EngineError::Failed(
+                    "the warm-up prompt must hold at least one token".to_owned(),
+                ));
+            }
+            // The pass is one sequence: the prompt's rows and one row per step.
+            let rows = warmup.prompt_tokens.len() as u64 + u64::from(warmup.decode_steps);
+            if rows > u64::from(config.context_tokens) {
+                return Err(EngineError::Failed(format!(
+                    "the warm-up needs {rows} rows of the {} token context",
+                    config.context_tokens
+                )));
+            }
         }
         let inner = Arc::new(Inner::new(config));
         let template = Arc::clone(&inner);
@@ -236,6 +282,7 @@ impl Engine for LocalEngine {
                 stats.prefill_tokens.load(Ordering::Relaxed),
             "inferno_gpu_local_decode_steps":
                 stats.decode_steps.load(Ordering::Relaxed),
+            "inferno_gpu_local_warmup_ms": stats.warmup_ms.load(Ordering::Relaxed),
             "inferno_gpu_local_queue_depth": queue_depth,
             "inferno_gpu_local_slot_busy": slot_busy,
             "inferno_gpu_local_ready": u64::from(self.ready()),
@@ -318,6 +365,9 @@ struct Stats {
     requests_cancelled: AtomicU64,
     prefill_tokens: AtomicU64,
     decode_steps: AtomicU64,
+    /// Wall time of the startup warm-up, in whole milliseconds (`0` when the
+    /// configuration turned it off).
+    warmup_ms: AtomicU64,
 }
 
 impl Stats {
@@ -328,6 +378,7 @@ impl Stats {
             requests_cancelled: AtomicU64::new(0),
             prefill_tokens: AtomicU64::new(0),
             decode_steps: AtomicU64::new(0),
+            warmup_ms: AtomicU64::new(0),
         }
     }
 }
@@ -425,13 +476,30 @@ fn engine_thread(inner: Arc<Inner>) {
             return;
         }
     };
+    // The warm-up runs before `Ready`, so `/healthz` (and `/readyz`) answer 503
+    // with `not_ready_reason` while the pools are cold. A warm-up that cannot
+    // run means the engine cannot serve: the failure is kept as the reason.
+    match warm_up(&cluster, inner.config.warmup.as_ref()) {
+        Ok(millis) => {
+            inner.stats.warmup_ms.store(millis, Ordering::Relaxed);
+        }
+        Err(failure) => {
+            tracing::error!(
+                message = %failure.message,
+                lost = failure.lost,
+                "the local engine's warm-up failed"
+            );
+            halt_failed(&inner, cluster, failure);
+            return;
+        }
+    }
     inner.set_phase(Phase::Ready);
     tracing::info!(
         context_tokens = inner.config.context_tokens,
         ranks = cluster.parties(),
+        warmup_ms = inner.stats.warmup_ms.load(Ordering::Relaxed),
         "the local engine is ready"
     );
-
     let mut poisoned = false;
     while let Some((req_id, request, cancel)) = inner.next_request() {
         // A client that went away while the request was queued costs no device
@@ -511,6 +579,81 @@ fn engine_thread(inner: Arc<Inner>) {
         drop(cluster);
         inner.set_phase(Phase::Stopped);
     }
+}
+
+/// Runs the configured warm-up pass and answers its wall time in milliseconds.
+///
+/// `None` is the warm-up turned off (`0`), not a failure. Every path that
+/// opened a sequence closes it, so a warm-up that fails half way still leaves
+/// the four ranks with no sequence open — the same rule [`serve_request`]
+/// follows.
+fn warm_up(cluster: &RankCluster, warmup: Option<&Warmup>) -> Result<u64, ServeFailure> {
+    let Some(warmup) = warmup else {
+        return Ok(0);
+    };
+    let started = Instant::now();
+    let prompt: Arc<[u32]> = Arc::from(warmup.prompt_tokens.clone());
+    let outcome = warm_up_sequence(cluster, prompt, warmup.decode_steps);
+    match (outcome, close_on_ranks(cluster)) {
+        (Ok(()), Ok(())) => {}
+        (Ok(()), Err(lost)) => return Err(lost),
+        (Err(failure), Ok(())) => return Err(failure),
+        (Err(mut failure), Err(lost)) => {
+            failure.message = format!("{}; then {}", failure.message, lost.message);
+            failure.lost |= lost.lost;
+            return Err(failure);
+        }
+    }
+    let elapsed = started.elapsed();
+    let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(
+        ms = elapsed.as_secs_f64() * 1000.0,
+        prompt_tokens = warmup.prompt_tokens.len(),
+        decode_steps = warmup.decode_steps,
+        "the local engine warm-up finished"
+    );
+    Ok(millis)
+}
+
+/// The warm-up's device work: the prompt's prefill and `steps` decode steps,
+/// each fed the argmax of the row the previous one produced.
+fn warm_up_sequence(
+    cluster: &RankCluster,
+    prompt: Arc<[u32]>,
+    steps: u32,
+) -> Result<(), ServeFailure> {
+    let mut token = open_on_ranks(cluster, prompt, false)?.next_token;
+    for _ in 0..steps {
+        token = step_on_ranks(cluster, token, false)?.next_token;
+    }
+    Ok(())
+}
+
+/// Puts the engine into its permanent not-ready state, naming `failure`, and
+/// holds the thread until `shutdown`.
+///
+/// The phase is set before the cluster is released and is never overwritten by
+/// `Stopped` until a shutdown asks for it: `/healthz` has to keep answering with
+/// the failure, not with "the engine is shut down". A `lost` cluster is leaked
+/// rather than dropped — a worker that is gone may still be inside a driver
+/// call on the models it owns, and joining a wedged one would hold the shutdown
+/// open — while a cluster that merely refused the warm-up is dropped normally.
+fn halt_failed(inner: &Inner, cluster: RankCluster, failure: ServeFailure) {
+    inner.set_phase(Phase::Failed(failure.message));
+    if failure.lost {
+        tracing::error!("the local engine cluster is lost; leaking it instead of dropping it");
+        std::mem::forget(cluster);
+    } else {
+        drop(cluster);
+    }
+    let mut state = inner.lock_state();
+    while !state.stop {
+        state = match inner.wake.wait(state) {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+    }
+    state.phase = Phase::Stopped;
 }
 
 /// Opens the checkpoint over the four ranks and starts their worker threads.
@@ -1488,6 +1631,7 @@ mod tests {
             model_path: PathBuf::from("/nonexistent"),
             context_tokens: 64,
             tokenizer: fixture(),
+            warmup: None,
         }));
         let engine = LocalEngine {
             inner,

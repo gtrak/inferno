@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 use crate::admission::Admission;
 use crate::api;
 use crate::config::{Config, EngineKind};
-use crate::engine::{Engine, LocalConfig, LocalEngine, MockConfig, MockEngine, ZigEngine};
+use crate::engine::{Engine, LocalConfig, LocalEngine, MockConfig, MockEngine, Warmup, ZigEngine};
 use crate::metrics::Metrics;
 use crate::template::ChatTemplate;
 use crate::tokenizer::Tokenizer;
@@ -103,6 +103,10 @@ impl AppState {
                 model_path: config.model_path.clone(),
                 context_tokens: config.max_context,
                 tokenizer: Arc::clone(&tokenizer),
+                warmup: config.warmup.enabled.then(|| Warmup {
+                    prompt_tokens: config.warmup.prompt_tokens.clone(),
+                    decode_steps: config.warmup.decode_steps,
+                }),
             })?,
             EngineKind::Mock => Arc::new(mock_engine(&tokenizer)),
             EngineKind::Zig => Arc::new(ZigEngine::initialise(&core_config_json(&config))?),

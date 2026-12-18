@@ -17,7 +17,7 @@ pub mod probe;
 pub mod speculate;
 mod zig;
 
-pub use local::{LocalConfig, LocalEngine};
+pub use local::{LocalConfig, LocalEngine, Warmup};
 pub use mock::{MockConfig, MockEngine};
 pub use zig::ZigEngine;
 

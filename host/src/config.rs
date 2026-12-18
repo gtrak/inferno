@@ -130,6 +130,42 @@ pub struct Config {
     pub request_timeout_ms: u64,
     /// How long a shutdown waits for in-flight requests before cancelling them.
     pub drain_timeout_ms: u64,
+    /// The pass that warms the pools before the engine reports ready.
+    pub warmup: WarmupConfig,
+}
+
+/// The pass that warms the pools before the engine reports ready.
+///
+/// The first request over a cold expert pool paid a 7.0 s TTFT against 0.69 s
+/// for the same request warm, so the cost belongs at boot — where `/healthz` is
+/// 503 — and not on the operator's first turn. One short prefill and a few
+/// decode steps is what the local engine runs; it is a warm-up, not a request,
+/// so no request counter moves for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarmupConfig {
+    /// Run the warm-up before the engine reports ready.
+    pub enabled: bool,
+    /// Token ids of the warm-up prompt.
+    pub prompt_tokens: Vec<u32>,
+    /// Decode steps after the warm-up prefill (`0` warms the prefill alone).
+    pub decode_steps: u32,
+}
+
+/// The default warm-up prompt: prompt A, the published trace's first sixteen
+/// ids, which is the same prompt the real-checkpoint tests decode.
+const WARMUP_PROMPT_A: [u32; 16] = [
+    248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 11553, 13, 5044, 1683, 15060, 1472,
+];
+
+impl Default for WarmupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            prompt_tokens: WARMUP_PROMPT_A.to_vec(),
+            decode_steps: 4,
+        }
+    }
 }
 
 /// The model directory the engine is built for, unless the config says otherwise.
@@ -436,6 +472,7 @@ impl Default for Config {
             metrics: MetricsConfig::default(),
             request_timeout_ms: 120_000,
             drain_timeout_ms: 10_000,
+            warmup: WarmupConfig::default(),
         }
     }
 }
@@ -596,6 +633,23 @@ impl Config {
             return Err(ConfigError::Invalid(
                 "request_timeout_ms must be at least 1".to_owned(),
             ));
+        }
+        if self.warmup.enabled {
+            if self.warmup.prompt_tokens.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "warmup.prompt_tokens must hold at least one token while warmup.enabled is \
+                     true (set warmup.enabled = false to skip the warm-up)"
+                        .to_owned(),
+                ));
+            }
+            // One sequence: the prompt's rows, then one row per decode step.
+            let rows = self.warmup.prompt_tokens.len() as u64 + u64::from(self.warmup.decode_steps);
+            if rows > u64::from(self.max_context) {
+                return Err(ConfigError::Invalid(format!(
+                    "warmup uses {rows} rows of the {} token context",
+                    self.max_context
+                )));
+            }
         }
         if self.model_id.trim().is_empty() {
             return Err(ConfigError::Invalid(
@@ -877,6 +931,9 @@ mod tests {
                 "model_id",
                 "model_path",
                 "request_timeout_ms",
+                "warmup.decode_steps",
+                "warmup.enabled",
+                "warmup.prompt_tokens",
             ],
             declared_keys(),
         );
@@ -998,6 +1055,52 @@ mod tests {
         let error = Config::load(Some(&path), Overrides::default())
             .expect_err("zero concurrency is not servable");
         assert!(error.to_string().contains("max_concurrent_requests"));
+    }
+
+    /// `[warmup]` is a normal section, and a warm-up that cannot run is refused
+    /// rather than silently skipped: the engine would otherwise fail at boot
+    /// with a less specific message.
+    #[test]
+    fn the_warmup_section_is_configurable_and_one_that_cannot_fit_is_refused() {
+        let path = write_temp(
+            "warmup.toml",
+            "[warmup]\nenabled = false\ndecode_steps = 2\n",
+        );
+        let (config, sources) = Config::load(Some(&path), Overrides::default()).expect("loads");
+        assert!(sources.file.is_some());
+        assert!(!config.warmup.enabled);
+        assert_eq!(config.warmup.decode_steps, 2);
+        assert_eq!(
+            config.warmup.prompt_tokens.len(),
+            16,
+            "the default prompt survives a section that does not name one"
+        );
+
+        // Enabled with an empty prompt is an error, not a silent skip.
+        let path = write_temp(
+            "warmup-empty.toml",
+            "[warmup]\nenabled = true\nprompt_tokens = []\n",
+        );
+        let error = Config::load(Some(&path), Overrides::default())
+            .expect_err("an enabled warm-up with no prompt cannot run");
+        assert!(
+            error.to_string().contains("warmup.prompt_tokens"),
+            "the refusal must name the key: {error}"
+        );
+
+        // A warm-up longer than the context cannot fit one sequence.
+        let path = write_temp("warmup-long.toml", "max_context = 8\n");
+        let error = Config::load(Some(&path), Overrides::default())
+            .expect_err("17 rows do not fit an 8-token context");
+        assert!(error.to_string().contains("warmup uses"), "{error}");
+
+        // With the warm-up off, the same context is servable.
+        let path = write_temp(
+            "warmup-off.toml",
+            "max_context = 8\n[warmup]\nenabled = false\n",
+        );
+        Config::load(Some(&path), Overrides::default())
+            .expect("a short context serves with the warm-up off");
     }
 
     #[test]

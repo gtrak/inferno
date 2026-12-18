@@ -11,7 +11,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use inferno_server::config::{Config, EngineKind, LogConfig, LogFormat, MetricsConfig};
+use inferno_server::config::{
+    Config, EngineKind, LogConfig, LogFormat, MetricsConfig, WarmupConfig,
+};
 use inferno_server::engine::{MockConfig, MockEngine};
 use inferno_server::server::{AppState, Server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -58,6 +60,7 @@ fn fixture_config() -> Config {
         metrics: MetricsConfig { enabled: true },
         request_timeout_ms: 30_000,
         drain_timeout_ms: 2_000,
+        warmup: WarmupConfig::default(),
     }
 }
 
