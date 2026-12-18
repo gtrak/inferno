@@ -321,6 +321,34 @@ pub fn hostGapRequested() error{HostGapInvalid}!bool {
     return true;
 }
 
+/// The most drafted ids one speculative round may carry, `k` (`INFERNO_MTP_K`),
+/// and with it the most rows a forward may have and still run the **decode
+/// form**: `k + 1` rows. 4 is the depth ceiling the design doc §5.2 prices;
+/// 0 (the shipped default) is speculation off, and reads as one row, which is
+/// the gate every decode-form path had before this switch existed.
+pub const mtp_k_max: u32 = 4;
+
+/// `INFERNO_MTP_K`: the number of drafts a round carries. Unset or `0` is off.
+/// A malformed or out-of-range value is a refusal, never a silent default: a
+/// verify path that quietly ran the prefill form reads like the decode form
+/// until the ids disagree.
+pub fn mtpKRequested() error{MtpKInvalid}!u32 {
+    const text = std.posix.getenv("INFERNO_MTP_K") orelse return 0;
+    if (text.len == 0) return error.MtpKInvalid;
+    const parsed = std.fmt.parseInt(u32, text, 10) catch
+        return error.MtpKInvalid;
+    if (parsed > mtp_k_max) return error.MtpKInvalid;
+    return parsed;
+}
+
+/// The row bound of the decode form for `k` drafts: `k + 1`, or 1 when
+/// speculation is off.
+pub fn mtpRowsMax(k: u32) u32 {
+    assert(k <= mtp_k_max);
+    assert(mtp_k_max > 0);
+    return if (k == 0) 1 else k + 1;
+}
+
 /// Layers that keep the two-term hyper read by default (2026-12-16): 0..5 of 48.
 /// T=66 KLD 0.05495 against the bar 0.05568 (all-one-term 0.05613, 0.00045 out;
 /// 0..11 was 0.05461, so the six layers 6..11 cost 0.00034 of that margin).
@@ -2286,6 +2314,11 @@ pub const Model = struct {
     /// split's stages are called symmetrically, so every rank sets it to the
     /// same value and the gather's rendezvous is met by all four.
     head_gather_request: bool = false,
+    /// The most rows one forward runs in the **decode form** (`INFERNO_MTP_K`
+    /// read once at open, through `mtpRowsMax`): `k + 1`, or 1 when
+    /// speculation is off. `decodeForm` is the only reader, so the default 1
+    /// is the gate that shipped.
+    mtp_rows_max: u32 = 1,
     /// Non-null when the loaded forward has a tier to read the routed experts
     /// through; `forwardLayers` refuses a loaded layer without one rather than
     /// computing a MoE block whose routed half is silently absent.
@@ -2358,6 +2391,18 @@ pub const Model = struct {
     /// The tiny fixture's f32 weights. A loaded model has none: reaching f32
     /// weight code from it is a bug in the forward, and it says so instead of
     /// reading a tag that was never set.
+    /// Whether a forward of `tokens` rows runs the **decode form**: the
+    /// one-row kernels, the recurrent Gated DeltaNet rule and the per-row
+    /// attention. Every decode-form gate in the forward is this one predicate,
+    /// so `INFERNO_MTP_K=0` (`mtp_rows_max` 1) is exactly the gate that
+    /// shipped, and a `k + 1`-row verify is the same arithmetic as the `k`
+    /// single-token steps it stands in for (I-058 scope item 4).
+    fn decodeForm(self: *const Model, tokens: u32) bool {
+        assert(tokens > 0);
+        assert(self.mtp_rows_max >= 1 and self.mtp_rows_max <= mtp_k_max + 1);
+        return tokens <= self.mtp_rows_max;
+    }
+
     fn fixture(self: *Model) *const load.Weights {
         assert(self.config.num_hidden_layers > 0);
 
@@ -2512,6 +2557,7 @@ pub const Model = struct {
             .grouped_batches = &[_]GroupedBatch{},
             .cluster = null,
             .finite_mask = .{ .pointer = 0, .bytes = 0 },
+            .mtp_rows_max = mtpRowsMax(try mtpKRequested()),
             .timings = .{},
         };
         // No blanket `release` here: on a partial model it would free fields
@@ -2695,6 +2741,7 @@ pub const Model = struct {
             .grouped_batches = &[_]GroupedBatch{},
             .cluster = null,
             .finite_mask = .{ .pointer = 0, .bytes = 0 },
+            .mtp_rows_max = mtpRowsMax(try mtpKRequested()),
             .timings = .{},
         };
         errdefer self.release();
@@ -3569,7 +3616,11 @@ pub const Model = struct {
         } else {
             assert(!self.check_layers);
         }
-        const recurrent_form = tokens == 1 and past > 0;
+        // A `k + 1`-row verify runs the recurrent rule a token at a time: the
+        // gate is the decode form's row bound, not `tokens == 1`, so a
+        // speculative verify and the single-token steps it stands in for take
+        // the same arithmetic (I-058 scope item 4).
+        const recurrent_form = past > 0 and self.decodeForm(tokens);
         var owned: [placement.layer_count]u32 = undefined;
         for (self.state.scope.layers(&owned)) |index| {
             // The hop's next slice may have been published while the previous
@@ -6245,23 +6296,29 @@ pub const Model = struct {
         return !std.mem.eql(u8, value, "0") and value.len > 0;
     }
 
-    /// Whether a **prefilling** router (`tokens > 1`) whose bound matrix is
-    /// `router` multiplies a bf16-rounded activation - the branch `loadedRouter`
-    /// takes, asked here so the oracle can ask it too.
+    /// Whether a **prefilling** router whose bound matrix is `router`
+    /// multiplies a bf16-rounded activation - the branch `loadedRouter` takes,
+    /// asked here so the oracle can ask it too.
     ///
-    /// Decode is never on this path: `loadedRouter` keeps the one-row kernel
-    /// (`moe_dense_f32_gemm_row`) at one token, where a 64-row tile is 64x the
-    /// arithmetic the step needs. A router that is not bound bf16 (or not bound
-    /// at all) also answers false, because the tile reads the checkpoint's own
-    /// bf16 rows.
-    pub fn routerRunsBf16(router: Weight, tokens: u32) bool {
+    /// The decode form is never on this path: `loadedRouter` keeps the one-row
+    /// kernel (`moe_dense_f32_gemm_row`) while `tokens` is inside the decode
+    /// form's row bound (`decode_rows_max`, which is `INFERNO_MTP_K + 1`), where
+    /// a 64-row tile is 64x the arithmetic the step needs. A router that is not
+    /// bound bf16 (or not bound at all) also answers false, because the tile
+    /// reads the checkpoint's own bf16 rows.
+    pub fn routerRunsBf16(
+        router: Weight,
+        tokens: u32,
+        decode_rows_max: u32,
+    ) bool {
         assert(tokens > 0);
         assert(router.rows() > 0);
+        assert(decode_rows_max >= 1 and decode_rows_max <= mtp_k_max + 1);
 
-        if (tokens == 1) {
+        if (tokens <= decode_rows_max) {
             return false;
         } else {
-            assert(tokens > 1);
+            assert(tokens > decode_rows_max);
         }
         if (!routerHmmaEnabled()) {
             return false;
@@ -6335,14 +6392,17 @@ pub const Model = struct {
         } else {
             assert(router.cols() == hidden);
         }
-        if (tokens == 1) {
-            try self.denseF32Row(
+        if (self.decodeForm(tokens)) {
+            try self.denseF32RowRows(
                 &self.state.stream_in.raw,
                 router,
                 &self.state.moe_logits,
+                tokens,
                 1.0,
+                self.config.num_experts,
+                0,
             );
-        } else if (routerRunsBf16(router, tokens)) {
+        } else if (routerRunsBf16(router, tokens, self.mtp_rows_max)) {
             // The bf16 tile's operand is the checkpoint's own weight rows, and
             // the activation is the residual stream rounded once - the cast the
             // linear-attention and indexed blocks already take at their own
@@ -6432,27 +6492,31 @@ pub const Model = struct {
                 &self.state.moe_shared_act,
             );
             const hidden_bytes: u64 = @as(u64, hidden) * @sizeOf(f32);
+            if (self.decodeForm(rows)) {
+                try self.denseF32RowRows(
+                    &self.state.moe_shared_act,
+                    down,
+                    &self.state.moe_shared_out,
+                    rows,
+                    1.0,
+                    hidden,
+                    start * hidden,
+                );
+                start += rows;
+                continue;
+            }
             const destination = state_module.view(
                 &self.state.moe_shared_out,
                 @as(u64, start) * hidden_bytes,
                 @as(u64, rows) * hidden_bytes,
             );
-            if (rows == 1) {
-                try self.denseF32Row(
-                    &self.state.moe_shared_act,
-                    down,
-                    &destination,
-                    1.0,
-                );
-            } else {
-                try self.denseF32(
-                    &self.state.moe_shared_act,
-                    down,
-                    &destination,
-                    rows,
-                    1.0,
-                );
-            }
+            try self.denseF32(
+                &self.state.moe_shared_act,
+                down,
+                &destination,
+                rows,
+                1.0,
+            );
             start += rows;
         }
         assert(start == tokens);
@@ -9714,23 +9778,36 @@ pub const Model = struct {
             @as(u64, first) * row_bytes,
             @as(u64, tokens) * row_bytes,
         );
-        if (tokens == 1) {
-            const row = state_module.view(
-                &activation,
-                0,
-                row_bytes,
-            );
-            const gate_row = state_module.view(
-                &self.state.moe_shared_gate_up,
-                0,
-                @as(u64, rows) * 4,
-            );
-            const up_row = state_module.view(
-                &self.state.moe_shared_gate_up,
-                @as(u64, rows) * 4,
-                @as(u64, rows) * 4,
-            );
-            try self.denseF32RowPair(&row, gate, &gate_row, up, &up_row);
+        if (self.decodeForm(tokens)) {
+            // One pair launch a row: the decode step's own form, which is the
+            // same bits per row however many rows are asked for.
+            assert(tokens * slot_bytes <= self.state.moe_shared_gate_up.bytes);
+            var row: u32 = 0;
+            while (row < tokens) : (row += 1) {
+                const at = @as(u64, row);
+                const input = state_module.view(
+                    &activation,
+                    at * row_bytes,
+                    row_bytes,
+                );
+                const gate_row = state_module.view(
+                    &self.state.moe_shared_gate_up,
+                    at * slot_bytes,
+                    @as(u64, rows) * 4,
+                );
+                const up_row = state_module.view(
+                    &self.state.moe_shared_gate_up,
+                    at * slot_bytes + @as(u64, rows) * 4,
+                    @as(u64, rows) * 4,
+                );
+                try self.denseF32RowPair(
+                    &input,
+                    gate,
+                    &gate_row,
+                    up,
+                    &up_row,
+                );
+            }
             return;
         }
         const stride: u32 = 2 * rows;
@@ -9960,6 +10037,49 @@ pub const Model = struct {
                 0,
             ),
         }
+    }
+
+    /// `denseF32Row` over `tokens` rows: one one-row launch a row, each product
+    /// row placed `row_stride` elements apart at column `first`.
+    ///
+    /// `moe_dense_f32_gemm_row` gives each output column one thread and sums the
+    /// contraction in order, so a row's product is the same bits however many
+    /// rows are asked for. That is what lets a `k + 1`-row verify take the
+    /// one-row kernel instead of the 64-row tile (`denseF32`), which costs
+    /// +264 us a layer - +12.7 ms a verify - for rows it computes and discards
+    /// (design doc §6; I-065 audit). `row_stride` and `first` are the caller's
+    /// layout: the router's logits are contiguous, the shared expert's
+    /// `[token][gate | up]` pair is not.
+    fn denseF32RowRows(
+        self: *Model,
+        x: *const cuda_context.DeviceBuffer,
+        weight: Weight,
+        out: *const cuda_context.DeviceBuffer,
+        tokens: u32,
+        scale: f32,
+        row_stride: u32,
+        first: u32,
+    ) !void {
+        assert(tokens > 0);
+        assert(row_stride >= first + weight.rows());
+        assert(x.bytes >= @as(u64, tokens) * weight.cols() * 4);
+        assert(out.bytes >= @as(u64, tokens) * row_stride * 4);
+
+        const in_row: u64 = @as(u64, weight.cols()) * 4;
+        const out_row: u64 = @as(u64, row_stride) * 4;
+        const columns: u64 = @as(u64, weight.rows()) * 4;
+        var row: u32 = 0;
+        while (row < tokens) : (row += 1) {
+            const at = @as(u64, row);
+            const source = state_module.view(x, at * in_row, in_row);
+            const target = state_module.view(
+                out,
+                at * out_row + @as(u64, first) * 4,
+                columns,
+            );
+            try self.denseF32Row(&source, weight, &target, scale);
+        }
+        assert(row == tokens);
     }
 
     /// Two one-row products that nothing orders against each other, in **one**
@@ -11923,7 +12043,14 @@ pub const Model = struct {
         // that stream waits for the executor's queue here without the host
         // waiting for either.
         try self.attentionFeedFromCompute();
-        if (tokens > 1 and attention.prefillRowsUsesMma(shapes)) {
+        // A `k + 1`-row verify (2..5 rows) is the decode form: `attendByBatch`
+        // runs a row at a time, which is `attendRow`'s single-row launch, and
+        // the MMA tile (`attn_prefill_rows`) is the prefill form and not this
+        // arithmetic. Which rows the indexer selected for a row is the row's
+        // own selection either way; only the form differs.
+        if (tokens > 1 and !self.decodeForm(tokens) and
+            attention.prefillRowsUsesMma(shapes))
+        {
             const slots: u32 = shapes.slots();
             assert(self.state.index_selected.bytes >=
                 @as(u64, tokens) * slots * 4);
@@ -11983,6 +12110,13 @@ pub const Model = struct {
         }
         var first: u32 = 0;
         while (first < tokens) {
+            // The decode form over more than one row: one row per launch, the
+            // arithmetic a single-token step runs.
+            if (self.decodeForm(tokens)) {
+                try self.attendRow(first, past, cache);
+                first += 1;
+                continue;
+            }
             const batch: u32 = @min(
                 tokens - first,
                 attention.prefill_mma_rows,
@@ -12890,7 +13024,7 @@ pub const Model = struct {
         // are what the gates kernel reads, so the two widens, the conv, the
         // prepare and the decay are one launch instead of five
         // (`glue.cu`'s `model_gdn_decode_prologue`).
-        const prologue_fused = recurrent_form and combined != null;
+        const prologue_fused = recurrent_form and combined != null and tokens == 1;
         if (prologue_fused) {
             assert(tokens == 1);
             assert(combined != null);
@@ -12979,7 +13113,14 @@ pub const Model = struct {
             .v_head = v_head,
         };
         if (recurrent_form) {
-            try gdn.launchDecode(
+            // One launch a row: `gdn_decode` keeps the head's state in place
+            // and is a single-token kernel (`shape.tokens == 1`), so a
+            // `k + 1`-row verify applies it `k + 1` times with the row views a
+            // single-token step would have passed. That is what makes the
+            // recurrence after the verify the recurrence after the `k + 1`
+            // single-token steps, bit for bit - the identity the rollback and
+            // the greedy-id gate rest on.
+            try gdn.launchDecodeRows(
                 &self.gdn_kernels,
                 self.ple.stream.handle,
                 .{
@@ -13527,7 +13668,7 @@ pub const Model = struct {
             .v_head = v_head,
         };
         if (recurrent_form) {
-            try gdn.launchDecode(
+            try gdn.launchDecodeRows(
                 &self.gdn_kernels,
                 self.ple.stream.handle,
                 .{

@@ -10058,7 +10058,11 @@ pub const Model = struct {
         };
         const bound = loaded.layer(layer) orelse return .f32;
         const router = bound.findKind(.router) orelse return .f32;
-        return if (exec.Model.routerRunsBf16(router, tokens)) .bf16 else .f32;
+        return if (exec.Model.routerRunsBf16(
+            router,
+            tokens,
+            self.exec_model.mtp_rows_max,
+        )) .bf16 else .f32;
     }
 
     /// The router's fp32 oracle: `ref/moe.forward_route` over the router's own
