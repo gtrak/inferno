@@ -248,7 +248,7 @@ include!(concat!(env!("OUT_DIR"), "/core_variables.rs"));
 /// The generated half above cannot take a name away from this one, so the
 /// hand-maintained list shrinks only when a name's reader stops being spelled
 /// as a bare `getenv` call in `core/src`.
-const FOREIGN_VARIABLES: [(&str, &str); 65] = [
+const FOREIGN_VARIABLES: [(&str, &str); 67] = [
     ("alloc_debug", "core/testing_alloc.zig"),
     ("allow_stale", "host/perf/freshness.rs (I-086 escape hatch)"),
     ("bench", "core/kernels/{gemv,moe}.zig benchmark switch"),
@@ -434,6 +434,16 @@ const FOREIGN_VARIABLES: [(&str, &str); 65] = [
     (
         "shard_load",
         "core/weights/shard.zig, host/load/*: the opt-in load",
+    ),
+    (
+        "suffix_draft",
+        "host/src/engine/drafter.rs: the suffix/n-gram drafter's draft depth \\
+         (`INFERNO_SUFFIX_DRAFT`, default 0 = off, W9-SUFFIX)",
+    ),
+    (
+        "suffix_min_match",
+        "host/src/engine/drafter.rs: the shortest suffix match that earns a \\
+         proposal (`INFERNO_SUFFIX_MIN_MATCH`, default 3, W9-SUFFIX)",
     ),
     ("tp4", "host/tests/real_decode.rs input"),
 ];
