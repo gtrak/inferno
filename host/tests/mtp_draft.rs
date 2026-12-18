@@ -45,6 +45,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use inferno_host::engine::loaded::DraftReport;
+use inferno_host::engine::mtp::MTP_K_MAX;
 use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load_with};
 use inferno_host::load::{DenseMode, DeviceSession, LoadedModel, Session};
 
@@ -157,10 +158,10 @@ fn checkpoint() -> Option<PathBuf> {
 fn draft_depth() -> Option<usize> {
     let text = std::env::var("INFERNO_MTP_K").ok()?;
     let k = text.trim().parse::<usize>().ok()?;
-    if (1..=4).contains(&k) {
+    if (1..=MTP_K_MAX).contains(&k) {
         Some(k)
     } else {
-        eprintln!("SKIP: INFERNO_MTP_K must be 1..=4 for the draft gate, got {text:?}");
+        eprintln!("SKIP: INFERNO_MTP_K must be 1..={MTP_K_MAX} for the draft gate, got {text:?}");
         None
     }
 }

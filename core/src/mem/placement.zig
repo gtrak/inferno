@@ -717,9 +717,14 @@ pub fn checkpointBytesPerRank(range: LayerRange) u64 {
 }
 
 /// The most drafted ids one speculative round may carry (`INFERNO_MTP_K`).
-/// 4 is the depth ceiling `mtp-feasibility.md` §5.2 prices; 0 is speculation
-/// off, and reads as one row.
-pub const mtp_k_max: u32 = 4;
+/// 8 is the verified-window bound `mtp-feasibility.md` §5.2's 4 was raised to
+/// by W9-ROWBOUND (2026-12-17), so a `k = 8` draft window can be verified in
+/// one 9-row forward; 0 is speculation off, and reads as one row. None of the
+/// plan's terms move with it: the draft module's KV and indexer are sized by
+/// the context (`mtpStateBytes`), and the only per-row reservation that grows
+/// is `Model.hc_scratch` (9 instead of 5 hyper scratch rows, taken only when
+/// `INFERNO_MTP_K` is set and already `mtp_rows_max` rows).
+pub const mtp_k_max: u32 = 8;
 
 /// `INFERNO_MTP_K`: the number of drafts a round carries; unset or `0` is off.
 /// A malformed or out-of-range value is a refusal, never a silent default: a

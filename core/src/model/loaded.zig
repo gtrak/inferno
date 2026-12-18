@@ -652,7 +652,7 @@ pub const SequenceStepReport = extern struct {
     fetch_overlapped_ns: u64,
 };
 
-/// What one **verify** forward did: `rows` ids (1..=`k + 1` — 2..5 in a round,
+/// What one **verify** forward did: `rows` ids (1..=`k + 1` — 2..9 in a round,
 /// 1 for the re-append of a rejected round) were appended at
 /// `position` .. `position + rows`, and `next_token` is the
 /// device's argmax of each of those rows — the ids the accept rule in
@@ -8566,7 +8566,7 @@ pub const Model = struct {
         };
     }
 
-    /// Verifies `ids` (`1`..=`mtp_rows_max`, so `k + 1` rows of 2..5 a round,
+    /// Verifies `ids` (`1`..=`mtp_rows_max`, so `k + 1` rows of 2..9 a round,
     /// or one row for the re-append of a rejected round) in **one** forward and
     /// writes the device's argmax of each row into `out_tokens`.
     ///
@@ -14452,7 +14452,7 @@ pub export fn inferno_model_sequence_step_loaded(
     return code_ok;
 }
 
-/// Verifies `count` ids (`1`..=`k + 1`: the `k + 1` rows of 2..5 a round, or
+/// Verifies `count` ids (`1`..=`k + 1`: the `k + 1` rows of 2..9 a round, or
 /// one row for the re-append of a rejected round) in **one** forward of the
 /// open sequence and writes the device's argmax of each row into `out_tokens`.
 ///

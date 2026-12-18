@@ -323,10 +323,15 @@ pub fn hostGapRequested() error{HostGapInvalid}!bool {
 
 /// The most drafted ids one speculative round may carry, `k` (`INFERNO_MTP_K`),
 /// and with it the most rows a forward may have and still run the **decode
-/// form**: `k + 1` rows. 4 is the depth ceiling the design doc §5.2 prices;
+/// form**: `k + 1` rows. **8 is the verified-window bound** (W9-ROWBOUND,
+/// 2026-12-17): the suffix/n-gram drafter of W9-SUFFIX runs a `k = 8` window
+/// (`--suffix-draft 8`), so a round must be able to verify 9 rows. The two
+/// kernels whose per-row state is a fixed array (`gemv_q8_rows_shared*`,
+/// `moe_dense_f32_gemm_row_rows`) keep the rule-37 occupancy budget at that
+/// row count - see `gemv_shared_tokens_max` and `staged_rows_max`;
 /// 0 (the shipped default) is speculation off, and reads as one row, which is
 /// the gate every decode-form path had before this switch existed.
-pub const mtp_k_max: u32 = 4;
+pub const mtp_k_max: u32 = 8;
 
 /// `INFERNO_MTP_K`: the number of drafts a round carries. Unset or `0` is off.
 /// One spelling of the switch, in `mem/placement.zig`, because the plan places
@@ -3232,7 +3237,7 @@ pub const Model = struct {
     /// prefill keeps the fused one-block-per-token kernel, whose blocks already
     /// spread across the SMs. The buffer is the production `hc_*` shape times
     /// the decode form's row bound and is rounded to the driver's allocation
-    /// granularity: a `k = 4` verify's rows are 5 x 46 KB of scratch, paid
+    /// granularity: a `k = 8` verify's rows are 9 x 46 KB of scratch, paid
     /// only when `INFERNO_MTP_K` is set.
     fn allocateHyperScratch(self: *Model) !void {
         assert(self.hc_scratch.pointer == 0);
@@ -5075,7 +5080,7 @@ pub const Model = struct {
             // streams 13 MB of mix weights through a single SM. The split
             // runs the same per-output arithmetic across the output rows; it
             // is bit-identical and this is the decode form's own - a verify's
-            // 2..5 rows run it a row at a time, which is why the fused form's
+            // 2..9 rows run it a row at a time, which is why the fused form's
             // 2.30 ms a launch (81 % of a two-row verify, measured) is gone.
             const hyper = @as(u64, self.config.hc_count) * self.config.hidden_size;
             const lowrank: u64 = self.config.hc_lowrank;
@@ -5684,7 +5689,7 @@ pub const Model = struct {
                 // row (0.43 / 0.82 / 1.62 ms at one, two and four rows) and the
                 // token-tiled form reads it once but pays a fixed 16 slots of
                 // arithmetic whatever the row count (1.06 / 1.10 ms at two and
-                // four) - so at the decode form's 2..5 rows both pay for rows
+                // four) - so at the decode form's 2..9 rows both pay for rows
                 // nobody asked for. `gemv_q8_rows_shared_f32` is the tiled form
                 // with an accumulator a row: the band is read once and the
                 // arithmetic is the rows the caller has. One row - the decode
@@ -13454,7 +13459,7 @@ pub const Model = struct {
         // that stream waits for the executor's queue here without the host
         // waiting for either.
         try self.attentionFeedFromCompute();
-        // A `k + 1`-row verify (2..5 rows) is the decode form: `attendByBatch`
+        // A `k + 1`-row verify (2..9 rows) is the decode form: `attendByBatch`
         // runs a row at a time, which is `attendRow`'s single-row launch, and
         // the MMA tile (`attn_prefill_rows`) is the prefill form and not this
         // arithmetic. Which rows the indexer selected for a row is the row's

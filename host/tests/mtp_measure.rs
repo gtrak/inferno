@@ -57,12 +57,12 @@ fn checkpoint() -> Option<PathBuf> {
     directory
 }
 
-/// `INFERNO_MTP_K`: 0 is the unassisted control, 1..=4 the draft depth.
+/// `INFERNO_MTP_K`: 0 is the unassisted control, 1..=8 the draft depth.
 fn draft_depth() -> u32 {
     std::env::var("INFERNO_MTP_K")
         .ok()
         .and_then(|text| text.trim().parse::<u32>().ok())
-        .filter(|k| *k <= 4)
+        .filter(|k| *k <= 8)
         .unwrap_or(0)
 }
 

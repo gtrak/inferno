@@ -27,6 +27,12 @@ use crate::engine::loaded::{DraftReport, Sequence};
 use crate::engine::speculate::{Round, SpecError};
 use crate::load::LoadError;
 
+/// The most drafted ids one round may carry, `k`: the core's `mtp_k_max`
+/// (`core/src/model/exec.zig`), so a round verifies at most `k + 1` = 9 rows.
+/// **8 since W9-ROWBOUND (2026-12-17)**: the suffix/n-gram drafter runs a
+/// `k = 8` window and the engine's verify bound has to admit it.
+pub const MTP_K_MAX: usize = 8;
+
 /// What one round did.
 #[derive(Debug, Clone, Default)]
 pub struct RoundOutcome {
@@ -79,7 +85,11 @@ pub fn run_round(
     drafts: &[u32],
 ) -> Result<RoundOutcome, RoundError> {
     assert!(!drafts.is_empty(), "a round drafts at least one id");
-    assert!(drafts.len() < 5, "a round verifies at most five rows");
+    assert!(
+        drafts.len() <= MTP_K_MAX,
+        "a round drafts at most {MTP_K_MAX} ids ({} verified rows)",
+        MTP_K_MAX + 1
+    );
 
     let mut rows = Vec::with_capacity(drafts.len() + 1);
     rows.push(pending);
@@ -141,8 +151,9 @@ pub fn run_round(
 /// `k` drafts. The drafts then enter [`run_round`]'s `[pending, drafts..]`
 /// verify unchanged.
 ///
-/// `draft_k` is `INFERNO_MTP_K` (1..=4): the model was opened with that row
-/// bound, so the verify's row count and the draft count agree by construction.
+/// `draft_k` is `INFERNO_MTP_K` (1..=[`MTP_K_MAX`]): the model was opened with
+/// that row bound, so the verify's row count and the draft count agree by
+/// construction.
 #[derive(Debug, Clone, Default)]
 pub struct MtpRound {
     /// The ids the round emitted, in order (`drafted + 1` of them).
@@ -178,7 +189,10 @@ pub fn run_mtp_round(
     last_position: u32,
     k: usize,
 ) -> Result<MtpRound, RoundError> {
-    assert!((1..=4).contains(&k), "a round drafts 1..=4 ids");
+    assert!(
+        (1..=MTP_K_MAX).contains(&k),
+        "a round drafts 1..={MTP_K_MAX} ids"
+    );
     sequence.seed_draft(last_row, last_position)?;
     let mut draft_ns = Vec::with_capacity(k + 1);
     let mut band_ns = Vec::with_capacity(k + 1);

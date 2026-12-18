@@ -27,8 +27,9 @@
 //!
 //! **Cost.** It maps 132 GB and copies 52 GB into four cards, so it is behind
 //! `INFERNO_SHARD_LOAD=1` and `INFERNO_MODEL_DIR`, and it needs
-//! `INFERNO_MTP_K=k` (1..=4) so the core runs the `k + 1`-row forward in the
-//! decode form. `INFERNO_MTP_VERIFY_STEPS` sets how many ids the control walks
+//! `INFERNO_MTP_K=k` (1..=8) so the core runs the `k + 1`-row forward in the
+//! decode form (`k = 8` is the 9-row bound W9-ROWBOUND opened).
+//! `INFERNO_MTP_VERIFY_STEPS` sets how many ids the control walks
 //! (default 48). `INFERNO_MTP_VERIFY_DIGEST=0` turns the rollback digests off
 //! for the arm that quotes walls: a digest copies ~30 MB a rank to the host per
 //! position and churns the expert pool, so the rollback gate (the default) and
@@ -42,7 +43,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use inferno_host::engine::mtp::{RoundOutcome, run_round};
+use inferno_host::engine::mtp::{MTP_K_MAX, RoundOutcome, run_round};
 use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load_with};
 use inferno_host::load::{DenseMode, DeviceSession, LoadedModel, Session};
 
@@ -73,10 +74,10 @@ fn checkpoint() -> Option<PathBuf> {
 fn draft_depth() -> Option<usize> {
     let text = std::env::var("INFERNO_MTP_K").ok()?;
     let k = text.trim().parse::<usize>().ok()?;
-    if (1..=4).contains(&k) {
+    if (1..=MTP_K_MAX).contains(&k) {
         Some(k)
     } else {
-        eprintln!("SKIP: INFERNO_MTP_K must be 1..=4 for the verify gate, got {text:?}");
+        eprintln!("SKIP: INFERNO_MTP_K must be 1..={MTP_K_MAX} for the verify gate, got {text:?}");
         None
     }
 }
@@ -395,7 +396,7 @@ fn gate_on_ranks(
     wanted: usize,
 ) -> Vec<(RankGate, Option<String>)> {
     assert_eq!(4, models.len());
-    assert!((1..=4).contains(&k));
+    assert!((1..=MTP_K_MAX).contains(&k));
 
     let tail = models.len() - 1;
     let mut pipes: Vec<(Sender<u32>, Option<Receiver<u32>>)> = (0..models.len())
