@@ -954,3 +954,20 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   `b29145f` slot-19: gemv.cu/gemv.zig staging ~177 lines) and both lanes resumed
   (`0bd77e6a`, `9f0bdb0e`). **MTP-2** was banked (`693248d`) and resumed earlier (`2766e42f`).
   All three are running on a quiet box (load ~2).
+
+## 11:40 (12-18) — W8-Q8B merged (`53ecbe2`, `9a181c5`+`4dad289`+`d206941`): the f32-activation staging is 6× below the bar — **reverted**; the q8 f32x family is closed
+
+- Built, gated, measured in place and on the wall, then reverted: in-situ family 2.8136 → 2.7656
+  ms (−0.048 ms/token, −1.7 %: qsplit −3.1 %, rows_f32x −1.7 %, pair flat), paired decode wall
+  −0.050 ms/token mean (−0.25 %, 50.04 → 50.11 t/s). The 0.4–0.5 ms price was wrong: the budget
+  is weight bytes 1.977 ms (82 %), launch ramp 0.220 (9.1 %), arithmetic 0.091 (3.8 %),
+  activation load **0.119 ms (4.9 %)** — staging captures ~40 % of that (4 LDS.128 still cost
+  4 LSU issues + 0.5–0.9 µs prologue).
+- Kept: the bench change (`--flush` = 256 MB read flush + double-difference timing — the in-situ
+  condition) and the note `.agents/tasks/w8-q8b-f32x-staging-2026-12-17.md`. Gates: word-digest
+  pins, digest `0fbd2d6b82aea526` ×2, 64-step ids identical, lane-gate fast.
+- Recommendation on record: treat the f32-activation q8 family as closed for bit-identical work —
+  remaining non-ceiling terms are the launch ramp (0.220 ms over 132 launches, no fusion in the
+  dependency chain) and arithmetic (0.091 ms); one unexplained observation: `audit-stage2` ran
+  +11 % on the two staged families (possible shared-memory carveout interaction) — a risk for
+  anyone re-landing per-block dynamic shared memory in this family.
