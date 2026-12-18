@@ -543,3 +543,47 @@ our ledgers). Its verdict and the corrections it found:
   **median 1,339.530 ms = 20.930 ms/token = 47.78 t/s** (p10 1,339.134 / p90 1,340.165) —
   matches the prediction (W5 21.012 − W4-B 0.045). Campaign: 32.503 → 20.930 (−35.6 %),
   30.77 → 47.78 t/s (+55.3 %).
+
+## 01:10 (12-18) — post-W5 steady kernel audit (`/tmp/audit-postw5.log`) and wave W6 dispatched
+
+`INFERNO_KERNEL_AUDIT=1 INFERNO_KERNEL_AUDIT_TOKENS=1 INFERNO_KERNEL_AUDIT_SKIP=300`,
+`--scenario decode --dense-mode layer-split --context 4096 --steps 64 --samples 6 --warmup 1`,
+main `d4d5aaa` — 1,143 launches recorded per token (all four ranks summed), sampled 20.868 ms of
+the 20.930 ms step (sum ≈ wall: the ranks serialise along the token path):
+
+| family | launches | ms | each | share |
+|---|---:|---:|---:|---:|
+| `gemv_q8_rows` (GDN in/out) | 108 | 6.0658 | 56.2 µs | 29.07 |
+| `gemv_nvfp4_f32_split_grouped_gate_up` (routed gate/up+silu) | 48 | 2.2370 | 46.6 µs | 10.72 |
+| `ew_hyper_up_bf16` | 97 | 2.0596 | 21.2 µs | 9.87 |
+| `ew_hyper_down_bf16` | 97 | 1.7915 | 18.5 µs | 8.58 |
+| `gemv_nvfp4_f32_split_grouped` (routed down) | 48 | 1.2436 | 25.9 µs | 5.96 |
+| `gemv_q8_qsplit_f32x` | 12 | 1.0654 | 88.8 µs | 5.11 |
+| `gemv_q8_pair_f32x` | 60 | 0.9725 | 16.2 µs | 4.66 |
+| `gemv_q8_rows_f32x` | 60 | 0.9592 | 16.0 µs | 4.60 |
+| `moe_router_row_topk` | 48 | 0.6849 | 14.3 µs | 3.28 |
+| `gdn_decode_reg_state` | 36 | 0.5657 | 15.7 µs | 2.71 |
+| `ew_hyper_norm_bf16` | 97 | 0.4510 | 4.6 µs | 2.16 |
+| `gemv_q8_rows_f32` (the 4 band `lm_head`s, parallel) | 4 | 0.3940 | 98.5 µs | 1.89 |
+| `gemv_bf16_rows` | 36 | 0.3525 | 9.8 µs | 1.69 |
+| `model_moe_combine` | 48 | 0.3126 | 6.5 µs | 1.50 |
+| `attn_prefill_row` (QSA decode) | 12 | 0.1802 | 15.0 µs | 0.86 |
+| `ple_*` (11 launches) | | ~0.24 | | ~1.1 |
+| indexer families (6 × 12 launches) | 72 | ~0.44 | 3.7–7.7 µs | ~2.1 |
+| `model_gdn_decode_prologue` / `model_inject_bf16` | 36 / 36 | 0.131 / 0.131 | 3.6 µs | 0.63 each |
+| `rope_apply_rotary` / `model_gather_bf16` / `ew_rmsnorm_grouped` | 24 each | 0.095 / 0.111 / 0.088 | 4.0 / 4.6 / 3.6 µs | 0.46 / 0.53 / 0.42 |
+| `moe_silu_mul` / `model_inject` / `model_sigmoid_mul_bf16` / `model_cast_f32_bf16` | 48 / 12 / 12 / 13 | 0.133 / 0.034 / 0.049 / 0.043 | | 0.64 / 0.16 / 0.24 / 0.21 |
+
+Reading: the step is bandwidth-bound (Q8 dense 9.46 ms = 45 % at ~86 % of the 474.3 GB/s read
+ceiling; hyper 4.30 ms = 21 % at 93 % of floor; routed 3.48 ms = 17 % at 354–398 GB/s vs the
+409.7 stream control); the small-family tail is ~1.7 ms across ~600 launches (~1.1 µs wall each).
+
+Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
+- **W6-EXP** (slot-15): routed NVFP4 GEMV to the stream ceiling — down 354→398+ GB/s, gate_up
+  398→409.7; target ≥ 0.2 ms/token; byte-identical; priced in situ.
+- **W6-TAIL3** (slot-19): launch-tail round 3 — fold ≥ 100 of the small launches (gdn prologue,
+  injects, norms, rope/gather, indexer small families, hyper_norm, combine); byte-identical.
+- **W6-MTP1** (slot-20): MTP milestone 1 — `INFERNO_MTP_K` (default 0), decode-form gates
+  (`recurrent_form`, `denseF32Row` ×3) extended to `tokens <= k_max + 1`, small-row decode-form
+  attention for the verify, state rollback via snapshot.zig, equivalence gate (k+1-row verify ≡
+  k unassisted single-token steps).
