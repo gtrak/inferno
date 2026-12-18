@@ -40,8 +40,8 @@ use std::time::Instant;
 
 use crate::load::ffi::{
     CopyExtent, DenseMode, DeviceSession, EXTENT_MODE_E4M3, EXTENT_MODE_Q8, EXTENT_MODE_RAW,
-    Extent, LoadError, Q8_BLOCK_ELEMENTS, Session, q8_scales_per_row, quantise_rows,
-    quantise_rows_q8, witness_fold,
+    Extent, LoadError, Q8_BLOCK_ELEMENTS, Session, q8_scale_bytes, q8_scale_region,
+    q8_scales_per_row, quantise_rows, quantise_rows_q8, witness_fold,
 };
 use crate::load::mmap::{MapError, Shards};
 use crate::load::safetensors::ParsedFile;
@@ -685,13 +685,24 @@ fn compare_converted_extent(
         };
         let codes_at = extent.slot + first_row * cols;
         require_equal(device, index, codes_at, &codes)?;
-        // A scale is compared as four little-endian bytes, not as an `f32`:
+        // A scale is compared as its own bytes rather than as an `f32`:
         // `-0.0 == 0.0` in floating point and this comparison is about bytes.
-        let scale_bytes: Vec<u8> = scales
-            .iter()
-            .flat_map(|scale| scale.to_bits().to_le_bytes())
-            .collect();
-        let scale_at = scales_at + first_row * scales_per_row as u64 * 4;
+        // The width is the running layout's (`dense_int8.scaleBytes`): four for
+        // the shipped f32 scale, two under `INFERNO_Q8_SCALES_F16`.
+        let scale_bytes: Vec<u8> = if extent.mode == EXTENT_MODE_Q8 {
+            q8_scale_region(&scales)
+        } else {
+            scales
+                .iter()
+                .flat_map(|scale| scale.to_bits().to_le_bytes())
+                .collect()
+        };
+        let scale_width: u64 = if extent.mode == EXTENT_MODE_Q8 {
+            q8_scale_bytes() as u64
+        } else {
+            4
+        };
+        let scale_at = scales_at + first_row * scales_per_row as u64 * scale_width;
         require_equal(device, index, scale_at, &scale_bytes)?;
     }
     Ok(())
@@ -843,10 +854,14 @@ fn cross_check_extent(
             // The head rows: their codes open the codes region, their scales
             // open the scale region.
             require_equal(device, index, extent.slot, &codes)?;
-            let scale_bytes: Vec<u8> = scales
-                .iter()
-                .flat_map(|scale| scale.to_bits().to_le_bytes())
-                .collect();
+            let scale_bytes: Vec<u8> = if extent.mode == EXTENT_MODE_Q8 {
+                q8_scale_region(&scales)
+            } else {
+                scales
+                    .iter()
+                    .flat_map(|scale| scale.to_bits().to_le_bytes())
+                    .collect()
+            };
             require_equal(
                 device,
                 index,

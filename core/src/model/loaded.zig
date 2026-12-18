@@ -13990,7 +13990,10 @@ fn q8ViewOf(
     }
     const blocks: u64 = dense_int8.blocksPerRow(cols);
     const codes = rows * cols;
-    const scales = rows * blocks * @sizeOf(f32);
+    // `dense_int8.scaleBytes`: an f32 scale a block in the shipped layout, an
+    // f16 one under `INFERNO_Q8_SCALES_F16` - the same answer the placement
+    // sized the slot from and the copy wrote.
+    const scales = rows * blocks * dense_int8.scaleBytes();
     if (extent.slot_bytes != codes + scales) {
         std.debug.print(
             "loaded: int8 extent at slot {d} holds {d} B; role {s} is {d} codes " ++

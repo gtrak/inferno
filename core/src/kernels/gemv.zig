@@ -371,17 +371,19 @@ pub const Shape = struct {
         return total;
     }
 
-    /// Bytes of int8 weights with one FP32 scale per **scale group** - one per
+    /// Bytes of int8 weights with one scale per **scale group** - one per
     /// 32 contracted elements in the shipped layout, one per output row when
-    /// `dense_int8.foldfreeEnabled`. It is the layout `weights/dense_int8.zig`
-    /// produces for a whitelisted dense tensor.
+    /// `dense_int8.foldfreeEnabled` - each `dense_int8.scaleBytes` wide. It is
+    /// the layout `weights/dense_int8.zig` produces for a whitelisted dense
+    /// tensor.
     pub fn q8RowsBytes(shape: Shape) u64 {
         assert(shape.n > 0);
         assert(shape.k > 0);
         assert(shape.k % dense_int8.block_elements == 0);
 
         const blocks = dense_int8.blocksPerRow(shape.k);
-        return @as(u64, shape.n) * shape.k + @as(u64, shape.n) * blocks * f32_bytes;
+        return @as(u64, shape.n) * shape.k +
+            @as(u64, shape.n) * blocks * dense_int8.scaleBytes();
     }
 
     /// Bytes of E4M3 weights with one FP32 scale per output row: the layout
@@ -437,49 +439,121 @@ pub const Kernels = struct {
     fp8_qsplit_f32x: kernel.Function,
     fp8_pair_f32x: kernel.Function,
     q8_rows: kernel.Function,
+    /// `gemv_q8_rows_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_f16: kernel.Function,
     q8_rows_f32: kernel.Function,
+    /// `gemv_q8_rows_f32_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_f32_f16: kernel.Function,
     q8_rows_tiled: kernel.Function,
+    /// `gemv_q8_rows_tiled_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_tiled_f16: kernel.Function,
     q8_rows_tiled_f32: kernel.Function,
+    /// `gemv_q8_rows_tiled_f32_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_tiled_f32_f16: kernel.Function,
     /// `gemv_q8_rows_shared_f32`: the head's band shared across the verify's
     /// rows, an accumulator a row.
     q8_rows_shared_f32: kernel.Function,
+    /// `gemv_q8_rows_shared_f32_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_shared_f32_f16: kernel.Function,
     /// `gemv_q8_rows_shared`: the same form into BF16 activation rows - the
     /// GDN projections at a `k + 1`-row verify.
     q8_rows_shared: kernel.Function,
+    /// `gemv_q8_rows_shared_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_shared_f16: kernel.Function,
     /// `gemv_q8_qsplit_f32x_shared`: `q_proj` over the verify's rows with the
     /// band shared and the parity rule of `gemv_q8_qsplit_f32x`.
     q8_qsplit_f32x_shared: kernel.Function,
+    /// `gemv_q8_qsplit_f32x_shared_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_qsplit_f32x_shared_f16: kernel.Function,
     q8_rows_f32x: kernel.Function,
+    /// `gemv_q8_rows_f32x_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_f32x_f16: kernel.Function,
     q8_qsplit_f32x: kernel.Function,
+    /// `gemv_q8_qsplit_f32x_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_qsplit_f32x_f16: kernel.Function,
     /// The row-batched form of `q8_qsplit_f32x`: the interleaved `q_proj` over
     /// `m` f32 activation rows in one launch.
     q8_qsplit_f32x_rows: kernel.Function,
+    /// `gemv_q8_qsplit_f32x_rows_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_qsplit_f32x_rows_f16: kernel.Function,
     q8_pair_f32x: kernel.Function,
+    /// `gemv_q8_pair_f32x_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_pair_f32x_f16: kernel.Function,
     /// `gemv_q8_pair_f32x` over `rows` activation rows in one launch, the
     /// `k + 1`-row verify form.
     q8_pair_f32x_rows: kernel.Function,
+    /// `gemv_q8_pair_f32x_rows_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_pair_f32x_rows_f16: kernel.Function,
     q8_rows_tiled_f32x: kernel.Function,
+    /// `gemv_q8_rows_tiled_f32x_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_tiled_f32x_f16: kernel.Function,
     q8_rows_mma: kernel.Function,
+    /// `gemv_q8_rows_mma_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_mma_f16: kernel.Function,
     q8_rows_mma_f32x: kernel.Function,
+    /// `gemv_q8_rows_mma_f32x_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_mma_f32x_f16: kernel.Function,
     q8_rows_mma_staged_f32x: kernel.Function,
+    /// `gemv_q8_rows_mma_staged_f32x_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_mma_staged_f32x_f16: kernel.Function,
     q8_rows_mma_staged: kernel.Function,
+    /// `gemv_q8_rows_mma_staged_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_mma_staged_f16: kernel.Function,
     q8_rows_mma32_staged_f32x: kernel.Function,
+    /// `gemv_q8_rows_mma32_staged_f32x_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_mma32_staged_f32x_f16: kernel.Function,
     q8_rows_mma32_staged: kernel.Function,
+    /// `gemv_q8_rows_mma32_staged_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_mma32_staged_f16: kernel.Function,
     /// The same two tiles with their scales fetched eight contraction blocks at
     /// a time. Byte-identical products; 0.56x the L2 read traffic.
     q8_rows_mma32_batched_f32x: kernel.Function,
+    /// `gemv_q8_rows_mma32_batched_f32x_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_mma32_batched_f32x_f16: kernel.Function,
     q8_rows_mma32_batched: kernel.Function,
+    /// `gemv_q8_rows_mma32_batched_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_mma32_batched_f16: kernel.Function,
     /// The f32 tile over a **group of heads of one parity** - the interleaved
     /// `q_proj`'s query (or gate) blocks of `n / head_rows` consecutive heads in
     /// one launch, weight rows `head_rows` apart. Byte-identical products; a
     /// 512-block grid instead of a 128-block one.
     q8_rows_mma32_headgroup_batched_f32x: kernel.Function,
+    /// `gemv_q8_rows_mma32_headgroup_batched_f32x_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_mma32_headgroup_batched_f32x_f16: kernel.Function,
     /// The **fold-free** arm: one int32 accumulator over the whole `k` and one
     /// scale multiply at the end, over the per-row layout
     /// (`dense_int8.foldfreeEnabled`). It changes the dense weights' arithmetic
     /// and owes a KLD arm; `INFERNO_DENSE_INT8_FOLDFREE` is the switch.
     q8_rows_foldfree_batched_f32x: kernel.Function,
+    /// `gemv_q8_rows_foldfree_batched_f32x_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_foldfree_batched_f32x_f16: kernel.Function,
     q8_rows_foldfree_batched: kernel.Function,
+    /// `gemv_q8_rows_foldfree_batched_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_foldfree_batched_f16: kernel.Function,
     /// The per-row activation quantisers those two tiles' plane comes from: one
     /// FP32 scale a row instead of one a 32-element block.
     q8_quantize_rows_foldfree_bf16: kernel.Function,
@@ -525,29 +599,53 @@ pub const Kernels = struct {
             .fp8_qsplit_f32x = try module.function("gemv_fp8_qsplit_f32x"),
             .fp8_pair_f32x = try module.function("gemv_fp8_pair_f32x"),
             .q8_rows = try module.function("gemv_q8_rows"),
+            .q8_rows_f16 = try module.function("gemv_q8_rows_f16"),
             .q8_rows_f32 = try module.function("gemv_q8_rows_f32"),
+            .q8_rows_f32_f16 = try module.function("gemv_q8_rows_f32_f16"),
             .q8_rows_tiled = try module.function("gemv_q8_rows_tiled"),
+            .q8_rows_tiled_f16 = try module.function("gemv_q8_rows_tiled_f16"),
             .q8_rows_tiled_f32 = try module.function("gemv_q8_rows_tiled_f32"),
+            .q8_rows_tiled_f32_f16 = try module.function("gemv_q8_rows_tiled_f32_f16"),
             .q8_rows_shared_f32 = try module.function("gemv_q8_rows_shared_f32"),
+            .q8_rows_shared_f32_f16 = try module.function("gemv_q8_rows_shared_f32_f16"),
             .q8_rows_shared = try module.function("gemv_q8_rows_shared"),
+            .q8_rows_shared_f16 = try module.function("gemv_q8_rows_shared_f16"),
             .q8_qsplit_f32x_shared = try module.function("gemv_q8_qsplit_f32x_shared"),
+            .q8_qsplit_f32x_shared_f16 = try module.function("gemv_q8_qsplit_f32x_shared_f16"),
             .q8_rows_f32x = try module.function("gemv_q8_rows_f32x"),
+            .q8_rows_f32x_f16 = try module.function("gemv_q8_rows_f32x_f16"),
             .q8_qsplit_f32x = try module.function("gemv_q8_qsplit_f32x"),
+            .q8_qsplit_f32x_f16 = try module.function("gemv_q8_qsplit_f32x_f16"),
             .q8_qsplit_f32x_rows = try module.function("gemv_q8_qsplit_f32x_rows"),
+            .q8_qsplit_f32x_rows_f16 = try module.function("gemv_q8_qsplit_f32x_rows_f16"),
             .q8_pair_f32x = try module.function("gemv_q8_pair_f32x"),
+            .q8_pair_f32x_f16 = try module.function("gemv_q8_pair_f32x_f16"),
             .q8_pair_f32x_rows = try module.function("gemv_q8_pair_f32x_rows"),
+            .q8_pair_f32x_rows_f16 = try module.function("gemv_q8_pair_f32x_rows_f16"),
             .q8_rows_tiled_f32x = try module.function("gemv_q8_rows_tiled_f32x"),
+            .q8_rows_tiled_f32x_f16 = try module.function("gemv_q8_rows_tiled_f32x_f16"),
             .q8_rows_mma = try module.function("gemv_q8_rows_mma"),
+            .q8_rows_mma_f16 = try module.function("gemv_q8_rows_mma_f16"),
             .q8_rows_mma_f32x = try module.function("gemv_q8_rows_mma_f32x"),
+            .q8_rows_mma_f32x_f16 = try module.function("gemv_q8_rows_mma_f32x_f16"),
             .q8_rows_mma_staged_f32x = try module.function("gemv_q8_rows_mma_staged_f32x"),
+            .q8_rows_mma_staged_f32x_f16 = try module.function("gemv_q8_rows_mma_staged_f32x_f16"),
             .q8_rows_mma_staged = try module.function("gemv_q8_rows_mma_staged"),
+            .q8_rows_mma_staged_f16 = try module.function("gemv_q8_rows_mma_staged_f16"),
             .q8_rows_mma32_staged_f32x = try module.function("gemv_q8_rows_mma32_staged_f32x"),
+            .q8_rows_mma32_staged_f32x_f16 = try module.function("gemv_q8_rows_mma32_staged_f32x_f16"),
             .q8_rows_mma32_staged = try module.function("gemv_q8_rows_mma32_staged"),
+            .q8_rows_mma32_staged_f16 = try module.function("gemv_q8_rows_mma32_staged_f16"),
             .q8_rows_mma32_batched_f32x = try module.function("gemv_q8_rows_mma32_batched_f32x"),
+            .q8_rows_mma32_batched_f32x_f16 = try module.function("gemv_q8_rows_mma32_batched_f32x_f16"),
             .q8_rows_mma32_batched = try module.function("gemv_q8_rows_mma32_batched"),
+            .q8_rows_mma32_batched_f16 = try module.function("gemv_q8_rows_mma32_batched_f16"),
             .q8_rows_mma32_headgroup_batched_f32x = try module.function("gemv_q8_rows_mma32_headgroup_batched_f32x"),
+            .q8_rows_mma32_headgroup_batched_f32x_f16 = try module.function("gemv_q8_rows_mma32_headgroup_batched_f32x_f16"),
             .q8_rows_foldfree_batched_f32x = try module.function("gemv_q8_rows_foldfree_batched_f32x"),
+            .q8_rows_foldfree_batched_f32x_f16 = try module.function("gemv_q8_rows_foldfree_batched_f32x_f16"),
             .q8_rows_foldfree_batched = try module.function("gemv_q8_rows_foldfree_batched"),
+            .q8_rows_foldfree_batched_f16 = try module.function("gemv_q8_rows_foldfree_batched_f16"),
             .q8_quantize_rows_foldfree_bf16 = try module.function("gemv_q8_quantize_rows_foldfree_bf16"),
             .q8_quantize_rows_foldfree_f32 = try module.function("gemv_q8_quantize_rows_foldfree_f32"),
             .q8_quantize_rows_bf16 = try module.function("gemv_q8_quantize_rows_bf16"),
@@ -2162,7 +2260,8 @@ fn checkQ8RowsBuffers(
     assert(x.pointer % vector_alignment == 0);
     assert(weight.bytes >= @as(u64, shape.n) * shape.k);
     assert(block_scale.bytes >=
-        @as(u64, shape.n) * dense_int8.blocksPerRow(shape.k) * f32_bytes);
+        @as(u64, shape.n) * dense_int8.blocksPerRow(shape.k) *
+            dense_int8.scaleBytes());
     assert(x.bytes >= @as(u64, rows) * shape.k * activation_bytes);
 }
 
@@ -2252,6 +2351,30 @@ pub const RowInjection = struct {
     streams: u32,
     hidden: u32,
 };
+
+/// The q8 entry point the running layout needs: the **f16 block-scale** sibling
+/// under `dense_int8.scalesF16Enabled`, the shipped f32 one otherwise.
+///
+/// The two entries take the same argument list - a pointer to the scales, eight
+/// bytes either way - so this is the whole of the launcher's cost of the arm:
+/// no marshalling changes, no per-launch branch in the kernel, and two cubin
+/// functions a kernel whose *arithmetic* is one body instantiated twice. Every
+/// launcher in this family picks through here, so a launch cannot read an f16
+/// matrix through the f32 entry or the reverse.
+fn q8Function(
+    f32_function: *const kernel.Function,
+    f16_function: *const kernel.Function,
+) *const kernel.Function {
+    assert(f32_function.handle != null);
+    assert(f16_function.handle != null);
+    assert(f32_function.handle != f16_function.handle);
+
+    if (dense_int8.scalesF16Enabled()) {
+        return f16_function;
+    } else {
+        return f32_function;
+    }
+}
 
 /// The launch every q8 entry point shares: the six differ only in which
 /// `blockIdx` axis strides the tokens and in the dtypes their arguments name, so
@@ -2431,7 +2554,7 @@ pub fn launchGemvQ8Rows(
     inject: ?RowInjection,
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
-    try launchQ8Injected(&kernels.q8_rows, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, 0, shape, rows, .bf16, inject);
+    try launchQ8Injected(q8Function(&kernels.q8_rows, &kernels.q8_rows_f16), stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, 0, shape, rows, .bf16, inject);
 }
 
 /// Launches `gemv_q8_rows_f32`: the same product with the head's f32 output.
@@ -2450,7 +2573,7 @@ pub fn launchGemvQ8RowsF32(
     rows: u32,
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
-    try launchQ8(&kernels.q8_rows_f32, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, false);
+    try launchQ8(q8Function(&kernels.q8_rows_f32, &kernels.q8_rows_f32_f16), stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, false);
 }
 
 /// Launches `gemv_q8_rows_tiled`: the BF16-activation product with the weight
@@ -2469,7 +2592,7 @@ pub fn launchGemvQ8RowsTiled(
     rows: u32,
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
-    try launchQ8(&kernels.q8_rows_tiled, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, 0, shape, rows, .bf16, true);
+    try launchQ8(q8Function(&kernels.q8_rows_tiled, &kernels.q8_rows_tiled_f16), stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, 0, shape, rows, .bf16, true);
 }
 
 /// The most activation rows `gemv_q8_rows_shared_f32` accumulates at once: the
@@ -2527,7 +2650,7 @@ pub fn launchGemvQ8RowsSharedF32(
     };
     assert(parameters.len == 9);
 
-    try kernels.q8_rows_shared_f32.launch(
+    try q8Function(&kernels.q8_rows_shared_f32, &kernels.q8_rows_shared_f32_f16).launch(
         .{ 1, gridRows(shape.n, rows_per_block), 1 },
         .{ block_threads, 1, 1 },
         0,
@@ -2584,7 +2707,7 @@ pub fn launchGemvQ8RowsShared(
     };
     assert(parameters.len == 9);
 
-    try kernels.q8_rows_shared.launch(
+    try q8Function(&kernels.q8_rows_shared, &kernels.q8_rows_shared_f16).launch(
         .{ 1, gridRows(shape.n, rows_per_block), 1 },
         .{ block_threads, 1, 1 },
         0,
@@ -2646,7 +2769,7 @@ pub fn launchGemvQ8QSplitF32xShared(
     };
     assert(parameters.len == 10);
 
-    try kernels.q8_qsplit_f32x_shared.launch(
+    try q8Function(&kernels.q8_qsplit_f32x_shared, &kernels.q8_qsplit_f32x_shared_f16).launch(
         .{ 1, gridRows(shape.n, rows_per_block), 1 },
         .{ block_threads, 1, 1 },
         0,
@@ -2671,7 +2794,7 @@ pub fn launchGemvQ8RowsTiledF32(
     rows: u32,
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
-    try launchQ8(&kernels.q8_rows_tiled_f32, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, true);
+    try launchQ8(q8Function(&kernels.q8_rows_tiled_f32, &kernels.q8_rows_tiled_f32_f16), stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, true);
 }
 
 /// Launches `gemv_q8_rows_f32x`: `m` **f32** activation rows through one int8
@@ -2692,7 +2815,7 @@ pub fn launchGemvQ8RowsF32x(
     inject: ?RowInjection,
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_f32);
-    try launchQ8Injected(&kernels.q8_rows_f32x, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, inject);
+    try launchQ8Injected(q8Function(&kernels.q8_rows_f32x, &kernels.q8_rows_f32x_f16), stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, inject);
 }
 
 /// Launches `gemv_q8_qsplit_f32x`: **one launch for every row block of an
@@ -2749,7 +2872,7 @@ pub fn launchGemvQ8QSplitF32x(
     };
     assert(parameters.len == 8);
 
-    try kernels.q8_qsplit_f32x.launch(
+    try q8Function(&kernels.q8_qsplit_f32x, &kernels.q8_qsplit_f32x_f16).launch(
         .{ gridRows(shape.n, rows_per_block), 1, 1 },
         .{ block_threads, 1, 1 },
         0,
@@ -2814,7 +2937,7 @@ pub fn launchGemvQ8QSplitF32xRows(
     };
     assert(parameters.len == 10);
 
-    try kernels.q8_qsplit_f32x_rows.launch(
+    try q8Function(&kernels.q8_qsplit_f32x_rows, &kernels.q8_qsplit_f32x_rows_f16).launch(
         .{ gridRows(shape.n, rows_per_block), rows, 1 },
         .{ block_threads, 1, 1 },
         0,
@@ -2889,7 +3012,7 @@ pub fn launchGemvQ8PairF32x(
     };
     assert(parameters.len == 10);
 
-    try kernels.q8_pair_f32x.launch(
+    try q8Function(&kernels.q8_pair_f32x, &kernels.q8_pair_f32x_f16).launch(
         .{ gridRows(shape.n, rows_per_block), 2, 1 },
         .{ block_threads, 1, 1 },
         0,
@@ -2960,7 +3083,7 @@ pub fn launchGemvQ8PairF32xRows(
     };
     assert(parameters.len == 11);
 
-    try kernels.q8_pair_f32x_rows.launch(
+    try q8Function(&kernels.q8_pair_f32x_rows, &kernels.q8_pair_f32x_rows_f16).launch(
         .{ gridRows(shape.n, rows_per_block), 2, rows },
         .{ block_threads, 1, 1 },
         0,
@@ -2986,7 +3109,7 @@ pub fn launchGemvQ8RowsTiledF32x(
     rows: u32,
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_f32);
-    try launchQ8(&kernels.q8_rows_tiled_f32x, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, true);
+    try launchQ8(q8Function(&kernels.q8_rows_tiled_f32x, &kernels.q8_rows_tiled_f32x_f16), stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, true);
 }
 
 /// Launches `gemv_q8_rows_mma_f32x`: the f32-activation int8 product on the
@@ -3047,7 +3170,7 @@ pub fn launchGemvQ8RowsMmaF32x(
     };
     assert(parameters.len == 11);
 
-    try kernels.q8_rows_mma_f32x.launch(
+    try q8Function(&kernels.q8_rows_mma_f32x, &kernels.q8_rows_mma_f32x_f16).launch(
         .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
         .{ q8_mma_threads, 1, 1 },
         0,
@@ -3240,7 +3363,7 @@ pub fn launchGemvQ8RowsMmaStagedF32x(
         return;
     }
 
-    try kernels.q8_rows_mma_staged_f32x.launch(
+    try q8Function(&kernels.q8_rows_mma_staged_f32x, &kernels.q8_rows_mma_staged_f32x_f16).launch(
         .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
         .{ q8_mma_threads, 1, 1 },
         0,
@@ -3311,7 +3434,7 @@ pub fn launchGemvQ8RowsMma32StagedF32x(
     };
     assert(parameters.len == 12);
 
-    try kernels.q8_rows_mma32_batched_f32x.launch(
+    try q8Function(&kernels.q8_rows_mma32_batched_f32x, &kernels.q8_rows_mma32_batched_f32x_f16).launch(
         .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
         .{ q8_mma_threads, 1, 1 },
         0,
@@ -3392,7 +3515,7 @@ pub fn launchGemvQ8RowsMma32HeadGroupF32x(
     };
     assert(parameters.len == 13);
 
-    try kernels.q8_rows_mma32_headgroup_batched_f32x.launch(
+    try q8Function(&kernels.q8_rows_mma32_headgroup_batched_f32x, &kernels.q8_rows_mma32_headgroup_batched_f32x_f16).launch(
         .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
         .{ q8_mma_threads, 1, 1 },
         0,
@@ -3473,7 +3596,7 @@ fn launchGemvQ8RowsFoldfreeBatchedF32x(
     };
     assert(parameters.len == 12);
 
-    try kernels.q8_rows_foldfree_batched_f32x.launch(
+    try q8Function(&kernels.q8_rows_foldfree_batched_f32x, &kernels.q8_rows_foldfree_batched_f32x_f16).launch(
         .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
         .{ q8_mma_threads, 1, 1 },
         0,
@@ -3690,7 +3813,7 @@ pub fn launchGemvQ8RowsMmaStaged(
         return;
     }
 
-    try kernels.q8_rows_mma_staged.launch(
+    try q8Function(&kernels.q8_rows_mma_staged, &kernels.q8_rows_mma_staged_f16).launch(
         .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
         .{ q8_mma_threads, 1, 1 },
         0,
@@ -3750,7 +3873,7 @@ fn launchGemvQ8RowsFoldfreeBatched(
     };
     assert(parameters.len == 11);
 
-    try kernels.q8_rows_foldfree_batched.launch(
+    try q8Function(&kernels.q8_rows_foldfree_batched, &kernels.q8_rows_foldfree_batched_f16).launch(
         .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
         .{ q8_mma_threads, 1, 1 },
         0,
@@ -3811,7 +3934,7 @@ pub fn launchGemvQ8RowsMma32Staged(
     };
     assert(parameters.len == 11);
 
-    try kernels.q8_rows_mma32_batched.launch(
+    try q8Function(&kernels.q8_rows_mma32_batched, &kernels.q8_rows_mma32_batched_f16).launch(
         .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
         .{ q8_mma_threads, 1, 1 },
         0,
@@ -3868,7 +3991,7 @@ pub fn launchGemvQ8RowsMma(
     };
     assert(parameters.len == 10);
 
-    try kernels.q8_rows_mma.launch(
+    try q8Function(&kernels.q8_rows_mma, &kernels.q8_rows_mma_f16).launch(
         .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
         .{ q8_mma_threads, 1, 1 },
         0,
@@ -12777,5 +12900,206 @@ test "the slab gemv's two expert shapes, both grids" {
         );
         try std.testing.expect(split > 0);
         try std.testing.expect(whole > 0);
+    }
+}
+
+test "the f16 block-scale gemv agrees with the f32 oracle over the same codes" {
+    var harness = try Harness.open();
+    defer harness.close();
+    defer dense_int8.setScalesF16ForTest(null);
+    defer dense_int8.setFoldfreeForTest(null);
+    dense_int8.setFoldfreeForTest(false);
+    dense_int8.setScalesF16ForTest(true);
+
+    const allocator = std.testing.allocator;
+    // Two shapes the decode step reads through this family: a GDN projection
+    // (`gemv_q8_rows`, BF16 output) and the shared expert's `down`
+    // (`gemv_q8_rows_f32x`, f32 output). Small enough to keep the reference
+    // cheap; the kernel bodies are the shipped instantiations either way.
+    const shapes = [_]Shape{
+        .{ .n = 256, .k = 640 },
+        .{ .n = 256, .k = 512 },
+    };
+    const seeds = [_]u64{ 0x0f16_0001, 0x0f16_0002 };
+
+    for (shapes, seeds) |shape, seed| {
+        var weights_random = std.Random.DefaultPrng.init(seed);
+        var activation_random = std.Random.DefaultPrng.init(seed ^ 0xffff);
+        var prepared = try prepareQ8(
+            allocator,
+            shape,
+            1,
+            weights_random.random(),
+            activation_random.random(),
+        );
+        defer prepared.deinit();
+        const scales_per_row: usize = dense_int8.blocksPerRow(shape.k);
+        try std.testing.expectEqual(@as(usize, shape.n) * scales_per_row, prepared.scales.len);
+
+        // The device blob the f16 layout holds: the **same codes** the f32
+        // quantiser produced, then those scales narrowed - the one rounding the
+        // arm adds, and the arithmetic the kernels are about to read.
+        const narrowed = try allocator.alloc(f16, prepared.scales.len);
+        defer allocator.free(narrowed);
+        dense_int8.narrowScales(narrowed, prepared.scales);
+        const codes_len: usize = @intCast(prepared.codes_bytes);
+        const blob = try allocator.alloc(u8, codes_len + narrowed.len * @sizeOf(f16));
+        defer allocator.free(blob);
+        @memcpy(blob[0..codes_len], prepared.blob[0..codes_len]);
+        @memcpy(blob[codes_len..], std.mem.sliceAsBytes(narrowed));
+
+        const weights = try upload(&harness.stream, blob);
+        defer weights.free();
+        const scales = viewAfter(weights, prepared.codes_bytes);
+        const groups: usize = dense_int8.groupElements(shape.k);
+
+        // The reference is the fp32 oracle's product over **this** layout - the
+        // codes the blob carries and the widened f16 scales - in f64, so the only
+        // terms the bound has to carry are the kernel's own f32 accumulation and
+        // its output rounding. The f32 layout's own reference is built beside it
+        // as the control: a kernel that read four-byte scales out of this blob
+        // would land on that one and miss the bound.
+        const reference = try allocator.alloc(f64, shape.n);
+        defer allocator.free(reference);
+        const reference_f32 = try allocator.alloc(f64, shape.n);
+        defer allocator.free(reference_f32);
+        const magnitude = try allocator.alloc(f64, shape.n);
+        defer allocator.free(magnitude);
+        for (0..shape.n) |row| {
+            var sum: f64 = 0.0;
+            var sum_f32: f64 = 0.0;
+            var total: f64 = 0.0;
+            for (0..shape.k) |column| {
+                const code: f64 = @floatFromInt(@as(i8, @bitCast(blob[row * shape.k + column])));
+                const block = row * scales_per_row + column / groups;
+                const wide: f64 = @floatCast(narrowed[block]);
+                const narrow: f64 = prepared.scales[block];
+                const value = @as(f64, prepared.activation[column]);
+                sum += code * wide * value;
+                sum_f32 += code * narrow * value;
+                total += @abs(code * wide * value);
+            }
+            reference[row] = sum;
+            reference_f32[row] = sum_f32;
+            magnitude[row] = total;
+        }
+
+        // ---- the BF16-output form (`gemv_q8_rows`) ----
+        const activation_words = try allocator.alloc(u16, shape.k);
+        defer allocator.free(activation_words);
+        for (activation_words, prepared.activation) |*word, value| {
+            word.* = quant.f32_to_bf16(value);
+        }
+        // This form's input is the **bf16** activation row, so its reference is
+        // the product over that row and not over the f32 one.
+        const reference_bf16 = try allocator.alloc(f64, shape.n);
+        defer allocator.free(reference_bf16);
+        const magnitude_bf16 = try allocator.alloc(f64, shape.n);
+        defer allocator.free(magnitude_bf16);
+        for (0..shape.n) |row| {
+            var sum: f64 = 0.0;
+            var total: f64 = 0.0;
+            for (0..shape.k) |column| {
+                const code: f64 = @floatFromInt(@as(i8, @bitCast(blob[row * shape.k + column])));
+                const block = row * scales_per_row + column / groups;
+                const wide: f64 = @floatCast(narrowed[block]);
+                const value: f64 = quant.bf16_to_f32(activation_words[column]);
+                sum += code * wide * value;
+                total += @abs(code * wide * value);
+            }
+            reference_bf16[row] = sum;
+            magnitude_bf16[row] = total;
+        }
+        const x_words = try upload(&harness.stream, std.mem.sliceAsBytes(activation_words));
+        defer x_words.free();
+        const y_bf16 = try cuda_context.DeviceBuffer.allocate(
+            allocBytes(@as(u64, shape.n) * bf16_bytes),
+        );
+        defer y_bf16.free();
+        try launchGemvQ8Rows(
+            &harness.kernels,
+            &harness.stream,
+            &weights,
+            &scales,
+            &x_words,
+            null,
+            &y_bf16,
+            null,
+            shape.n,
+            shape,
+            1,
+            null,
+        );
+        try harness.stream.synchronize();
+        const words = try allocator.alloc(u16, shape.n);
+        defer allocator.free(words);
+        try download(&harness.stream, &y_bf16, std.mem.sliceAsBytes(words));
+        var worst_bf16: f64 = 0.0;
+        for (words, 0..) |word, row| {
+            const measured: f64 = quant.bf16_to_f32(word);
+            // The BF16 output rounds to eight mantissa bits, so half an ulp is
+            // `|y| * 2^-8`; the f32 accumulation over the contraction is the
+            // other term, bounded by the sum of the products' own magnitudes.
+            const bound = @abs(reference_bf16[row]) / 256.0 +
+                magnitude_bf16[row] * @as(f64, @floatFromInt(shape.k)) * 1.0e-7;
+            worst_bf16 = @max(
+                worst_bf16,
+                @abs(measured - reference_bf16[row]) / @max(bound, 1.0e-30),
+            );
+        }
+        std.debug.print(
+            "  f16 scales {d}x{d}: bf16 rows worst {d:.3} of its bound\n",
+            .{ shape.n, shape.k, worst_bf16 },
+        );
+        try std.testing.expect(worst_bf16 <= 1.0);
+
+        // ---- the f32-activation form (`gemv_q8_rows_f32x`) ----
+        const x_f32 = try upload(&harness.stream, std.mem.sliceAsBytes(prepared.activation));
+        defer x_f32.free();
+        const y_f32 = try cuda_context.DeviceBuffer.allocate(
+            allocBytes(@as(u64, shape.n) * f32_bytes),
+        );
+        defer y_f32.free();
+        try launchGemvQ8RowsF32x(
+            &harness.kernels,
+            &harness.stream,
+            &weights,
+            &scales,
+            &x_f32,
+            null,
+            &y_f32,
+            null,
+            shape.n,
+            0,
+            shape,
+            1,
+            null,
+        );
+        try harness.stream.synchronize();
+        const measured_f32 = try allocator.alloc(f32, shape.n);
+        defer allocator.free(measured_f32);
+        try download(&harness.stream, &y_f32, std.mem.sliceAsBytes(measured_f32));
+        var worst: f64 = 0.0;
+        var closer_to_f16: usize = 0;
+        for (measured_f32, 0..) |value, row| {
+            // No output rounding here: only the f32 accumulation order is left,
+            // so the bound is the contraction's own magnitude times f32's eps.
+            const bound = magnitude[row] * @as(f64, @floatFromInt(shape.k)) * 1.0e-7;
+            const error_absolute = @abs(@as(f64, value) - reference[row]);
+            worst = @max(worst, error_absolute / @max(bound, 1.0e-30));
+            // The control, and it needs no tolerance to be sensitive: the word
+            // this kernel wrote is closer to the **f16** layout's product than
+            // to the f32 layout's, which is a claim only a kernel that read the
+            // narrowed scales can satisfy.
+            if (error_absolute < @abs(@as(f64, value) - reference_f32[row])) {
+                closer_to_f16 += 1;
+            }
+        }
+        std.debug.print(
+            "  f16 scales {d}x{d}: f32x worst {d:.3} of its bound; {d}/{d} words closer to the f16-layout product\n",
+            .{ shape.n, shape.k, worst, closer_to_f16, shape.n },
+        );
+        try std.testing.expect(worst <= 1.0);
+        try std.testing.expect(closer_to_f16 * 4 > shape.n * 3);
     }
 }
