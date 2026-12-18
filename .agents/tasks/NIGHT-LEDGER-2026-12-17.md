@@ -738,3 +738,8 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   (operator questions kept visible). Doc-only lane, no GPU.
 - Running perf lanes: MTP-2 (slot-20, `5f52b5d6`), W7-ROW (slot-15, `50381661`), W7-Q8 (slot-19,
   `265d3790`). Five lanes total on the box.
+
+- **Operator, same principle in their words:** "think of Zig as a big 'unsafe' block DSL" — the Zig
+  core is the unsafe/device layer (kernels, device memory, forward primitives); everything above
+  it — server, scheduling, caching, MTP policy, sampling, API — is safe Rust business logic.
+  New capabilities default to Rust; reach into Zig only for device work.
