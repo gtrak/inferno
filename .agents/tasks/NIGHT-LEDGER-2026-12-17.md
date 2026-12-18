@@ -768,3 +768,36 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   low — to amend); MTP at today's 12.7 ms marginal row is **22.8 ms/token vs 20.6 unassisted**
   (worse), at W7-ROW's 3–4 ms → 11.5–12.6 ms/token (79–87 tok/s).
 - Summary: `.agents/tasks/srv2-plan-summary.md`.
+
+## 05:35 (12-18) — SRV-1 merged (`75b2995`, `1c1d58c`+`70b45dd`+`d4adc72`): `LocalEngine` — the real checkpoint behind the `Engine` trait, in Rust, 4 in-process rank workers
+
+- `host/src/engine/local.rs`: `LocalEngine`/`LocalConfig` — one engine thread loads the layer
+  split (`Session::open` → `DeviceSession::open(0..4)` → `load_with(LoadOptions::layer_split)` →
+  4 × `LoadedModel::open` → `connect_cluster`, `INFERNO_SHARD_LOAD=1` guarded), spawns one
+  dedicated worker per rank (`Open{prompt,gather}` / `Step{token,gather}` / `Close` / `Shutdown`,
+  one reply per command), serves a FIFO queue one resident sequence at a time: collective chunked
+  prefill via `LoadedModel::sequence`, decode loop in Rust (greedy = tail rank's device argmax of
+  the four gathered head bands; sampled = `Sequence::step_logits` row + `sampling::Sampler`),
+  stop surface (`max_tokens`, `stop_token_ids`, EOS, `stop` strings on incremental text, context
+  limit), `FIRST`/`FINAL`/`ERROR` flags, cancellation (queue removal or a flag between steps),
+  dropped sink, lost cluster → permanently not ready. No new Zig C ABI.
+- Also: `Mode::MinP` + refusal in `sampling.rs`; `GenerateRequest::stop_strings`;
+  `Engine::not_ready_reason`; `Metrics::snapshot()` (TTFT/TPOT sums); `EngineKind::Local` is the
+  new default (`--engine mock` stays; `zig` still refuses I-15); registered
+  `INFERNO_DECODE_IDS`/`INFERNO_HYPER_READ_FUSED` in the config registry test (it was already
+  red at `9df2240`); `server/src/api/stats.rs` (`/v1/stats`); `server/tests/local_engine.rs`;
+  core one-line `SequenceOpenReport.all_finite` fix for a layer split.
+- Validation: `tools/lane-gate.sh` fast passed; `cargo test -p inferno-server` + `inferno-host
+  --lib` (152) green; `server/tests/local_engine.rs` on the real checkpoint ok 62.7 s — greedy
+  `[279, 2614, 10895, 11, 321, 3019, 25522, 1518]` (the recorded chain), stop string ends the
+  run on its token, cancel frees the slot, sampling replays per seed; HTTP smoke: `/healthz`
+  503 → 200 after 38.3 s, chat stream == non-stream, `/v1/completions` greedy ==
+  `inferno-generate --raw`, client walking away mid-stream freed the slot (next request
+  840.6 ms, identical content), metrics show TTFT/TPOT. Merged into main and re-tested
+  (`cargo test -p inferno-server` green).
+- Open (from the lane): no startup warm-up pass (first request pays the cold pool — 7.0 s TTFT);
+  262,144 plan not loaded in real tests (4,096 only); crashed-rank-worker path untested; no
+  `/v1/cancel` HTTP route; `top_p`/`min_p` not composed; `kv_bytes` unused; `tools/gate.sh` tier
+  FULL not run yet (only the fast lane gate).
+- Next: prefix cache (P1) + MTP seam (Verify arm + `engine::mtp::run_round` behind
+  `INFERNO_MTP_K`) + startup warm-up.
