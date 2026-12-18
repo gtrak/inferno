@@ -69,7 +69,10 @@ const CONTEXT_TOKENS: u32 = 24_576;
 /// Tokens one cached block covers (the shipped default).
 const BLOCK_TOKENS: u32 = 2_048;
 
-/// The pinned tail chunk: the width every prefill ends with.
+/// The configured pin (`prefill_tail_tokens`). The *effective* width is
+/// `min(this, the plan's chunk bound)` — the shipped plan derives a 1,024-token
+/// chunk, and the tail slice is split by that bound, so 1,024 is the width the
+/// prompt's last row is computed in. The gate reads the bound and uses it.
 const TAIL_TOKENS: u32 = 2_048;
 
 /// The ladder's spacing: 2,048, so the eight rungs the core can reserve land on
@@ -82,9 +85,13 @@ const LADDER_STEP: u32 = 2_048;
 /// ceiling, and exactly the eight rungs 2,048 … 16,384 need.
 const CHECKPOINTS: u32 = 8;
 
-/// The prompt's length: 17,952 bankable tokens (eight whole blocks below the
-/// tail) plus the 2,048-token tail.
-const PROMPT_TOKENS: usize = 20_000;
+/// The prompt's length: eight whole blocks (16,384 tokens) below the pinned
+/// tail, plus a 1,568-token head remainder and the tail.
+///
+/// Eight blocks is what the core's checkpoint ceiling (`INFERNO_CHECKPOINTS=8`)
+/// can hold a rung for at a 2,048-token ladder step, and 16,384 is the deepest
+/// hit boundary this gate names.
+const PROMPT_TOKENS: usize = 17_952;
 
 /// Greedy decode steps recorded after each arm's prefill.
 const STEPS: usize = 16;
@@ -199,6 +206,8 @@ struct RankThread {
     /// This rank's `BlockBytes::block_bytes` for one whole block: the buffer a
     /// park fills, exactly.
     block_bytes: BlockSize,
+    /// The effective pinned tail: `min(prefill_tail_tokens, chunk_max)`.
+    tail_tokens: u32,
     outboxes: Vec<Sender<u32>>,
     inbox: Receiver<u32>,
 }
@@ -249,7 +258,7 @@ impl RankThread {
         let rank = self.rank;
         let prompt = &named.prompt;
         let length = prompt.len() as u32;
-        let tail = TAIL_TOKENS.min(length);
+        let tail = self.tail_tokens.min(length);
         let head_end = length - tail;
         let mut result = ArmResult::default();
         match &named.arm {
@@ -501,7 +510,12 @@ fn capture_rung(
 }
 
 /// Runs every arm on the four ranks in lockstep.
-fn run_arms(models: &mut [LoadedModel], arms: &[NamedArm], steps: usize) -> Vec<RankRun> {
+fn run_arms(
+    models: &mut [LoadedModel],
+    arms: &[NamedArm],
+    steps: usize,
+    tail_tokens: u32,
+) -> Vec<RankRun> {
     assert_eq!(4, models.len(), "the gate runs the four-rank layer split");
     let tail = models.len() - 1;
     let block_bytes: Vec<BlockSize> = models
@@ -538,6 +552,7 @@ fn run_arms(models: &mut [LoadedModel], arms: &[NamedArm], steps: usize) -> Vec<
                     rank: rank as u32,
                     tail: rank == tail,
                     block_bytes: block_bytes[rank],
+                    tail_tokens,
                     outboxes,
                     inbox,
                 };
@@ -559,9 +574,9 @@ fn run_arms(models: &mut [LoadedModel], arms: &[NamedArm], steps: usize) -> Vec<
 /// bytes the arms import are the ones the ranks exported.
 fn build_plan_cache(
     models: &mut [LoadedModel],
-    directory: &std::path::Path,
     identity: &ModelIdentity,
     chunk_max: u32,
+    tail: u32,
 ) -> Result<(PrefixCache, RowBytes), String> {
     let mut per_token: Vec<u64> = Vec::new();
     let mut per_block: Vec<u64> = Vec::new();
@@ -581,7 +596,7 @@ fn build_plan_cache(
     };
     let config = CacheConfig {
         block_tokens: BLOCK_TOKENS,
-        prefill_tail_tokens: TAIL_TOKENS,
+        prefill_tail_tokens: tail,
         prefix_checkpoint_tokens: LADDER_STEP,
         host_bytes: rows.total_for_block() * CHECKPOINTS as u64,
         device_bytes: 0,
@@ -596,7 +611,6 @@ fn build_plan_cache(
             checkpoints: CHECKPOINTS,
         },
     );
-    let _ = directory;
     Ok((cache, rows))
 }
 
@@ -655,13 +669,12 @@ fn a_parked_prompt_reopens_with_the_cold_runs_ids_and_state_at_every_position() 
         CHECKPOINTS, reserved,
         "the plan must hold {CHECKPOINTS} checkpoint sets: INFERNO_CHECKPOINTS was not read"
     );
-    assert!(
-        TAIL_TOKENS <= chunk_max,
-        "the pinned tail {TAIL_TOKENS} must fit one {chunk_max}-token forward"
-    );
+    let tail = TAIL_TOKENS.min(chunk_max);
+    assert!(tail > 0, "the plan states a chunk bound");
     eprintln!(
         "prefix cache identity: context {CONTEXT_TOKENS}, chunk bound {chunk_max}, \
-         {reserved} checkpoint sets, block {BLOCK_TOKENS}, tail {TAIL_TOKENS}, ladder step {LADDER_STEP}"
+         {reserved} checkpoint sets, block {BLOCK_TOKENS}, configured tail {TAIL_TOKENS}, \
+         effective tail {tail}, ladder step {LADDER_STEP}"
     );
 
     let prompt = prompt_ids();
@@ -674,15 +687,19 @@ fn a_parked_prompt_reopens_with_the_cold_runs_ids_and_state_at_every_position() 
         block_tokens: BLOCK_TOKENS,
         bytes_per_token: vec![7_104; rank_count as usize],
     };
-    let (mut cache, rows) = build_plan_cache(&mut models, &directory, &identity, chunk_max)
-        .expect("the plan cache builds");
+    let (mut cache, rows) =
+        build_plan_cache(&mut models, &identity, chunk_max, tail).expect("the plan cache builds");
     let hasher: BlockHasher = cache.hasher("");
     let bankable = cache.bankable_tokens(PROMPT_TOKENS as u32) as usize;
     let chain: Vec<Span> = hasher.chain(&prompt[..bankable]);
     assert_eq!(
         8,
         chain.len(),
-        "the prompt's bankable chain is eight whole blocks"
+        "the prompt's bankable chain is eight whole blocks: {bankable} tokens"
+    );
+    assert_eq!(
+        16_384, bankable,
+        "the clamp keeps the bankable chain out of the pinned tail"
     );
 
     // Warm the bookkeeping exactly as the cold arm will: every bankable block,
@@ -716,6 +733,8 @@ fn a_parked_prompt_reopens_with_the_cold_runs_ids_and_state_at_every_position() 
 
     // The plans: the cache's own answer for each prompt.
     let plan_for = |cache: &mut PrefixCache, ids: &[u32]| cache.plan(ids.len() as u32, ids, "");
+    // Each shorter prompt is a prefix of the 17,952-token one, so its blocks are
+    // already warm: what varies between the three hit arms is the boundary.
     let short = prompt[..4_096].to_vec();
     let medium = prompt[..10_240].to_vec();
     let plan_short = plan_for(&mut cache, &short);
@@ -824,7 +843,7 @@ fn a_parked_prompt_reopens_with_the_cold_runs_ids_and_state_at_every_position() 
     ];
 
     let started = Instant::now();
-    let runs = run_arms(&mut models, &arms, STEPS);
+    let runs = run_arms(&mut models, &arms, STEPS, tail);
     eprintln!(
         "prefix cache identity: {} arms, {STEPS} steps each, {:.1} s wall",
         arms.len(),

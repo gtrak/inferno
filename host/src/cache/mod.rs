@@ -802,6 +802,26 @@ mod tests {
         assert_eq!(block_bytes * 2, cache.snapshot().parked_bytes);
     }
 
+    /// **One spelling of the admission rule.** The engine publishes a
+    /// `CacheBudget` and the transport asks it; the cache answers the same
+    /// question with `admit_session`. Two answers that could drift would be two
+    /// rules, so the test holds them equal over a range of prompts.
+    #[test]
+    fn the_published_budget_answers_what_the_cache_does() {
+        let cache = PrefixCache::new(config(58_195_968 * 2), identity(), shape(8));
+        let budget = cache.budget();
+        for tokens in [0u32, 1_000, 2_048, 4_096, 6_144, 8_192, 20_000, 32_768] {
+            assert_eq!(
+                cache.admit_session(tokens).err(),
+                budget.refusal(tokens).err(),
+                "the published budget and the cache disagree at {tokens} tokens"
+            );
+        }
+        // And the rule is not vacuous: 2 blocks fit, 3 do not.
+        assert!(budget.refusal(6_144).is_ok());
+        assert!(budget.refusal(8_192).is_err());
+    }
+
     /// A session whose chain exceeds the whole budget is refused with the
     /// budget in the detail, before any device work.
     #[test]

@@ -956,12 +956,24 @@ fn build_cache(cluster: &RankCluster, config: &LocalConfig) -> Result<Option<Pre
         );
     }
     let chunk_max = first.chunk_max;
-    if settings.prefill_tail_tokens > chunk_max {
-        return Err(format!(
-            "prefill_tail_tokens {} is wider than the plan's {} token chunk: the pinned tail \
-             would be split into two forwards",
-            settings.prefill_tail_tokens, chunk_max
-        ));
+    if chunk_max == 0 {
+        return Err("the plan states no chunk bound, so no prefill can be pinned".to_owned());
+    }
+    // **The pin's effective width is the chunk bound.** A tail wider than
+    // `chunk_tokens_max` is walked in chunk-bound pieces anyway, and the width
+    // the prompt's last row is computed in is `min(prefill_tail_tokens,
+    // chunk_max)` — the shipped 24 k plan derives a 1,024-token chunk (the
+    // measured throughput optimum), so that is the pinned width there. The tail
+    // slice starts at the same place on the cold and the cached path either
+    // way, which is what the identity contract needs.
+    let tail = settings.prefill_tail_tokens.min(chunk_max);
+    if tail != settings.prefill_tail_tokens {
+        tracing::info!(
+            configured = settings.prefill_tail_tokens,
+            effective = tail,
+            chunk_max,
+            "the pinned tail is the plan's chunk bound"
+        );
     }
     let rows = RowBytes {
         per_token: shapes.iter().map(|s| s.block.bytes_per_token).collect(),
@@ -982,7 +994,11 @@ fn build_cache(cluster: &RankCluster, config: &LocalConfig) -> Result<Option<Pre
         context_tokens: config.context_tokens,
         checkpoints,
     };
-    let cache = PrefixCache::new(settings.clone(), identity, shape);
+    let effective = CacheConfig {
+        prefill_tail_tokens: tail,
+        ..settings.clone()
+    };
+    let cache = PrefixCache::new(effective, identity, shape);
     // The aggregate rule: a cache-resident block is deducted from the same
     // context budget the slots are. One slot of `context_tokens` already uses
     // it, so a device budget is refused until P2 partitions the carve.

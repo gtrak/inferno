@@ -335,7 +335,68 @@ async fn non_stream_chat_completion_returns_the_whole_answer_and_usage() {
     assert_eq!(completion, 11, "one token per byte of {MOCK_TEXT:?}");
     assert!(prompt > 0, "the rendered prompt tokenizes to something");
     assert_eq!(total, prompt + completion, "usage adds up");
+    // **The cache extensions.** `cached_tokens` is always reported, and it is a
+    // subset of the prompt (0 on an engine that caches nothing, which the mock
+    // is): it can never make `total_tokens` the sum of three numbers.
+    assert_eq!(
+        body["usage"]["cached_tokens"], 0,
+        "an engine with no cache reports no cached tokens"
+    );
 
+    harness.stop().await;
+}
+
+/// **`session_id` and `cache_key` are accepted where a client sends them.**
+///
+/// The two extensions ride on the chat and the completions request bodies: a
+/// conversation id and a cache namespace. A mock engine pins nothing, so what
+/// this pins is the contract the transport owes: both parse (a string, an
+/// explicit `null`, or absent), the request still generates, and
+/// `usage.cached_tokens` is reported on both surfaces.
+#[tokio::test]
+async fn a_session_id_and_a_cache_key_are_accepted_and_usage_reports_cached_tokens() {
+    let harness = Harness::quick().await;
+    for extension in [
+        serde_json::json!({"session_id": "conv-1", "cache_key": "tenant-a"}),
+        serde_json::json!({"session_id": null, "cache_key": null}),
+        serde_json::json!({}),
+    ] {
+        let mut body = chat_body(4, false);
+        for (key, value) in extension.as_object().expect("an object") {
+            body[key] = value.clone();
+        }
+        let response = request(harness.address, "POST", "/v1/chat/completions", Some(body)).await;
+        assert_eq!(
+            response.status,
+            200,
+            "chat with {extension}: {}",
+            response.text()
+        );
+        let answer = response.json();
+        assert_eq!(answer["usage"]["cached_tokens"], 0, "chat {extension}");
+
+        let mut body = serde_json::json!({
+            "model": "inferno-fixture",
+            "prompt": "count to eleven",
+            "max_tokens": 4,
+            "temperature": 0.0,
+        });
+        for (key, value) in extension.as_object().expect("an object") {
+            body[key] = value.clone();
+        }
+        let response = request(harness.address, "POST", "/v1/completions", Some(body)).await;
+        assert_eq!(
+            response.status,
+            200,
+            "completions with {extension}: {}",
+            response.text()
+        );
+        assert_eq!(
+            response.json()["usage"]["cached_tokens"],
+            0,
+            "completions {extension}"
+        );
+    }
     harness.stop().await;
 }
 
