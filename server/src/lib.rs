@@ -12,4 +12,6 @@
 pub mod api;
 pub mod server;
 
-pub use inferno_host::{admission, config, engine, metrics, stop, telemetry, template, tokenizer};
+pub use inferno_host::{
+    admission, cache, config, engine, metrics, stop, telemetry, template, tokenizer,
+};

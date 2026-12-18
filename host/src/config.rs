@@ -126,6 +126,29 @@ pub struct Config {
     pub log: LogConfig,
     /// Metric exposure.
     pub metrics: MetricsConfig,
+    /// Host-RAM budget for the prefix cache's parked blocks (`PLAN` §4).
+    ///
+    /// **Zero — the default — is the cache switched off**, and the prompt path
+    /// is then byte for byte the one before it. A deployment that turns it on
+    /// also has to reserve block checkpoints in the core (`INFERNO_CHECKPOINTS`,
+    /// 1..=8): the engine refuses to start with a budget and no reserve, naming
+    /// the variable, because a hit would have no recurrence to restore from.
+    pub cache_host_bytes: u64,
+    /// Device-side budget for cache-resident blocks. Deducted from the aggregate
+    /// context budget
+    /// (`sum(slot_context) + cached_tokens * 7104/7620 <= aggregate_context_tokens`),
+    /// which one `max_context` slot already fills: in P1 this must be 0 and a
+    /// non-zero value is refused at start with that rule in the message.
+    pub cache_device_bytes: u64,
+    /// Tokens one cached block covers (2,048: 13.9 MiB a rank, 55.5 MiB across
+    /// the four). A 1,024 block shares more finely at twice the node count.
+    pub block_tokens: u32,
+    /// The width every prefill ends with, and the clamp a prefix hit is taken
+    /// against: the identity contract (D3, `SPEC` §12.11). `0` turns the pin off.
+    pub prefill_tail_tokens: u32,
+    /// Spacing of the checkpoint ladder on the shared head: a hit restores the
+    /// deepest rung at or below its boundary and re-prefills from there.
+    pub prefix_checkpoint_tokens: u32,
     /// Wall-clock budget of one request.
     pub request_timeout_ms: u64,
     /// How long a shutdown waits for in-flight requests before cancelling them.
@@ -477,6 +500,11 @@ impl Default for Config {
             model_id: "qwen3.8-flash-next-nvfp4".to_owned(),
             max_concurrent_requests: 8,
             max_context: 32768,
+            cache_host_bytes: 0,
+            cache_device_bytes: 0,
+            block_tokens: 2_048,
+            prefill_tail_tokens: 2_048,
+            prefix_checkpoint_tokens: 8_192,
             engine: EngineKind::Local,
             log: LogConfig::default(),
             metrics: MetricsConfig::default(),
@@ -643,6 +671,33 @@ impl Config {
             return Err(ConfigError::Invalid(
                 "request_timeout_ms must be at least 1".to_owned(),
             ));
+        }
+        if self.block_tokens < 1 {
+            return Err(ConfigError::Invalid(
+                "block_tokens must be at least 1".to_owned(),
+            ));
+        }
+        // A rung sits on a block boundary: the import below a restore point is
+        // whole blocks, and a rung inside a block would leave the re-prefill
+        // starting mid-block.
+        if self.prefix_checkpoint_tokens == 0
+            || !self
+                .prefix_checkpoint_tokens
+                .is_multiple_of(self.block_tokens)
+        {
+            return Err(ConfigError::Invalid(format!(
+                "prefix_checkpoint_tokens {} must be a positive multiple of block_tokens {}",
+                self.prefix_checkpoint_tokens, self.block_tokens
+            )));
+        }
+        // The tail is a chunk of a prompt: wider than the whole context it could
+        // never be one. Only a deployment with the cache on can meet it, so a
+        // cache-off configuration's tail is left alone (it is unused).
+        if self.cache_host_bytes > 0 && self.prefill_tail_tokens > self.max_context {
+            return Err(ConfigError::Invalid(format!(
+                "prefill_tail_tokens {} is wider than the {} token context",
+                self.prefill_tail_tokens, self.max_context
+            )));
         }
         if self.warmup.enabled {
             if self.warmup.prompt_tokens.is_empty() {
@@ -937,6 +992,9 @@ mod tests {
     fn the_environment_layer_accepts_exactly_the_keys_config_declares() {
         assert_eq!(
             vec![
+                "block_tokens",
+                "cache_device_bytes",
+                "cache_host_bytes",
                 "drain_timeout_ms",
                 "engine",
                 "listen",
@@ -947,6 +1005,8 @@ mod tests {
                 "metrics.enabled",
                 "model_id",
                 "model_path",
+                "prefill_tail_tokens",
+                "prefix_checkpoint_tokens",
                 "request_timeout_ms",
                 "warmup.decode_steps",
                 "warmup.enabled",

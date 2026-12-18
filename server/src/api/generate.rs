@@ -59,6 +59,12 @@ pub struct GenerationPlan {
     pub stop_token_ids: Vec<u32>,
     /// True when the client asked for SSE.
     pub stream: bool,
+    /// The conversation this request continues (`session_id`): the engine keeps
+    /// its cached blocks pinned between the conversation's turns.
+    pub session_id: Option<String>,
+    /// The client's cache namespace (`cache_key`): salts the block hash, so two
+    /// callers with the same tokens and different keys never share a prefix.
+    pub cache_key: Option<String>,
 }
 
 /// Why the generation ended.
@@ -94,6 +100,9 @@ pub enum GenerationEvent {
         finish_reason: FinishReason,
         /// Tokens the engine produced for this request.
         completion_tokens: u32,
+        /// Prompt tokens the prefix cache served, which the engine reports on
+        /// its first token (`usage.cached_tokens`).
+        cached_tokens: u32,
     },
 }
 
@@ -102,7 +111,17 @@ pub enum GenerationEvent {
 /// This runs in the handler, before the response head is written, so a saturated
 /// server answers `429` even when the client asked for SSE: a stream that starts
 /// with an in-band error would be a 200 on the wire.
-pub(crate) fn admit(state: &Arc<AppState>) -> Result<Admitted, ApiError> {
+pub(crate) fn admit(state: &Arc<AppState>, plan: &GenerationPlan) -> Result<Admitted, ApiError> {
+    // The prefix cache's budget, asked before a permit is taken: a session whose
+    // blocks cannot fit `cache_host_bytes` is a 400 with the budget in the
+    // message, not a 500 from inside a generation (`PLAN` §4 gate 5).
+    if let Err(message) = state
+        .engine
+        .admit_request(plan.prompt_tokens.len() as u32, plan.session_id.as_deref())
+    {
+        state.metrics.reject();
+        return Err(ApiError::invalid_request(message));
+    }
     state.admission.try_admit().ok_or_else(|| {
         state.metrics.reject();
         ApiError::too_many_requests(format!(
@@ -174,6 +193,8 @@ fn generation_stream(
             stop_strings: plan.stop_strings.clone(),
             stream: plan.stream,
             priority: 0,
+            session_id: plan.session_id.clone(),
+            cache_key: plan.cache_key.clone(),
             sink,
         };
 
@@ -199,6 +220,7 @@ fn generation_stream(
         let mut ids: Vec<u32> = Vec::with_capacity(plan.max_tokens.min(4096) as usize);
         let mut emitted_bytes = 0_usize;
         let mut tokens_generated = 0_u32;
+        let mut cached_tokens = 0_u32;
         let mut first_token_at: Option<Instant> = None;
         let mut last_token_at: Option<Instant> = None;
         let finish_reason: FinishReason = loop {
@@ -220,6 +242,9 @@ fn generation_stream(
             let now = Instant::now();
             match first_token_at {
                 None => {
+                    // The engine reports the request's cached prompt tokens on
+                    // its first token, which is the one that carries the TTFT.
+                    cached_tokens = token.cached_tokens;
                     first_token_at = Some(now);
                     last_token_at = Some(now);
                     state.metrics.start_of_stream();
@@ -290,6 +315,7 @@ fn generation_stream(
         yield GenerationEvent::Done {
             finish_reason,
             completion_tokens: tokens_generated,
+            cached_tokens,
         };
     };
     body
@@ -431,6 +457,8 @@ pub struct CollectedGeneration {
     pub finish_reason: FinishReason,
     /// Tokens the engine produced.
     pub completion_tokens: u32,
+    /// Prompt tokens the prefix cache served (`usage.cached_tokens`).
+    pub cached_tokens: u32,
 }
 
 /// Drains a generation into one string, for the buffered (non-SSE) responses.
@@ -441,6 +469,7 @@ pub async fn collect(
     let mut text = String::new();
     let mut finish_reason = FinishReason::Stop;
     let mut completion_tokens = 0;
+    let mut cached_tokens = 0;
 
     while let Some(event) = stream.next().await {
         match event? {
@@ -448,9 +477,11 @@ pub async fn collect(
             GenerationEvent::Done {
                 finish_reason: reason,
                 completion_tokens: tokens,
+                cached_tokens: cached,
             } => {
                 finish_reason = reason;
                 completion_tokens = tokens;
+                cached_tokens = cached;
             }
         }
     }
@@ -459,6 +490,7 @@ pub async fn collect(
         text,
         finish_reason,
         completion_tokens,
+        cached_tokens,
     })
 }
 

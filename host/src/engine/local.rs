@@ -67,22 +67,32 @@
 //! owns. Nothing in that path waits longer than [`OP_TIMEOUT`]: the engine
 //! thread exits after draining the queue, and `shutdown` joins it immediately.
 //!
-//! **Seams left for the next lanes.** The driver's decode loop calls exactly
-//! one collective step ([`step_on_ranks`]) and its open path calls exactly one
-//! collective open ([`open_on_ranks`]):
+//! **The prefix cache (SRV-5).** The driver holds the [`PrefixCache`] — the
+//! block-hash radix, the parking store and the checkpoint ladder — and the four
+//! ranks own the device half: `Sequence::{kv_export, kv_import}` and the
+//! checkpoint handle table. One request's prompt is served as:
 //!
-//! * **MTP**: a speculative round replaces the `step` call with a `Verify`
-//!   command (a `k + 1`-row forward through `Sequence::verify`) and
-//!   [`crate::engine::mtp::run_round`] over the tail's rows, behind
-//!   `INFERNO_MTP_K` (default 0). `RankCommand` is an enum and the inner loop
-//!   of [`serve_sequence`] is where a `Verify` arm goes.
-//! * **Prefix cache**: a future `PrefixCache` in Rust over
-//!   `Sequence::{snapshot, restore}` replaces `open_on_ranks`'s "prefill the
-//!   whole prompt" with "restore the cached prefix and prefill the suffix"; the
-//!   per-request sequence is opened and closed in [`serve_sequence`] and
-//!   nothing else in this module assumes where the prompt begins.
+//! ```text
+//! cache off    Open(prompt)                                       -- exactly as before
+//! cache on     cold:  Open/Append the head in ladder-stop splits, capture a
+//!                     checkpoint at each stop, then Append the 2,048 tail
+//!              hit:   Open(prompt[..1]), kv_import the blocks below the
+//!                     restore point, restore_checkpoint, Append the gap, then
+//!                     the tail
+//! every turn   Park (kv_export) the prompt's whole blocks, pin the session,
+//!              Close
+//! ```
 //!
-//! Neither is built here.
+//! The tail chunk is the identity contract (D3): a prompt's last row is
+//! computed in a `prefill_tail_tokens`-wide forward on both paths, so the
+//! cached continuation is the cold continuation id for id. `Open` and `Append`
+//! are the core's one `prefillIds` loop either way.
+//!
+//! **Seam left for the next lane.** **MTP**: a speculative round replaces the
+//! `step` call with a `Verify` command (a `k + 1`-row forward through
+//! `Sequence::verify`) and [`crate::engine::mtp::run_round`] over the tail's
+//! rows, behind `INFERNO_MTP_K` (default 0). `RankCommand` is an enum and the
+//! `Step` arm of [`rank_main`] is where a `Verify` arm goes.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -92,7 +102,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::engine::loaded::{OpenReport, Sequence, StepReport};
+use crate::cache::block::ModelIdentity;
+use crate::cache::{
+    BlockPayload, CacheBudget, CacheConfig, CacheShape, HitPlan, PrefixCache, RowBytes,
+};
+use crate::engine::loaded::{BlockBytes, Checkpoint, OpenReport, Sequence, StepReport};
 use crate::engine::{
     Engine, EngineError, EngineToken, GenerateRequest, TOKEN_FLAG_ERROR, TOKEN_FLAG_FINAL,
     TOKEN_FLAG_FIRST, TokenSink,
@@ -143,6 +157,10 @@ pub struct LocalConfig {
     /// The warm-up to run after the load and before [`Engine::ready`]. `None`
     /// skips it (configuration `[warmup] enabled = false`).
     pub warmup: Option<Warmup>,
+    /// The prefix cache's configuration (`[cache]`). A `host_bytes` of zero —
+    /// the default — is the cache switched off, and the prompt path is then
+    /// byte for byte the one before it.
+    pub cache: CacheConfig,
 }
 
 /// The startup warm-up: one short prefill and a few decode steps, run after
@@ -286,6 +304,7 @@ impl Engine for LocalEngine {
             }
         };
         let stats = &self.inner.stats;
+        let cache = &stats.cache;
         let document = serde_json::json!({
             "inferno_gpu_local_tokens_generated":
                 stats.tokens_generated.load(Ordering::Relaxed),
@@ -301,6 +320,22 @@ impl Engine for LocalEngine {
             "inferno_gpu_local_queue_depth": queue_depth,
             "inferno_gpu_local_slot_busy": slot_busy,
             "inferno_gpu_local_ready": u64::from(self.ready()),
+            "inferno_gpu_local_cache_hits": cache.hits.load(Ordering::Relaxed),
+            "inferno_gpu_local_cache_misses": cache.misses.load(Ordering::Relaxed),
+            "inferno_gpu_local_cache_cached_tokens":
+                cache.cached_tokens.load(Ordering::Relaxed),
+            "inferno_gpu_local_cache_restore_ns": cache.restore_ns.load(Ordering::Relaxed),
+            "inferno_gpu_local_cache_imported_blocks":
+                cache.imported_blocks.load(Ordering::Relaxed),
+            "inferno_gpu_local_cache_banked_blocks":
+                cache.banked_blocks.load(Ordering::Relaxed),
+            "inferno_gpu_local_cache_parked_bytes":
+                cache.parked_bytes.load(Ordering::Relaxed),
+            "inferno_gpu_local_cache_parked_blocks":
+                cache.parked_blocks.load(Ordering::Relaxed),
+            "inferno_gpu_local_cache_evictions": cache.evictions.load(Ordering::Relaxed),
+            "inferno_gpu_local_cache_sessions": cache.sessions.load(Ordering::Relaxed),
+            "inferno_gpu_local_cache_ladder": cache.ladder.load(Ordering::Relaxed),
         });
         document.to_string()
     }
@@ -317,6 +352,29 @@ impl Engine for LocalEngine {
             Phase::Stopped => Some("the engine is shut down".to_owned()),
             Phase::Ready if state.stop => Some("the engine is shutting down".to_owned()),
             Phase::Ready => None,
+        }
+    }
+
+    /// The prefix cache's admission question, asked before a permit is taken.
+    ///
+    /// A request that names a session is refused when the blocks its prompt
+    /// would pin cannot fit `cache_host_bytes`, with the budget in the detail.
+    /// A request without a session pins nothing and is always admitted: its
+    /// blocks are the cache's own attempt, which evicts rather than refuses.
+    fn admit_request(&self, prompt_tokens: u32, session: Option<&str>) -> Result<(), String> {
+        if session.is_none() {
+            return Ok(());
+        }
+        let budget = self
+            .inner
+            .cache_budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match budget.as_ref() {
+            Some(budget) => budget
+                .refusal(prompt_tokens)
+                .map_err(|refusal| refusal.to_string()),
+            None => Ok(()),
         }
     }
 
@@ -383,6 +441,25 @@ struct Stats {
     /// Wall time of the startup warm-up, in whole milliseconds (`0` when the
     /// configuration turned it off).
     warmup_ms: AtomicU64,
+    /// The prefix cache's counters, copied out of the cache after every request
+    /// so a scrape reads one consistent snapshot (`inferno_gpu_local_cache_*`).
+    cache: CacheCounters,
+}
+
+/// The prefix cache's published counters.
+#[derive(Default)]
+struct CacheCounters {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    cached_tokens: AtomicU64,
+    restore_ns: AtomicU64,
+    imported_blocks: AtomicU64,
+    banked_blocks: AtomicU64,
+    parked_bytes: AtomicU64,
+    parked_blocks: AtomicU64,
+    evictions: AtomicU64,
+    sessions: AtomicU64,
+    ladder: AtomicU64,
 }
 
 impl Stats {
@@ -394,7 +471,30 @@ impl Stats {
             prefill_tokens: AtomicU64::new(0),
             decode_steps: AtomicU64::new(0),
             warmup_ms: AtomicU64::new(0),
+            cache: CacheCounters::default(),
         }
+    }
+}
+
+/// Copies the cache's counters into the published ones: the engine thread is
+/// the only writer, the transport reads them under no lock.
+fn publish_cache_stats(inner: &Inner, cache: Option<&PrefixCache>) {
+    let counters = &inner.stats.cache;
+    let snapshot = cache.map(PrefixCache::snapshot).unwrap_or_default();
+    for (counter, value) in [
+        (&counters.hits, snapshot.hits),
+        (&counters.misses, snapshot.misses),
+        (&counters.cached_tokens, snapshot.cached_tokens),
+        (&counters.restore_ns, snapshot.restore_ns),
+        (&counters.imported_blocks, snapshot.imported_blocks),
+        (&counters.banked_blocks, snapshot.banked_blocks),
+        (&counters.parked_bytes, snapshot.parked_bytes),
+        (&counters.parked_blocks, snapshot.parked_blocks),
+        (&counters.evictions, snapshot.evictions),
+        (&counters.sessions, snapshot.sessions),
+        (&counters.ladder, snapshot.ladder_captured),
+    ] {
+        counter.store(value, Ordering::Relaxed);
     }
 }
 
@@ -405,6 +505,10 @@ struct Inner {
     wake: Condvar,
     stats: Stats,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// The cache's admission numbers, published once the core has answered
+    /// them: the transport asks [`Engine::admit_request`] before it takes a
+    /// permit, and that question needs the core's block bytes.
+    cache_budget: Mutex<Option<CacheBudget>>,
 }
 
 impl Inner {
@@ -420,6 +524,7 @@ impl Inner {
             wake: Condvar::new(),
             stats: Stats::new(),
             thread: Mutex::new(None),
+            cache_budget: Mutex::new(None),
         }
     }
 
@@ -491,6 +596,25 @@ fn engine_thread(inner: Arc<Inner>) {
             return;
         }
     };
+    // The prefix cache, built from the core's own answers: the block bytes and
+    // the checkpoint reserve are the core's to state, and a deployment that
+    // reserved no checkpoint sets cannot cache a prefix at all (the recurrence
+    // has nowhere to be restored from), so it is refused here rather than
+    // discovered at the first hit.
+    let mut cache = match build_cache(&cluster, &inner.config) {
+        Ok(cache) => cache,
+        Err(message) => {
+            tracing::error!(%message, "the local engine's prefix cache is refused");
+            halt_failed(&inner, cluster, ServeFailure::request(message));
+            return;
+        }
+    };
+    inner
+        .cache_budget
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone_from(&cache.as_ref().map(PrefixCache::budget));
+    publish_cache_stats(&inner, cache.as_ref());
     // The warm-up runs before `Ready`, so `/healthz` (and `/readyz`) answer 503
     // with `not_ready_reason` while the pools are cold. A warm-up that cannot
     // run means the engine cannot serve: the failure is kept as the reason.
@@ -513,6 +637,7 @@ fn engine_thread(inner: Arc<Inner>) {
         context_tokens = inner.config.context_tokens,
         ranks = cluster.parties(),
         warmup_ms = inner.stats.warmup_ms.load(Ordering::Relaxed),
+        cache = cache.is_some(),
         "the local engine is ready"
     );
     let mut poisoned = false;
@@ -528,7 +653,7 @@ fn engine_thread(inner: Arc<Inner>) {
             continue;
         }
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            serve_request(&cluster, &inner, request, &cancel)
+            serve_request(&cluster, &inner, &mut cache, request, &cancel)
         })) {
             Ok(Ok(outcome)) => {
                 match outcome {
@@ -576,6 +701,7 @@ fn engine_thread(inner: Arc<Inner>) {
                 );
             }
         }
+        publish_cache_stats(&inner, cache.as_ref());
         inner.finish_request();
         if poisoned {
             break;
@@ -758,7 +884,146 @@ fn open_cluster(config: &LocalConfig) -> Result<RankCluster, String> {
         models,
         devices,
         plan,
+        files: load.files,
+        bytes_total: load.bytes_total,
     })
+}
+
+/// Builds the prefix cache from the core's own answers, or `None` when the
+/// configuration switched it off.
+///
+/// Every refusal is named, and each one is a configuration that could not
+/// serve a hit:
+///
+/// * the ranks disagree on a block's row width (a split whose ranks hold
+///   different indexed-layer scopes cannot be parked as one block);
+/// * the deployment reserved no block checkpoints (`INFERNO_CHECKPOINTS`), so a
+///   hit would have no recurrence to restore from;
+/// * `prefill_tail_tokens` is wider than the plan's chunk bound, which would
+///   split the pinned tail into two forwards and break the identity contract;
+/// * `cache_device_bytes` cannot be paid for by the aggregate context budget
+///   (`store::aggregate_fits`).
+fn build_cache(cluster: &RankCluster, config: &LocalConfig) -> Result<Option<PrefixCache>, String> {
+    let settings = &config.cache;
+    if !settings.is_enabled() {
+        return Ok(None);
+    }
+    if settings.block_tokens == 0 {
+        return Err("cache block_tokens must be at least 1".to_owned());
+    }
+    let shapes = probe_shape(cluster, settings.block_tokens)?;
+    let first = shapes
+        .first()
+        .copied()
+        .ok_or_else(|| "no rank answered the shape probe".to_owned())?;
+    for (rank, shape) in shapes.iter().enumerate() {
+        if shape.block.block_tokens != settings.block_tokens {
+            return Err(format!(
+                "rank {rank} answered {}-token blocks, the configuration asks for {}",
+                shape.block.block_tokens, settings.block_tokens
+            ));
+        }
+        if shape.block.bytes_per_token != first.block.bytes_per_token
+            || shape.block.block_bytes != first.block.block_bytes
+        {
+            return Err(format!(
+                "rank {rank} holds {} B a token and the others {}: a parked block is one \
+                 buffer per rank and the four must agree",
+                shape.block.bytes_per_token, first.block.bytes_per_token
+            ));
+        }
+        if shape.block.rows_ratio == 0
+            || !settings.block_tokens.is_multiple_of(shape.block.rows_ratio)
+        {
+            return Err(format!(
+                "block_tokens {} is not a multiple of the core's {} row ratio: an export \
+                 that splits a pooled indexer row is refused",
+                settings.block_tokens, shape.block.rows_ratio
+            ));
+        }
+    }
+    let checkpoints = shapes
+        .iter()
+        .map(|shape| shape.checkpoints)
+        .min()
+        .unwrap_or(0);
+    if checkpoints == 0 {
+        return Err(
+            "the prefix cache needs block checkpoints and this deployment reserved none: set \
+             INFERNO_CHECKPOINTS=N (1..=8) in the environment before starting, which reserves N \
+             shadow sets a rank in the plan"
+                .to_owned(),
+        );
+    }
+    let chunk_max = first.chunk_max;
+    if chunk_max == 0 {
+        return Err("the plan states no chunk bound, so no prefill can be pinned".to_owned());
+    }
+    // **The pin's effective width is the chunk bound.** A tail wider than
+    // `chunk_tokens_max` is walked in chunk-bound pieces anyway, and the width
+    // the prompt's last row is computed in is `min(prefill_tail_tokens,
+    // chunk_max)` — the shipped 24 k plan derives a 1,024-token chunk (the
+    // measured throughput optimum), so that is the pinned width there. The tail
+    // slice starts at the same place on the cold and the cached path either
+    // way, which is what the identity contract needs.
+    let tail = settings.prefill_tail_tokens.min(chunk_max);
+    if tail != settings.prefill_tail_tokens {
+        tracing::info!(
+            configured = settings.prefill_tail_tokens,
+            effective = tail,
+            chunk_max,
+            "the pinned tail is the plan's chunk bound"
+        );
+    }
+    let rows = RowBytes {
+        per_token: shapes.iter().map(|s| s.block.bytes_per_token).collect(),
+        per_block: shapes.iter().map(|s| s.block.block_bytes).collect(),
+        rows_ratio: first.block.rows_ratio,
+    };
+    let identity = ModelIdentity {
+        path: config.model_path.display().to_string(),
+        files: cluster.files,
+        bytes_total: cluster.bytes_total,
+        chunk_tokens: chunk_max,
+        block_tokens: settings.block_tokens,
+        bytes_per_token: rows.per_token.clone(),
+    };
+    let shape = CacheShape {
+        rows,
+        chunk_tokens: chunk_max,
+        context_tokens: config.context_tokens,
+        checkpoints,
+    };
+    let effective = CacheConfig {
+        prefill_tail_tokens: tail,
+        ..settings.clone()
+    };
+    let cache = PrefixCache::new(effective, identity, shape);
+    // The aggregate rule: a cache-resident block is deducted from the same
+    // context budget the slots are. One slot of `context_tokens` already uses
+    // it, so a device budget is refused until P2 partitions the carve.
+    let slot_context = u64::from(config.context_tokens);
+    let cacheable = cache.rows().per_token.iter().sum::<u64>().max(1);
+    let shared_tokens = settings.device_bytes / cacheable;
+    if !crate::cache::aggregate_fits(slot_context, shared_tokens, slot_context) {
+        return Err(format!(
+            "cache_device_bytes {} cannot be paid for: a cache-resident block is deducted from \
+             the aggregate context budget (sum(slot_context) + cached_tokens*7104/7620 <= \
+             aggregate_context_tokens), and one {}-token slot already uses all of it",
+            settings.device_bytes, config.context_tokens
+        ));
+    }
+    tracing::info!(
+        block_tokens = settings.block_tokens,
+        prefill_tail_tokens = settings.prefill_tail_tokens,
+        prefix_checkpoint_tokens = settings.prefix_checkpoint_tokens,
+        cache_host_bytes = settings.host_bytes,
+        checkpoints,
+        bytes_per_token = cacheable,
+        ladder = checkpoints,
+        "the prefix cache is on"
+    );
+    Ok(Some(cache))
 }
 
 /// One rank's model, handed to that rank's worker thread.
@@ -784,8 +1049,43 @@ enum RankCommand {
     /// Open the rank's sequence over `prompt` (the prompt's chunked prefill).
     /// `gather` asks for the full logits row, which every stage takes part in.
     Open { prompt: Arc<[u32]>, gather: bool },
+    /// Append `ids` at the sequence's position through the same prefill loop
+    /// the open runs: a suffix, the tail chunk, or a ladder-stop slice of one.
+    Append { ids: Arc<[u32]>, gather: bool },
     /// Append `token` at the sequence's position and produce its row.
     Step { token: u32, gather: bool },
+    /// Copy rows `[first, first+count)` of the indexed layers' KV and indexer
+    /// caches into host bytes: the parked block.
+    ///
+    /// `rank_bytes` is the core's own `BlockBytes::block_bytes` for those rows,
+    /// one entry per rank: the command is broadcast unchanged to all four, and
+    /// a split's ranks need not answer the same number. The buffer is that
+    /// size exactly — the core refuses anything else — and the driver passes it
+    /// rather than deriving one, because a sequence is open and the model's
+    /// `block_bytes` is behind the borrow it holds.
+    Park {
+        first: u32,
+        count: u32,
+        rank_bytes: Arc<Vec<u64>>,
+    },
+    /// The mirror: write host bytes into rows `[first, first+count)`. The
+    /// whole parked block travels — one buffer per rank — and each worker picks
+    /// its own, because a layer split's ranks need not hold the same row count.
+    Import {
+        first: u32,
+        count: u32,
+        bytes: BlockPayload,
+    },
+    /// Capture this sequence's recurrence into ladder slot `slot`: release
+    /// whatever the slot held, take a reserved set and capture at the current
+    /// position.
+    CaptureCheckpoint { slot: usize },
+    /// Restore ladder slot `slot` into the sequence and rewind its position.
+    RestoreCheckpoint { slot: usize },
+    /// Ask the core for the block-bytes answer at `block_tokens`, the
+    /// checkpoint reserve and the plan's chunk bound. Only legal with no
+    /// sequence open: it is the driver's startup probe.
+    Shape { block_tokens: u32 },
     /// Close the open sequence; the rank is ready for the next request.
     Close,
     /// Stop the worker.
@@ -795,9 +1095,10 @@ enum RankCommand {
 /// One rank's answer to one command. Every command gets exactly one.
 #[derive(Debug)]
 enum RankReply {
-    /// The prompt's prefill finished. Only the tail rank's `next_token` is the
-    /// model's argmax; a peer's is 0, and only the tail sends `logits`.
-    Opened {
+    /// A prefill finished — the prompt's open or an appended suffix. Only the
+    /// tail rank's `next_token` is the model's argmax; a peer's is 0, and only
+    /// the tail sends `logits`.
+    Prefilled {
         rank: u32,
         position: u32,
         next_token: u32,
@@ -812,6 +1113,28 @@ enum RankReply {
         next_token: u32,
         all_finite: bool,
         logits: Option<Vec<f32>>,
+    },
+    /// A block's parked bytes, this rank's share.
+    Parked { rank: u32, bytes: Vec<u8> },
+    /// The import wrote its rows.
+    Imported,
+    /// A checkpoint was captured: the position it assumes and the bytes one
+    /// set costs on this rank.
+    Captured {
+        rank: u32,
+        position: u32,
+        bytes: u64,
+    },
+    /// A checkpoint was restored and the sequence rewound to `position`.
+    Restored { rank: u32, position: u32 },
+    /// The startup probe's answer.
+    Shape {
+        rank: u32,
+        block: BlockBytes,
+        checkpoints: u32,
+        /// The widest forward the plan runs (`PrefillLimits::chunk_tokens_max`):
+        /// the chunk bound the cache's namespace carries.
+        chunk_max: u32,
     },
     /// The sequence is closed.
     Closed,
@@ -839,6 +1162,10 @@ struct RankCluster {
     /// The plan both were opened over; dropped last.
     #[allow(dead_code)]
     plan: Session,
+    /// Weight files the checkpoint has, and the bytes loaded: two terms of the
+    /// prefix cache's namespace ([`ModelIdentity`]).
+    files: usize,
+    bytes_total: u64,
 }
 
 impl RankCluster {
@@ -871,8 +1198,33 @@ impl Drop for RankCluster {
     }
 }
 
-/// One rank's worker thread: open a sequence on `Open`, step it on `Step`,
-/// close it on `Close`, stop on `Shutdown`.
+/// One rank's open sequence and the state that belongs to it.
+///
+/// The sequence borrows the model mutably for as long as it is open, which is
+/// what makes "a second `Open`" a compile-time impossibility for this worker's
+/// own code and a refusal (by code, from the core) for everything else.
+struct OpenRank<'m> {
+    sequence: Sequence<'m>,
+    /// The logits row, when the request samples: sized from the prompt's own
+    /// row, which is the model's vocabulary, so no second source for it.
+    row: Vec<f32>,
+}
+
+/// The ladder's checkpoint handles, one per reserved shadow set.
+///
+/// **They outlive the sequence that captured them** — that is the whole point
+/// of a block checkpoint (a hit restores the previous request's state into a
+/// new sequence) — so they are this worker's, not an open sequence's: a `Close`
+/// must not drop them, and the first version of this did, which showed up as
+/// "ladder slot 0 holds no checkpoint" on the hit path and nowhere before it.
+type Ladder = Vec<Option<Checkpoint>>;
+
+/// One rank's worker thread: it owns that rank's model and answers every
+/// command with exactly one reply.
+///
+/// The sequence is open from `Open` to `Close`; `Append`, `Step`, `Park`,
+/// `Import` and the checkpoint commands all act on the open sequence, and the
+/// driver closes it on every exit path.
 fn rank_main(
     model: RankModel,
     rank: u32,
@@ -880,128 +1232,289 @@ fn rank_main(
     commands: Receiver<RankCommand>,
     replies: Sender<RankReply>,
 ) {
-    let RankModel(model) = model;
-    // SAFETY: `RankModel`'s invariant — one thread, one model, alive until
-    // `RankCluster::drop` has joined this worker.
-    let model: &mut LoadedModel = unsafe { &mut *model };
-    loop {
-        match commands.recv() {
-            Ok(RankCommand::Open { prompt, gather }) => {
-                if !serve_sequence(model, rank, tail, &prompt, gather, &commands, &replies) {
-                    return;
-                }
-            }
-            Ok(RankCommand::Shutdown) | Err(_) => return,
-            // Out of protocol: a `Step` or `Close` with no request open. One
-            // reply per command keeps the driver's channel in step.
-            Ok(other) => {
-                let message = format!("out of protocol with no open sequence: {other:?}");
-                let _ = replies.send(RankReply::Failed { rank, message });
-            }
+    let RankModel(pointer) = model;
+    let mut open: Option<OpenRank<'_>> = None;
+    let mut ladder: Ladder = Vec::new();
+    while let Ok(command) = commands.recv() {
+        if matches!(command, RankCommand::Shutdown) {
+            return;
+        }
+        let reply = answer_command(pointer, &mut open, &mut ladder, rank, tail, command);
+        if replies.send(reply).is_err() {
+            return;
         }
     }
+    // The driver's channel closed: the sequence, if one is open, drops with
+    // `open` and closes itself.
 }
 
-/// Serves one request's sequence on one rank, from `Open` to `Close`.
+/// The model behind the worker's pointer, borrowed mutably.
 ///
-/// Returns `false` when the worker should stop (shutdown, or the driver's
-/// channel closed), `true` when the sequence is closed and the rank is ready
-/// for the next request. Every command receives exactly one reply, including
-/// the ones this rank refused.
-fn serve_sequence(
-    model: &mut LoadedModel,
+/// **Only legal when no sequence is open**: an open sequence already holds a
+/// mutable borrow of this model, and the core would refuse a second one by
+/// code (`sequence_open`). Every caller checks `open.is_none()` first.
+///
+/// SAFETY: `RankModel`'s invariant — one thread, one model, alive until
+/// `RankCluster::drop` has joined this worker.
+fn model_of<'m>(pointer: *mut LoadedModel) -> &'m mut LoadedModel {
+    unsafe { &mut *pointer }
+}
+
+/// One command, one reply. Split out of [`rank_main`] so the worker's loop is
+/// the channel and nothing else.
+fn answer_command(
+    pointer: *mut LoadedModel,
+    open: &mut Option<OpenRank<'_>>,
+    ladder: &mut Ladder,
     rank: u32,
     tail: bool,
-    prompt: &[u32],
-    gather: bool,
-    commands: &Receiver<RankCommand>,
-    replies: &Sender<RankReply>,
-) -> bool {
-    let mut sequence = match model.sequence(prompt) {
-        Ok(sequence) => Some(sequence),
-        Err(error) => {
-            let message = format!("the prompt prefill was refused: {error}");
-            if replies.send(RankReply::Failed { rank, message }).is_err() {
-                return false;
-            }
-            None
-        }
-    };
-    // The full logits row, when the request samples: sized from the prompt's
-    // own row, which is the model's vocabulary, so no second source for it.
-    let mut row: Vec<f32> = if gather {
-        vec![
-            0.0;
-            sequence
-                .as_ref()
-                .map_or(0, |open| open.prompt_logits().len())
-        ]
-    } else {
-        Vec::new()
-    };
-    if let Some(open) = sequence.as_ref() {
-        let reply = opened_reply(rank, tail, gather, open);
-        if replies.send(reply).is_err() {
-            return false;
-        }
-    }
-    loop {
-        match commands.recv() {
-            Ok(RankCommand::Step {
-                token,
-                gather: step_gather,
-            }) => {
-                let reply = match sequence.as_mut() {
-                    None => RankReply::Failed {
-                        rank,
-                        message: "a step arrived with no sequence open".to_owned(),
-                    },
-                    Some(open) => {
-                        if step_gather && row.len() < open.prompt_logits().len() {
-                            row.resize(open.prompt_logits().len(), 0.0);
-                        }
-                        match step_once(rank, tail, open, token, step_gather, &mut row) {
-                            Ok(reply) => reply,
-                            Err(message) => RankReply::Failed { rank, message },
-                        }
-                    }
+    command: RankCommand,
+) -> RankReply {
+    match command {
+        RankCommand::Open { prompt, gather } => {
+            if open.is_some() {
+                return RankReply::Failed {
+                    rank,
+                    message: "out of protocol: a sequence is already open".to_owned(),
                 };
-                if replies.send(reply).is_err() {
-                    return false;
-                }
             }
-            Ok(RankCommand::Close) => {
-                if let Some(open) = sequence.take() {
-                    open.close();
+            let model = model_of(pointer);
+            match model.sequence(&prompt) {
+                Ok(sequence) => {
+                    let row = if gather {
+                        vec![0.0; sequence.prompt_logits().len()]
+                    } else {
+                        Vec::new()
+                    };
+                    let reply = prefill_reply(
+                        rank,
+                        tail,
+                        gather,
+                        sequence.open_report(),
+                        Some(sequence.prompt_logits()),
+                    );
+                    *open = Some(OpenRank { sequence, row });
+                    reply
                 }
-                let _ = replies.send(RankReply::Closed);
-                return true;
-            }
-            Ok(RankCommand::Shutdown) | Err(_) => {
-                if let Some(open) = sequence.take() {
-                    open.close();
-                }
-                return false;
-            }
-            Ok(RankCommand::Open { .. }) => {
-                let message = "out of protocol: a sequence is already open".to_owned();
-                if replies.send(RankReply::Failed { rank, message }).is_err() {
-                    return false;
-                }
+                Err(error) => RankReply::Failed {
+                    rank,
+                    message: format!("the prompt prefill was refused: {error}"),
+                },
             }
         }
+        RankCommand::Append { ids, gather } => {
+            let Some(state) = open.as_mut() else {
+                return RankReply::Failed {
+                    rank,
+                    message: "an append arrived with no sequence open".to_owned(),
+                };
+            };
+            let vocab = state.sequence.prompt_logits().len();
+            if gather && state.row.len() < vocab {
+                state.row.resize(vocab, 0.0);
+            }
+            let appended = if gather {
+                state.sequence.append_logits(&ids, &mut state.row)
+            } else {
+                state.sequence.append(&ids)
+            };
+            match appended {
+                Ok(report) => {
+                    let logits = (tail && gather).then(|| state.row.clone());
+                    prefill_reply(rank, tail, gather, report, logits.as_deref())
+                }
+                Err(error) => RankReply::Failed {
+                    rank,
+                    message: format!("the suffix prefill was refused: {error}"),
+                },
+            }
+        }
+        RankCommand::Step { token, gather } => {
+            let Some(state) = open.as_mut() else {
+                return RankReply::Failed {
+                    rank,
+                    message: "a step arrived with no sequence open".to_owned(),
+                };
+            };
+            let vocab = state.sequence.prompt_logits().len();
+            if gather && state.row.len() < vocab {
+                state.row.resize(vocab, 0.0);
+            }
+            match step_once(
+                rank,
+                tail,
+                &mut state.sequence,
+                token,
+                gather,
+                &mut state.row,
+            ) {
+                Ok(reply) => reply,
+                Err(message) => RankReply::Failed { rank, message },
+            }
+        }
+        RankCommand::Park {
+            first,
+            count,
+            rank_bytes,
+        } => {
+            let Some(state) = open.as_mut() else {
+                return RankReply::Failed {
+                    rank,
+                    message: "a park arrived with no sequence open".to_owned(),
+                };
+            };
+            let bytes = rank_bytes.get(rank as usize).copied().unwrap_or(0);
+            let Ok(size) = usize::try_from(bytes) else {
+                return RankReply::Failed {
+                    rank,
+                    message: format!("a block of {bytes} bytes does not fit this machine"),
+                };
+            };
+            let mut host = vec![0u8; size];
+            match state.sequence.kv_export(first, count, &mut host) {
+                Ok(()) => RankReply::Parked { rank, bytes: host },
+                Err(error) => RankReply::Failed {
+                    rank,
+                    message: format!("the KV export was refused: {error}"),
+                },
+            }
+        }
+        RankCommand::Import {
+            first,
+            count,
+            bytes,
+        } => {
+            let Some(state) = open.as_mut() else {
+                return RankReply::Failed {
+                    rank,
+                    message: "an import arrived with no sequence open".to_owned(),
+                };
+            };
+            let Some(rows) = bytes.ranks.get(rank as usize) else {
+                return RankReply::Failed {
+                    rank,
+                    message: "the parked block holds no buffer for this rank".to_owned(),
+                };
+            };
+            match state.sequence.kv_import(first, count, rows) {
+                Ok(()) => RankReply::Imported,
+                Err(error) => RankReply::Failed {
+                    rank,
+                    message: format!("the KV import was refused: {error}"),
+                },
+            }
+        }
+        RankCommand::CaptureCheckpoint { slot } => {
+            let Some(state) = open.as_mut() else {
+                return RankReply::Failed {
+                    rank,
+                    message: "a checkpoint capture arrived with no sequence open".to_owned(),
+                };
+            };
+            let sequence = &mut state.sequence;
+            while ladder.len() <= slot {
+                ladder.push(None);
+            }
+            // Releasing first returns the set to the model's reserve, which is
+            // what lets this capture take one: a capture never allocates.
+            ladder[slot] = None;
+            let handle = match sequence.checkpoint() {
+                Ok(handle) => handle,
+                Err(error) => {
+                    return RankReply::Failed {
+                        rank,
+                        message: format!("the checkpoint could not be issued: {error}"),
+                    };
+                }
+            };
+            match sequence.capture_checkpoint(&handle) {
+                Ok(report) => {
+                    ladder[slot] = Some(handle);
+                    RankReply::Captured {
+                        rank,
+                        position: report.position,
+                        bytes: report.bytes,
+                    }
+                }
+                Err(error) => RankReply::Failed {
+                    rank,
+                    message: format!("the checkpoint capture was refused: {error}"),
+                },
+            }
+        }
+        RankCommand::RestoreCheckpoint { slot } => {
+            let Some(state) = open.as_mut() else {
+                return RankReply::Failed {
+                    rank,
+                    message: "a checkpoint restore arrived with no sequence open".to_owned(),
+                };
+            };
+            let sequence = &mut state.sequence;
+            let Some(handle) = ladder.get(slot).and_then(Option::as_ref) else {
+                return RankReply::Failed {
+                    rank,
+                    message: format!("ladder slot {slot} holds no checkpoint"),
+                };
+            };
+            match sequence.restore_checkpoint(handle) {
+                Ok(report) => RankReply::Restored {
+                    rank,
+                    position: report.position,
+                },
+                Err(error) => RankReply::Failed {
+                    rank,
+                    message: format!("the checkpoint restore was refused: {error}"),
+                },
+            }
+        }
+        RankCommand::Shape { block_tokens } => {
+            if open.is_some() {
+                return RankReply::Failed {
+                    rank,
+                    message: "out of protocol: a shape probe with a sequence open".to_owned(),
+                };
+            }
+            let model = model_of(pointer);
+            match model.block_bytes(block_tokens) {
+                Ok(block) => RankReply::Shape {
+                    rank,
+                    block,
+                    checkpoints: model.checkpoints().unwrap_or(0),
+                    chunk_max: model
+                        .prefill_limits()
+                        .map(|l| l.chunk_tokens_max)
+                        .unwrap_or(0),
+                },
+                Err(error) => RankReply::Failed {
+                    rank,
+                    message: format!("the block-bytes answer was refused: {error}"),
+                },
+            }
+        }
+        RankCommand::Close => {
+            if let Some(state) = open.take() {
+                state.sequence.close();
+            }
+            RankReply::Closed
+        }
+        RankCommand::Shutdown => RankReply::Closed,
     }
 }
 
-/// The reply an open makes.
-fn opened_reply(rank: u32, tail: bool, gather: bool, open: &Sequence<'_>) -> RankReply {
-    let report: OpenReport = open.open_report();
-    RankReply::Opened {
+/// The reply a prefill (an open or an append) makes.
+fn prefill_reply(
+    rank: u32,
+    tail: bool,
+    gather: bool,
+    report: OpenReport,
+    logits: Option<&[f32]>,
+) -> RankReply {
+    RankReply::Prefilled {
         rank,
         position: report.position,
         next_token: report.next_token,
         all_finite: report.all_finite == 1,
-        logits: (tail && gather).then(|| open.prompt_logits().to_vec()),
+        logits: (tail && gather).then(|| logits.unwrap_or(&[]).to_vec()),
     }
 }
 
@@ -1095,6 +1608,7 @@ enum ServeOutcome {
 fn serve_request(
     cluster: &RankCluster,
     inner: &Inner,
+    cache: &mut Option<PrefixCache>,
     mut request: GenerateRequest,
     cancel: &AtomicBool,
 ) -> Result<ServeOutcome, ServeFailure> {
@@ -1121,17 +1635,36 @@ fn serve_request(
         .stats
         .prefill_tokens
         .fetch_add(prompt.len() as u64, Ordering::Relaxed);
+    // The cache's decision, taken before a device step: which blocks it holds,
+    // the boundary (clamped outside the pinned tail) and the checkpoint to
+    // restore from.
+    let plan = plan_request(cache, &request, &prompt);
     // From here the four ranks are inside a sequence and are closed whatever
     // happens, so the slot is free for the next request.
     let outcome = run_open_sequence(
         cluster,
         inner,
-        &request,
-        cancel,
-        &sink,
-        &mut sampler,
-        prompt,
+        cache,
+        Turn {
+            request: &request,
+            cancel,
+            sink: &sink,
+            sampler: &mut sampler,
+            prompt,
+            plan: plan.as_ref(),
+        },
     );
+    // The rows are in the arena now and nowhere else: bank the prompt's blocks
+    // and pin the session before the sequence closes. A banking failure is a
+    // cache fault, not a request fault: the answer has already been produced,
+    // so it is logged and the request's outcome stands.
+    if outcome.is_ok()
+        && let Some(plan) = plan.as_ref()
+        && let Some(state) = cache.as_mut()
+        && let Err(bank) = bank_prompt(cluster, state, plan)
+    {
+        tracing::warn!(message = %bank.message, "the prefix cache could not bank the turn");
+    }
     match (outcome, close_on_ranks(cluster)) {
         (Ok(outcome), Ok(())) => Ok(outcome),
         (Ok(_), Err(lost)) => Err(lost),
@@ -1144,25 +1677,42 @@ fn serve_request(
     }
 }
 
+/// One request's frame: what the body of a generation needs from the driver.
+struct Turn<'a> {
+    request: &'a GenerateRequest,
+    cancel: &'a AtomicBool,
+    sink: &'a TokenSink,
+    sampler: &'a mut Sampler,
+    prompt: Arc<[u32]>,
+    plan: Option<&'a RequestCachePlan>,
+}
+
 /// The body of one request's generation, between the open and the close.
 fn run_open_sequence(
     cluster: &RankCluster,
     inner: &Inner,
-    request: &GenerateRequest,
-    cancel: &AtomicBool,
-    sink: &TokenSink,
-    sampler: &mut Sampler,
-    prompt: Arc<[u32]>,
+    cache: &mut Option<PrefixCache>,
+    turn: Turn<'_>,
 ) -> Result<ServeOutcome, ServeFailure> {
+    let Turn {
+        request,
+        cancel,
+        sink,
+        sampler,
+        prompt,
+        plan,
+    } = turn;
     let mode = mode_of(request);
     let gather = !mode.is_greedy();
-    let opened = match open_on_ranks(cluster, prompt, gather) {
+    let opened = match open_with_cache(cluster, cache, &prompt, plan, gather) {
         Ok(opened) => opened,
         Err(failure) => {
             let _ = emit_error(sink, &failure.message);
             return Err(failure);
         }
     };
+    // `usage.cached_tokens`: the tokens the cache served without a forward.
+    let cached_tokens = plan.map_or(0, |plan| plan.hit.cached_tokens);
     let mut position = opened.position;
     let mut token = match next_token(mode, sampler, opened.next_token, opened.logits.as_deref()) {
         Ok(token) => token,
@@ -1185,8 +1735,15 @@ fn run_open_sequence(
             flags |= TOKEN_FLAG_FINAL;
         }
         inner.stats.tokens_generated.fetch_add(1, Ordering::Relaxed);
+        // The first token carries the request's cached-token count: it is what
+        // the transport reports as `usage.cached_tokens`.
+        let cached = if first { cached_tokens } else { 0 };
         if sink
-            .blocking_send(EngineToken { id: token, flags })
+            .blocking_send(EngineToken {
+                id: token,
+                flags,
+                cached_tokens: cached,
+            })
             .is_err()
         {
             // The consumer is gone: the request is over and the caller's
@@ -1338,6 +1895,7 @@ fn emit_error(sink: &TokenSink, message: &str) -> Result<(), ()> {
     sink.blocking_send(EngineToken {
         id: ERROR_CODE,
         flags: TOKEN_FLAG_ERROR | TOKEN_FLAG_FINAL,
+        cached_tokens: 0,
     })
     .map_err(|_| ())
 }
@@ -1399,13 +1957,26 @@ fn open_on_ranks(
     prompt: Arc<[u32]>,
     gather: bool,
 ) -> Result<OpenAnswer, ServeFailure> {
-    cluster.broadcast(RankCommand::Open { prompt, gather });
+    prefill_command(cluster, RankCommand::Open { prompt, gather }, gather)
+}
+
+/// One prefill command (`Open` or `Append`) on all four ranks, answered by the
+/// tail's row.
+///
+/// Every rank's reply is consumed before a refusal is returned, so an early
+/// failure cannot leave a peer's channel a reply behind.
+fn prefill_command(
+    cluster: &RankCluster,
+    command: RankCommand,
+    gather: bool,
+) -> Result<OpenAnswer, ServeFailure> {
+    cluster.broadcast(command);
     let tail = cluster.tail();
     let mut answer: Option<OpenAnswer> = None;
     let mut refused: Option<String> = None;
     for rank in 0..cluster.parties() {
         match receive_reply(cluster, rank)? {
-            RankReply::Opened {
+            RankReply::Prefilled {
                 rank: from,
                 position,
                 next_token,
@@ -1455,6 +2026,463 @@ fn open_on_ranks(
         ));
     }
     Ok(answer)
+}
+
+/// Sends one command to every rank and answers every rank's reply, in rank
+/// order.
+///
+/// The collective that is not a prefill: a park, an import, a checkpoint
+/// capture, restore or release, the shape probe and the close all answer one
+/// reply per rank and no rank's answer is a row. A rank that answered as
+/// another rank is a lost cluster; a refusal is returned to the caller, which
+/// decides whether it fails the request (`refusal_of`).
+fn collective(cluster: &RankCluster, command: RankCommand) -> Result<Vec<RankReply>, ServeFailure> {
+    cluster.broadcast(command);
+    let mut replies: Vec<RankReply> = Vec::with_capacity(cluster.parties());
+    for rank in 0..cluster.parties() {
+        let reply = receive_reply(cluster, rank)?;
+        if let RankReply::Failed { rank: from, .. } = &reply
+            && *from as usize != rank
+        {
+            return Err(ServeFailure::lost(format!(
+                "rank {rank} answered as rank {from}"
+            )));
+        }
+        replies.push(reply);
+    }
+    Ok(replies)
+}
+
+/// The first refusal among `replies`, as the message a request fails with.
+fn refusal_of(replies: &[RankReply]) -> Option<String> {
+    let mut message: Option<String> = None;
+    for reply in replies {
+        if let RankReply::Failed {
+            rank,
+            message: text,
+        } = reply
+        {
+            message.get_or_insert(format!("rank {rank}: {text}"));
+        }
+    }
+    message
+}
+
+/// Exports rows `[first, first+count)` on every rank into one parked block.
+///
+/// The block's bytes are the four ranks' buffers, each exactly the size the
+/// core answered at startup.
+fn park_on_ranks(
+    cluster: &RankCluster,
+    first: u32,
+    count: u32,
+    rank_bytes: &Arc<Vec<u64>>,
+) -> Result<BlockPayload, ServeFailure> {
+    let replies = collective(
+        cluster,
+        RankCommand::Park {
+            first,
+            count,
+            rank_bytes: Arc::clone(rank_bytes),
+        },
+    )?;
+    if let Some(message) = refusal_of(&replies) {
+        return Err(ServeFailure::request(message));
+    }
+    let mut ranks: Vec<Arc<Vec<u8>>> = Vec::with_capacity(cluster.parties());
+    for (rank, reply) in replies.into_iter().enumerate() {
+        match reply {
+            RankReply::Parked { rank: from, bytes } => {
+                if from as usize != rank {
+                    return Err(ServeFailure::lost(format!(
+                        "rank {rank} answered as rank {from}"
+                    )));
+                }
+                ranks.push(Arc::new(bytes));
+            }
+            other => {
+                return Err(ServeFailure::lost(format!(
+                    "rank {rank} answered a park with {other:?}"
+                )));
+            }
+        }
+    }
+    Ok(BlockPayload { ranks })
+}
+
+/// Writes one parked block's bytes back into rows `[first, first+count)` on
+/// every rank: the import half of a hit.
+fn import_on_ranks(
+    cluster: &RankCluster,
+    first: u32,
+    count: u32,
+    payload: &BlockPayload,
+) -> Result<(), ServeFailure> {
+    if payload.ranks.len() != cluster.parties() {
+        return Err(ServeFailure::request(format!(
+            "a parked block holds {} rank buffers, the cluster has {}",
+            payload.ranks.len(),
+            cluster.parties()
+        )));
+    }
+    // A layer split's ranks may hold different numbers of rows, so the command
+    // carries every rank's buffer and each worker picks its own.
+    let replies = collective(
+        cluster,
+        RankCommand::Import {
+            first,
+            count,
+            bytes: payload.clone(),
+        },
+    )?;
+    if let Some(message) = refusal_of(&replies) {
+        return Err(ServeFailure::request(message));
+    }
+    for (rank, reply) in replies.into_iter().enumerate() {
+        if !matches!(reply, RankReply::Imported) {
+            return Err(ServeFailure::lost(format!(
+                "rank {rank} answered an import with {reply:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Captures the recurrence into ladder slot `slot` on every rank and answers
+/// the position the four agree on.
+fn capture_checkpoint_on_ranks(cluster: &RankCluster, slot: u32) -> Result<u32, ServeFailure> {
+    let replies = collective(
+        cluster,
+        RankCommand::CaptureCheckpoint {
+            slot: slot as usize,
+        },
+    )?;
+    if let Some(message) = refusal_of(&replies) {
+        return Err(ServeFailure::request(message));
+    }
+    let mut position: Option<u32> = None;
+    for (rank, reply) in replies.into_iter().enumerate() {
+        match reply {
+            RankReply::Captured {
+                rank: from,
+                position: at,
+                bytes,
+            } => {
+                if from as usize != rank {
+                    return Err(ServeFailure::lost(format!(
+                        "rank {rank} answered as rank {from}"
+                    )));
+                }
+                tracing::debug!(
+                    rank,
+                    slot,
+                    position = at,
+                    bytes,
+                    "a block checkpoint was captured"
+                );
+                match position {
+                    Some(seen) if seen != at => {
+                        return Err(ServeFailure::lost(format!(
+                            "rank {rank} captured a checkpoint at {at}, the others at {seen}"
+                        )));
+                    }
+                    _ => position = Some(at),
+                }
+            }
+            other => {
+                return Err(ServeFailure::lost(format!(
+                    "rank {rank} answered a capture with {other:?}"
+                )));
+            }
+        }
+    }
+    position.ok_or_else(|| ServeFailure::lost("no rank captured a checkpoint".to_owned()))
+}
+
+/// Restores ladder slot `slot` into every rank's sequence. **The import must
+/// have run first**: the core refuses a restore past the rows the sequence has
+/// written or imported.
+fn restore_checkpoint_on_ranks(cluster: &RankCluster, slot: u32) -> Result<u32, ServeFailure> {
+    let replies = collective(
+        cluster,
+        RankCommand::RestoreCheckpoint {
+            slot: slot as usize,
+        },
+    )?;
+    if let Some(message) = refusal_of(&replies) {
+        return Err(ServeFailure::request(message));
+    }
+    let mut position: Option<u32> = None;
+    for (rank, reply) in replies.into_iter().enumerate() {
+        match reply {
+            RankReply::Restored {
+                rank: from,
+                position: at,
+            } => {
+                if from as usize != rank {
+                    return Err(ServeFailure::lost(format!(
+                        "rank {rank} answered as rank {from}"
+                    )));
+                }
+                position = Some(at);
+            }
+            other => {
+                return Err(ServeFailure::lost(format!(
+                    "rank {rank} answered a restore with {other:?}"
+                )));
+            }
+        }
+    }
+    position.ok_or_else(|| ServeFailure::lost("no rank restored a checkpoint".to_owned()))
+}
+
+/// What one rank answered about the cache's shape: the block bytes, the
+/// checkpoint reserve and the plan's chunk bound.
+#[derive(Clone, Copy, Debug)]
+struct RankShape {
+    block: BlockBytes,
+    checkpoints: u32,
+    chunk_max: u32,
+}
+
+/// Asks the four ranks for the block-bytes answer, the checkpoint reserve and
+/// the chunk bound. Runs at startup, before any sequence opens.
+fn probe_shape(cluster: &RankCluster, block_tokens: u32) -> Result<Vec<RankShape>, String> {
+    let replies = collective(cluster, RankCommand::Shape { block_tokens })
+        .map_err(|failure| failure.message)?;
+    if let Some(message) = refusal_of(&replies) {
+        return Err(message);
+    }
+    let mut shapes: Vec<RankShape> = Vec::with_capacity(cluster.parties());
+    for reply in replies {
+        match reply {
+            RankReply::Shape {
+                rank,
+                block,
+                checkpoints,
+                chunk_max,
+            } => {
+                if rank as usize != shapes.len() {
+                    return Err(format!("rank {} answered as rank {rank}", shapes.len()));
+                }
+                shapes.push(RankShape {
+                    block,
+                    checkpoints,
+                    chunk_max,
+                });
+            }
+            other => return Err(format!("a rank answered the shape probe with {other:?}")),
+        }
+    }
+    Ok(shapes)
+}
+
+/// What the prefix cache decided for one request, and what the driver needs to
+/// finish it: the namespace, the session and the plan.
+struct RequestCachePlan {
+    /// The namespace salt: the client's `cache_key` and, when P4 lands, the
+    /// request's image content hashes.
+    salt: String,
+    /// The session the request claims, kept for the pins at the turn's end.
+    session: Option<String>,
+    /// The cache's decision: the chain, the hit boundary, the restore point
+    /// and the blocks to import.
+    hit: HitPlan,
+}
+
+/// The namespace salt: `cache_key` verbatim. The image hashes join it when the
+/// vision path does (P4).
+fn cache_salt(request: &GenerateRequest) -> String {
+    request.cache_key.clone().unwrap_or_default()
+}
+
+/// The cache's per-request decision, taken on the engine thread before any
+/// device work.
+fn plan_request(
+    cache: &mut Option<PrefixCache>,
+    request: &GenerateRequest,
+    prompt: &[u32],
+) -> Option<RequestCachePlan> {
+    let cache = cache.as_mut()?;
+    let salt = cache_salt(request);
+    let hit = cache.plan(prompt.len() as u32, prompt, &salt);
+    Some(RequestCachePlan {
+        salt,
+        session: request.session_id.clone(),
+        hit,
+    })
+}
+
+/// The head of a prefill: walks `prompt[from..to]` on the four ranks, one
+/// ladder stop at a time, capturing a checkpoint at every stop the ladder has
+/// a slot for.
+///
+/// `opening` is true when the walk's first forward is the sequence's `Open`
+/// (a cold prompt) and false when the sequence is already open (the gap above
+/// a restored checkpoint). The last forward's answer is returned; a walk of no
+/// tokens returns `None`.
+fn walk_prompt(
+    cluster: &RankCluster,
+    cache: &mut PrefixCache,
+    prompt: &Arc<[u32]>,
+    from: u32,
+    to: u32,
+    opening: bool,
+) -> Result<Option<OpenAnswer>, ServeFailure> {
+    let step = cache.config().prefix_checkpoint_tokens.max(1);
+    let mut position = from;
+    let mut first = opening;
+    let mut answer: Option<OpenAnswer> = None;
+    while position < to {
+        // The next ladder stop after the position, capped at the head's end: a
+        // forward never crosses a stop it could have captured at.
+        let stop = ((position / step) + 1) * step;
+        let end = stop.min(to);
+        let ids: Arc<[u32]> = Arc::from(&prompt[position as usize..end as usize]);
+        let command = if first {
+            RankCommand::Open {
+                prompt: ids,
+                gather: false,
+            }
+        } else {
+            RankCommand::Append { ids, gather: false }
+        };
+        first = false;
+        answer = Some(prefill_command(cluster, command, false)?);
+        position = end;
+        if position.is_multiple_of(step)
+            && let Some(slot) = cache.ladder_slot_for_capture(position)
+        {
+            let captured = capture_checkpoint_on_ranks(cluster, slot)?;
+            cache.ladder_commit(slot, captured);
+        }
+    }
+    Ok(answer)
+}
+
+/// Prefills the prompt on the four ranks: the cache's hit path, the cold path
+/// with its ladder stops, and the pinned tail chunk on both.
+///
+/// **The tail is the identity contract.** With the cache on, the prompt's last
+/// `prefill_tail_tokens` tokens are always one chunk of exactly that width, on
+/// the cold and the cached path alike, so the prompt's last row is computed in
+/// the same forward form either way. With the cache off the prompt is one
+/// `Open` of the whole thing, byte for byte the path before the cache.
+fn open_with_cache(
+    cluster: &RankCluster,
+    cache: &mut Option<PrefixCache>,
+    prompt: &Arc<[u32]>,
+    plan: Option<&RequestCachePlan>,
+    gather: bool,
+) -> Result<OpenAnswer, ServeFailure> {
+    let Some(state) = cache.as_mut() else {
+        return open_on_ranks(cluster, Arc::clone(prompt), gather);
+    };
+    let settings = state.config().clone();
+    let n = prompt.len() as u32;
+    let tail = settings.prefill_tail_tokens.min(n);
+    let head_end = n - tail;
+
+    // The head: [0, head_end), from the cache or cold.
+    let mut answer: Option<OpenAnswer> = None;
+    if head_end > 0 {
+        match plan.and_then(|plan| plan.hit.restore.map(|at| (plan, at))) {
+            Some((plan, restore)) => {
+                let started = Instant::now();
+                // The cheapest open there is: one row, and it is what reserves
+                // the checkpoint sets before the expert tier opens.
+                prefill_command(
+                    cluster,
+                    RankCommand::Open {
+                        prompt: Arc::from(&prompt[..1]),
+                        gather: false,
+                    },
+                    false,
+                )?;
+                for span in &plan.hit.import {
+                    let payload = state.payload(&span.id).ok_or_else(|| {
+                        ServeFailure::request(format!(
+                            "the cache lost block {} before it could be imported",
+                            span.id.hex()
+                        ))
+                    })?;
+                    import_on_ranks(cluster, span.start, span.len, payload)?;
+                }
+                let restored = restore_checkpoint_on_ranks(cluster, restore.slot)?;
+                if restored != restore.position {
+                    return Err(ServeFailure::lost(format!(
+                        "the restore put the sequence at {restored}, the ladder says {}",
+                        restore.position
+                    )));
+                }
+                let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                state.observe_restore(nanos, plan.hit.import.len() as u64);
+                answer = walk_prompt(cluster, state, prompt, restore.position, head_end, false)?;
+            }
+            None => {
+                answer = walk_prompt(cluster, state, prompt, 0, head_end, true)?;
+            }
+        }
+    }
+
+    // The pinned tail: exactly `tail` rows in one chunk.
+    if tail > 0 {
+        answer = Some(if head_end == 0 {
+            prefill_command(
+                cluster,
+                RankCommand::Open {
+                    prompt: Arc::clone(prompt),
+                    gather,
+                },
+                gather,
+            )?
+        } else {
+            prefill_command(
+                cluster,
+                RankCommand::Append {
+                    ids: Arc::from(&prompt[head_end as usize..]),
+                    gather,
+                },
+                gather,
+            )?
+        });
+    }
+    answer.ok_or_else(|| ServeFailure::request("the prompt prefilled no tokens".to_owned()))
+}
+
+/// Banks a finished prompt's blocks and pins its session, before the sequence
+/// closes: the rows are in the arena now and nowhere else.
+///
+/// Only the **bankable** chain goes in — the whole blocks below the pinned tail
+/// ([`crate::cache::PrefixCache::bankable_tokens`]) — and only the blocks the
+/// cache does not already hold are exported.
+fn bank_prompt(
+    cluster: &RankCluster,
+    cache: &mut PrefixCache,
+    plan: &RequestCachePlan,
+) -> Result<(), ServeFailure> {
+    let rank_bytes = Arc::new(cache.rows().per_block.clone());
+    let mut parent = cache.hasher(&plan.salt).root();
+    for span in &plan.hit.chain {
+        if cache.payload(&span.id).is_none() {
+            let payload = park_on_ranks(cluster, span.start, span.len, &rank_bytes)?;
+            if let Err(refusal) = cache.put_block(parent, span, payload) {
+                // The chain cannot be held past here: the budget is full of
+                // pinned blocks, so this block and the rest of the chain go.
+                tracing::warn!(
+                    %refusal,
+                    block = %span.id.hex(),
+                    "the prefix cache refused a block"
+                );
+                break;
+            }
+        }
+        parent = span.id;
+    }
+    if let Some(session) = plan.session.as_deref() {
+        cache.pin_session(session, &plan.hit.chain);
+    }
+    Ok(())
 }
 
 /// Steps one token on all four ranks and returns the tail's answer.
@@ -1565,6 +2593,8 @@ mod tests {
             stop_strings: Vec::new(),
             stream: false,
             priority: 0,
+            session_id: None,
+            cache_key: None,
             sink,
         }
     }
@@ -1734,6 +2764,7 @@ mod tests {
             context_tokens: 64,
             tokenizer: fixture(),
             warmup: None,
+            cache: CacheConfig::default(),
         }));
         inner.set_phase(Phase::Ready);
         let engine = handle(&inner);
@@ -1810,6 +2841,7 @@ mod tests {
             context_tokens: 64,
             tokenizer: fixture(),
             warmup: None,
+            cache: CacheConfig::default(),
         }));
         let engine = LocalEngine {
             inner,

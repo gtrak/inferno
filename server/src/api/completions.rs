@@ -78,6 +78,14 @@ pub struct CompletionRequest {
     /// Number of choices; only 1 is served.
     #[serde(default)]
     pub n: Option<u32>,
+    /// The conversation this prompt continues (extension, as chat's
+    /// `session_id`): the engine keeps its cached blocks pinned between turns.
+    #[serde(default)]
+    pub session_id: Option<Option<String>>,
+    /// The client's cache namespace (extension): salts the block hash, so two
+    /// callers with the same tokens and different keys never share a prefix.
+    #[serde(default)]
+    pub cache_key: Option<Option<String>>,
 }
 
 /// `POST /v1/completions`.
@@ -104,7 +112,7 @@ pub async fn completions(
         .map(|options| options.include_usage)
         .unwrap_or(false);
 
-    let permit = generate::admit(&state)?;
+    let permit = generate::admit(&state, &plan)?;
     if request.stream.unwrap_or(false) {
         let response = stream_response(state, plan, ids, include_usage, permit);
         return Ok(generate::with_request_id(response, request_id));
@@ -123,7 +131,11 @@ pub async fn completions(
             "logprobs": serde_json::Value::Null,
             "finish_reason": collected.finish_reason.as_str(),
         }],
-        "usage": usage_json(plan.prompt_tokens.len(), collected.completion_tokens),
+        "usage": usage_json(
+            plan.prompt_tokens.len(),
+            collected.completion_tokens,
+            collected.cached_tokens,
+        ),
     });
     Ok(generate::with_request_id(
         Json(body).into_response(),
@@ -204,6 +216,8 @@ fn build_plan(
             .unwrap_or_default(),
         stop_token_ids,
         stream: request.stream.unwrap_or(false),
+        session_id: request.session_id.clone().flatten(),
+        cache_key: request.cache_key.clone().flatten(),
     })
 }
 
@@ -219,6 +233,7 @@ fn stream_response(
     let generator = generate::generate(state, plan, permit);
     let events = async_stream::stream! {
         let mut completion_tokens = 0_u32;
+        let mut cached_tokens = 0_u32;
         let mut finish_reason = FinishReason::Stop;
         let mut failed = false;
         for await event in generator {
@@ -233,9 +248,14 @@ fn stream_response(
                     });
                     yield Ok::<_, std::convert::Infallible>(sse_event(&document));
                 }
-                Ok(GenerationEvent::Done { finish_reason: reason, completion_tokens: tokens }) => {
+                Ok(GenerationEvent::Done {
+                    finish_reason: reason,
+                    completion_tokens: tokens,
+                    cached_tokens: cached,
+                }) => {
                     finish_reason = reason;
                     completion_tokens = tokens;
+                    cached_tokens = cached;
                 }
                 Err(error) => {
                     failed = true;
@@ -259,7 +279,7 @@ fn stream_response(
                     "created": ids.created,
                     "model": ids.model,
                     "choices": [],
-                    "usage": usage_json(prompt_tokens, completion_tokens),
+                    "usage": usage_json(prompt_tokens, completion_tokens, cached_tokens),
                 })));
             }
         }

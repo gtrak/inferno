@@ -55,6 +55,7 @@ impl Engine for DelayedEngine {
             let token = EngineToken {
                 id: u32::from(b'A'),
                 flags: TOKEN_FLAG_FIRST | TOKEN_FLAG_FINAL,
+                cached_tokens: 0,
             };
             let _ = sink.send(token).await;
         });
@@ -133,6 +134,11 @@ fn fixture_config() -> Config {
         model_id: "inferno-fixture".to_owned(),
         max_concurrent_requests: 1,
         max_context: 4096,
+        cache_host_bytes: 0,
+        cache_device_bytes: 0,
+        block_tokens: 2048,
+        prefill_tail_tokens: 2048,
+        prefix_checkpoint_tokens: 8192,
         engine: EngineKind::Mock,
         log: LogConfig {
             level: "warn".to_owned(),
@@ -161,6 +167,8 @@ fn fixture_plan() -> GenerationPlan {
         stop_strings: Vec::new(),
         stop_token_ids: Vec::new(),
         stream: false,
+        session_id: None,
+        cache_key: None,
     }
 }
 

@@ -139,6 +139,20 @@ pub struct ChatCompletionRequest {
     /// `false` renders the template's no-thinking prefix.
     #[serde(default)]
     pub enable_thinking: Option<bool>,
+    /// The conversation this request continues (extension): the engine keeps
+    /// the conversation's cached blocks pinned between its turns, and a turn
+    /// that is a prefix of the last one is a hit. Absent is a stateless
+    /// request, which still hits the shared head other requests banked.
+    ///
+    /// Doubly optional so an explicit `"session_id": null` parses as absent
+    /// rather than as a null named by a client that meant to send a string.
+    #[serde(default)]
+    pub session_id: Option<Option<String>>,
+    /// The client's cache namespace (extension): it salts the block hash, so
+    /// two callers whose tokens are identical and whose keys differ never share
+    /// a cached prefix. Absent is the default namespace.
+    #[serde(default)]
+    pub cache_key: Option<Option<String>>,
 }
 
 /// The identifiers every chunk of one completion repeats.
@@ -173,7 +187,7 @@ pub async fn chat_completions(
         .map(|options| options.include_usage)
         .unwrap_or(false);
 
-    let permit = generate::admit(&state)?;
+    let permit = generate::admit(&state, &plan)?;
     if request.stream.unwrap_or(false) {
         let response = stream_response(state, plan, ids, include_usage, permit);
         return Ok(generate::with_request_id(response, request_id));
@@ -222,7 +236,11 @@ pub async fn chat_completions(
             "message": message,
             "finish_reason": finish_reason.as_str(),
         }],
-        "usage": usage_json(plan.prompt_tokens.len(), collected.completion_tokens),
+        "usage": usage_json(
+            plan.prompt_tokens.len(),
+            collected.completion_tokens,
+            collected.cached_tokens,
+        ),
     });
     Ok(generate::with_request_id(
         Json(body).into_response(),
@@ -303,6 +321,8 @@ pub(crate) fn build_plan(
             .unwrap_or_default(),
         stop_token_ids,
         stream: request.stream.unwrap_or(false),
+        session_id: request.session_id.clone().flatten(),
+        cache_key: request.cache_key.clone().flatten(),
     })
 }
 
@@ -349,13 +369,22 @@ fn validate(request: &ChatCompletionRequest) -> Result<(), ApiError> {
 }
 
 /// The `usage` block; `total_tokens` always adds up.
-pub(crate) fn usage_json(prompt_tokens: usize, completion_tokens: u32) -> serde_json::Value {
+///
+/// `cached_tokens` is the prompt tokens the prefix cache served without a
+/// forward: it is a *subset of* `prompt_tokens`, not an addition to them
+/// (`SPEC-production-server` §3), and it is 0 when no cache is configured.
+pub(crate) fn usage_json(
+    prompt_tokens: usize,
+    completion_tokens: u32,
+    cached_tokens: u32,
+) -> serde_json::Value {
     let prompt = prompt_tokens as u64;
     let completion = u64::from(completion_tokens);
     serde_json::json!({
         "prompt_tokens": prompt,
         "completion_tokens": completion,
         "total_tokens": prompt + completion,
+        "cached_tokens": u64::from(cached_tokens.min(prompt_tokens as u32)),
     })
 }
 
@@ -401,6 +430,7 @@ fn stream_response(
         )));
 
         let mut completion_tokens = 0_u32;
+        let mut cached_tokens = 0_u32;
         let mut finish_reason = FinishReason::Stop;
         let mut failed = false;
         for await event in generator {
@@ -412,9 +442,14 @@ fn stream_response(
                         None,
                     )));
                 }
-                Ok(GenerationEvent::Done { finish_reason: reason, completion_tokens: tokens }) => {
+                Ok(GenerationEvent::Done {
+                    finish_reason: reason,
+                    completion_tokens: tokens,
+                    cached_tokens: cached,
+                }) => {
                     finish_reason = reason;
                     completion_tokens = tokens;
+                    cached_tokens = cached;
                 }
                 Err(error) => {
                     // The status line is already on the wire; report in band.
@@ -437,7 +472,7 @@ fn stream_response(
                     "created": ids.created,
                     "model": ids.model,
                     "choices": [],
-                    "usage": usage_json(prompt_tokens, completion_tokens),
+                    "usage": usage_json(prompt_tokens, completion_tokens, cached_tokens),
                 })));
             }
         }
@@ -455,10 +490,16 @@ mod tests {
 
     #[test]
     fn usage_adds_up() {
-        let usage = usage_json(7, 3);
+        let usage = usage_json(7, 3, 0);
         assert_eq!(usage["prompt_tokens"], 7);
         assert_eq!(usage["completion_tokens"], 3);
         assert_eq!(usage["total_tokens"], 10);
+        assert_eq!(usage["cached_tokens"], 0);
+        // A cached prefix is part of the prompt, never over it.
+        let cached = usage_json(7, 3, 5);
+        assert_eq!(cached["cached_tokens"], 5);
+        assert_eq!(cached["total_tokens"], 10);
+        assert_eq!(usage_json(7, 3, 99)["cached_tokens"], 7);
     }
 
     #[test]

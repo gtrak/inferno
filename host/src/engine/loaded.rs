@@ -512,11 +512,7 @@ impl Sequence<'_> {
     /// `state.hyper` from the last forward and puts its KV cursor one row
     /// before the sequence's position. Only the rank that holds the module
     /// acts; the call is a no-op on the others.
-    pub fn seed_draft(
-        &mut self,
-        hidden_row: u32,
-        draft_position: u32,
-    ) -> Result<(), LoadError> {
+    pub fn seed_draft(&mut self, hidden_row: u32, draft_position: u32) -> Result<(), LoadError> {
         check(unsafe {
             inferno_model_sequence_draft_seed_loaded(self.raw, hidden_row, draft_position)
         })?;

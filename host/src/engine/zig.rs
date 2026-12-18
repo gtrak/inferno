@@ -237,6 +237,7 @@ unsafe extern "C" fn route_token(context: *mut c_void, req_id: u64, token_id: u3
     let token = EngineToken {
         id: token_id,
         flags,
+        cached_tokens: 0,
     };
 
     match sink.try_send(token) {

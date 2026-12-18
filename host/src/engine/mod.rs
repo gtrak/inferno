@@ -45,6 +45,10 @@ pub struct EngineToken {
     pub id: u32,
     /// Bit set: see [`TOKEN_FLAG_FINAL`], [`TOKEN_FLAG_ERROR`], [`TOKEN_FLAG_FIRST`].
     pub flags: u32,
+    /// Prompt tokens the prefix cache served for this request: non-zero only
+    /// on the request's **first** token, which is the one the transport reports
+    /// as `usage.cached_tokens`. A cache that is off answers 0.
+    pub cached_tokens: u32,
 }
 
 impl EngineToken {
@@ -61,6 +65,11 @@ impl EngineToken {
     /// True for the first token of the request (the TTFT mark).
     pub fn is_first(&self) -> bool {
         self.flags & TOKEN_FLAG_FIRST != 0
+    }
+
+    /// Prompt tokens the prefix cache served, read off the first token.
+    pub fn cached_tokens(&self) -> u32 {
+        self.cached_tokens
     }
 
     /// The engine error code carried in [`Self::id`] when [`Self::is_error`].
@@ -102,6 +111,13 @@ pub struct GenerateRequest {
     pub stream: bool,
     /// Scheduler priority; `0` is the default.
     pub priority: i32,
+    /// The conversation this request continues (`session_id`): its cached
+    /// blocks stay pinned between the conversation's turns. `None` is a
+    /// stateless request, which may still hit blocks other requests banked.
+    pub session_id: Option<String>,
+    /// The client's own cache namespace (`cache_key`): it salts the block hash,
+    /// so two callers with the same tokens and different keys never share.
+    pub cache_key: Option<String>,
     /// Channel the engine pushes [`EngineToken`]s into.
     pub sink: TokenSink,
 }
@@ -121,6 +137,8 @@ impl GenerateRequest {
             "stop_strings": self.stop_strings,
             "stream": self.stream,
             "priority": self.priority,
+            "session_id": self.session_id,
+            "cache_key": self.cache_key,
         });
         document.to_string()
     }
@@ -141,6 +159,8 @@ impl std::fmt::Debug for GenerateRequest {
             .field("stop_strings", &self.stop_strings.len())
             .field("stream", &self.stream)
             .field("priority", &self.priority)
+            .field("session_id", &self.session_id)
+            .field("cache_key", &self.cache_key)
             .finish_non_exhaustive()
     }
 }
@@ -185,6 +205,15 @@ pub trait Engine: Send + Sync {
     /// ready or has no reason to name.
     fn not_ready_reason(&self) -> Option<String> {
         None
+    }
+
+    /// Refuses a request the prefix cache cannot hold, **before** a permit is
+    /// taken: a session whose prompt's blocks do not fit `cache_host_bytes` is
+    /// a 400 with the budget in the message (`PLAN` §4 gate 5). A stateless
+    /// request pins nothing and is always admitted.
+    fn admit_request(&self, prompt_tokens: u32, session: Option<&str>) -> Result<(), String> {
+        let _ = (prompt_tokens, session);
+        Ok(())
     }
 
     /// Releases the engine. Called once, after the server drained.

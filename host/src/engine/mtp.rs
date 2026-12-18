@@ -241,10 +241,7 @@ pub fn run_mtp_round(
 /// This is the draft half of a prefill: the module is not part of the target's
 /// prefill, so its KV cache starts empty and is filled one position at a time.
 /// The cost is reported with every measurement (`P` draft steps).
-pub fn draft_prefill(
-    sequence: &mut Sequence<'_>,
-    prompt: &[u32],
-) -> Result<Vec<u32>, RoundError> {
+pub fn draft_prefill(sequence: &mut Sequence<'_>, prompt: &[u32]) -> Result<Vec<u32>, RoundError> {
     assert!(!prompt.is_empty(), "a prompt has tokens");
     let mut ids = Vec::with_capacity(prompt.len());
     for (index, token) in prompt.iter().enumerate() {

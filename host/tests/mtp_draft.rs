@@ -49,7 +49,6 @@ use inferno_host::engine::mtp::MTP_K_MAX;
 use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load_with};
 use inferno_host::load::{DenseMode, DeviceSession, LoadedModel, Session};
 
-
 const CONTEXT_TOKENS: u32 = 4_096;
 
 /// The published trace's first sixteen ids: `mtp_verify`'s then-unassisted
@@ -226,12 +225,7 @@ impl RankThread<'_> {
         (gate, failure)
     }
 
-    fn arms(
-        &mut self,
-        gate: &mut RankDraft,
-        prompt: &[u32],
-        counted: usize,
-    ) -> Result<(), String> {
+    fn arms(&mut self, gate: &mut RankDraft, prompt: &[u32], counted: usize) -> Result<(), String> {
         let rank = self.rank;
         let tail = self.tail;
         gate.prompt_len = prompt.len();

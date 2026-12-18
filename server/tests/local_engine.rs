@@ -105,6 +105,8 @@ impl RequestSpec {
                 stop_strings: self.stop_strings,
                 stream: false,
                 priority: 0,
+                session_id: None,
+                cache_key: None,
                 sink,
             },
             receiver,
@@ -195,6 +197,9 @@ fn the_local_engine_serves_the_recorded_greedy_chain_frees_its_slot_and_samples_
             prompt_tokens: PROMPT_A.to_vec(),
             decode_steps: 4,
         }),
+        // The prefix cache is off in these tests: the chains they pin are the
+        // pre-cache prompt path's, byte for byte.
+        cache: inferno_server::cache::CacheConfig::default(),
     })
     .expect("the local engine starts");
 
@@ -496,6 +501,9 @@ fn the_262144_token_plan_loads_and_generates_the_recorded_chain() {
             prompt_tokens: PROMPT_A.to_vec(),
             decode_steps: 4,
         }),
+        // The prefix cache is off in these tests: the chains they pin are the
+        // pre-cache prompt path's, byte for byte.
+        cache: inferno_server::cache::CacheConfig::default(),
     })
     .expect("the local engine starts at the 262,144-token plan");
     assert!(
