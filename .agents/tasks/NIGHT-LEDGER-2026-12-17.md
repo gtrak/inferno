@@ -801,3 +801,33 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   FULL not run yet (only the fast lane gate).
 - Next: prefix cache (P1) + MTP seam (Verify arm + `engine::mtp::run_round` behind
   `INFERNO_MTP_K`) + startup warm-up.
+
+## 06:10 (12-18) — W7-Q8 merged (`845f337`, `96acb0d`+`d70292c`): q8 GEMV L2 prefetch of the next weight + block-scale line — Q8 dense 9.55 → 8.85 ms, decode **19.994 ms/token = 50.02 t/s**
+
+- The in-situ gap in `gemv_q8_rows` was **warp-count-bound DRAM latency** (the eight-lane row
+  fixes warps at n/4: 80-block `out_proj` runs 17.8 warps/SM vs the head shape's 48). One
+  `prefetch.global.L2` pair per unit (next weight line + next block-scale line, two iterations
+  ahead) in `gemv_q8_block` + `gemv_q8_row_acc_f32x` closed it.
+- Shape census (four ranks summed, the layer split is serial per token): GDN `in_proj_qkv`
+  10,240×2,560 (grid 320, 36 launches, 72.9 µs, 85 % of the 474.3 GB/s ceiling), `out_proj`
+  2,560×6,144 (grid 80, 52.1 µs, 72 %), `in_proj_z` 6,144×2,560 (grid 192, 45.1 µs, 83 %).
+  Fit: 463 GB/s streaming + ~5.7 µs fixed per launch (2.0–2.7 µs of it the audit's event pair).
+- Instrument lesson: the isolated bench over-credits (`__ldcs` read −9.6..−13 % at 498 GB/s,
+  above the ceiling probe, and was flat in situ) because it cycles four copies with no flush;
+  with a 256 MB flush + the audit's event bracket it reproduces in situ within 5 %. `__ldcs`,
+  unroll-2, register double-buffer, prefetch 3–4 ahead, lane-0-only prefetch, prefetch+L1 are
+  flat or worse there.
+- Result (paired, whole-box lock): `gemv_q8_rows` family 6.1223 → **5.6320 ms** (−0.490, −8.0 %;
+  out_proj −13.8 %, in_proj_qkv −5.9 %, in_proj_z −4.7 %); all Q8-dense 9.5514 → **8.8450 ms**
+  (−0.706) ≈ 101 % of the read-ceiling probe. Decode burst 1,320.744 → 1,279.264 ms =
+  20.636 → **19.988 ms/token** (48.44 → 50.03 t/s), three paired pairs −0.692.
+- Gates: digest `0fbd2d6b82aea526` ×2 (0 of 248,320 logits differ), 64-step decode ids
+  identical, `test-gemm-gemv` word-digest test green, lane-gate fast passed. Merged into main
+  after SRV-1; re-gated: digest ×2, clean combined decode arm **1,279.580 ms = 19.994 ms/token =
+  50.02 t/s** (p10 1,278.325 / p90 1,285.207, load 1.95→3.01). Campaign: 32.503 → 19.994
+  ms/token (−38.5 %), 30.77 → 50.02 t/s (+62.6 %).
+- Next (lane's recommendation): stage the f32 activation row in shared memory for
+  `gemv_q8_pair_f32x` / `gemv_q8_rows_f32x` (still 252/313 GB/s; priced ~0.4–0.5 ms).
+- In flight: MTP-2 step 2 committed (`8c4028a` — draft state as its own plan term); W7-ROW
+  second commit `8899bc0` (qsplit rows form + one-launch hyper mix over the k+ rows) and running
+  its layer-cost arms.
