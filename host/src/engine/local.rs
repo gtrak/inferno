@@ -1208,9 +1208,16 @@ struct OpenRank<'m> {
     /// The logits row, when the request samples: sized from the prompt's own
     /// row, which is the model's vocabulary, so no second source for it.
     row: Vec<f32>,
-    /// The ladder's checkpoint handles, one per reserved shadow set.
-    checkpoints: Vec<Option<Checkpoint>>,
 }
+
+/// The ladder's checkpoint handles, one per reserved shadow set.
+///
+/// **They outlive the sequence that captured them** — that is the whole point
+/// of a block checkpoint (a hit restores the previous request's state into a
+/// new sequence) — so they are this worker's, not an open sequence's: a `Close`
+/// must not drop them, and the first version of this did, which showed up as
+/// "ladder slot 0 holds no checkpoint" on the hit path and nowhere before it.
+type Ladder = Vec<Option<Checkpoint>>;
 
 /// One rank's worker thread: it owns that rank's model and answers every
 /// command with exactly one reply.
@@ -1227,11 +1234,12 @@ fn rank_main(
 ) {
     let RankModel(pointer) = model;
     let mut open: Option<OpenRank<'_>> = None;
+    let mut ladder: Ladder = Vec::new();
     while let Ok(command) = commands.recv() {
         if matches!(command, RankCommand::Shutdown) {
             return;
         }
-        let reply = answer_command(pointer, &mut open, rank, tail, command);
+        let reply = answer_command(pointer, &mut open, &mut ladder, rank, tail, command);
         if replies.send(reply).is_err() {
             return;
         }
@@ -1257,6 +1265,7 @@ fn model_of<'m>(pointer: *mut LoadedModel) -> &'m mut LoadedModel {
 fn answer_command(
     pointer: *mut LoadedModel,
     open: &mut Option<OpenRank<'_>>,
+    ladder: &mut Ladder,
     rank: u32,
     tail: bool,
     command: RankCommand,
@@ -1284,11 +1293,7 @@ fn answer_command(
                         sequence.open_report(),
                         Some(sequence.prompt_logits()),
                     );
-                    *open = Some(OpenRank {
-                        sequence,
-                        row,
-                        checkpoints: Vec::new(),
-                    });
+                    *open = Some(OpenRank { sequence, row });
                     reply
                 }
                 Err(error) => RankReply::Failed {
@@ -1406,17 +1411,13 @@ fn answer_command(
                     message: "a checkpoint capture arrived with no sequence open".to_owned(),
                 };
             };
-            let OpenRank {
-                sequence,
-                checkpoints,
-                ..
-            } = state;
-            while checkpoints.len() <= slot {
-                checkpoints.push(None);
+            let sequence = &mut state.sequence;
+            while ladder.len() <= slot {
+                ladder.push(None);
             }
             // Releasing first returns the set to the model's reserve, which is
             // what lets this capture take one: a capture never allocates.
-            checkpoints[slot] = None;
+            ladder[slot] = None;
             let handle = match sequence.checkpoint() {
                 Ok(handle) => handle,
                 Err(error) => {
@@ -1428,7 +1429,7 @@ fn answer_command(
             };
             match sequence.capture_checkpoint(&handle) {
                 Ok(report) => {
-                    checkpoints[slot] = Some(handle);
+                    ladder[slot] = Some(handle);
                     RankReply::Captured {
                         rank,
                         position: report.position,
@@ -1448,12 +1449,8 @@ fn answer_command(
                     message: "a checkpoint restore arrived with no sequence open".to_owned(),
                 };
             };
-            let OpenRank {
-                sequence,
-                checkpoints,
-                ..
-            } = state;
-            let Some(handle) = checkpoints.get(slot).and_then(Option::as_ref) else {
+            let sequence = &mut state.sequence;
+            let Some(handle) = ladder.get(slot).and_then(Option::as_ref) else {
                 return RankReply::Failed {
                     rank,
                     message: format!("ladder slot {slot} holds no checkpoint"),
