@@ -29,14 +29,18 @@
 //! `INFERNO_SHARD_LOAD=1` and `INFERNO_MODEL_DIR`, and it needs
 //! `INFERNO_MTP_K=k` (1..=4) so the core runs the `k + 1`-row forward in the
 //! decode form. `INFERNO_MTP_VERIFY_STEPS` sets how many ids the control walks
-//! (default 48).
+//! (default 48). `INFERNO_MTP_VERIFY_DIGEST=0` turns the rollback digests off
+//! for the arm that quotes walls: a digest copies ~30 MB a rank to the host per
+//! position and churns the expert pool, so the rollback gate (the default) and
+//! the wall arm are two runs of this one gate.
 //!
 //! Run it alone, with the box to itself:
 //! `INFERNO_SHARD_LOAD=1 INFERNO_MTP_K=3 INFERNO_MODEL_DIR=... \
 //!  cargo test --release --test mtp_verify -- --nocapture`
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use inferno_host::engine::mtp::{RoundOutcome, run_round};
 use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load_with};
@@ -77,6 +81,17 @@ fn draft_depth() -> Option<usize> {
     }
 }
 
+/// Whether the rollback gate's state digests run. They copy ~30 MB a rank to
+/// the host per position and cost the *walls* the pool's residency, so the wall
+/// arm turns them off (`INFERNO_MTP_VERIFY_DIGEST=0`); the rollback gate is the
+/// default and needs them.
+fn digests_enabled() -> bool {
+    !matches!(
+        std::env::var("INFERNO_MTP_VERIFY_DIGEST").as_deref(),
+        Ok("0")
+    )
+}
+
 fn control_steps() -> usize {
     std::env::var("INFERNO_MTP_VERIFY_STEPS")
         .ok()
@@ -110,6 +125,8 @@ struct RankGate {
     /// Teacher-forced rounds: their emitted ids concatenated and their walls.
     forced_ids: Vec<u32>,
     forced_verify_ns: Vec<u64>,
+    /// Every round's whole host wall, verify plus any refill.
+    round_ns: Vec<u64>,
     /// The one-wrong-draft rounds: emitted ids, verify walls and refill walls.
     wrong_ids: Vec<u32>,
     wrong_verify_ns: Vec<u64>,
@@ -134,40 +151,80 @@ impl RankGate {
 struct RankThread<'a> {
     model: &'a mut LoadedModel,
     rank: u32,
+    /// True when this rank owns `lm_head`: its `step` report carries the id the
+    /// next step appends. Every other rank reports 0, so the control arm's id
+    /// chain is the tail's and the peers are *told* it - the wiring the decode
+    /// scenario uses.
+    tail: bool,
+    /// The tail's outgoing id channel to every peer.
+    outboxes: Vec<Sender<u32>>,
+    /// This rank's own incoming id channel.
+    inbox: Receiver<u32>,
 }
 
 // SAFETY: see `RankThread`. The wrapper is consumed by value, so the closure
 // captures the wrapper rather than the `!Send` field inside it.
 unsafe impl Send for RankThread<'_> {}
 
+/// How long a peer waits for the tail's id before refusing: the core's own
+/// stage rendezvous refuses a peer at 30 s, so a live burst never reaches this.
+const ID_WAIT: Duration = Duration::from_secs(120);
+
+/// The next id the tail broadcast, or a refusal naming the dead peer.
+fn recv_id(inbox: &Receiver<u32>, rank: u32) -> Result<u32, String> {
+    inbox
+        .recv_timeout(ID_WAIT)
+        .map_err(|_| format!("rank {rank}: the tail broadcast no id"))
+}
+
 impl RankThread<'_> {
-    /// Runs the three arms on this rank.
-    fn gate(self, k: usize, wanted: usize) -> Result<RankGate, String> {
-        let rank = self.rank;
-        let prompt: Vec<u32> = PROMPT_IDS.to_vec();
-        // ---- arm 1: the control, unassisted --------------------------------
+    /// Runs the three arms and reports the failure beside the measurements: a
+    /// gate that fails still has a wall to quote.
+    fn gate(mut self, k: usize, wanted: usize) -> (RankGate, Option<String>) {
         let mut gate = RankGate {
-            rank,
+            rank: self.rank,
             control_ids: Vec::new(),
             control_digests: Vec::new(),
             step_ns: Vec::new(),
             forced_ids: Vec::new(),
             forced_verify_ns: Vec::new(),
+            round_ns: Vec::new(),
             wrong_ids: Vec::new(),
             wrong_verify_ns: Vec::new(),
             wrong_refill_ns: Vec::new(),
         };
+        let failure = self.arms(&mut gate, k, wanted).err();
+        (gate, failure)
+    }
+
+    /// The three arms themselves, filling `gate` as they go.
+    fn arms(&mut self, gate: &mut RankGate, k: usize, wanted: usize) -> Result<(), String> {
+        let rank = self.rank;
+        let tail = self.tail;
+        let digests = digests_enabled();
+        let prompt: Vec<u32> = PROMPT_IDS.to_vec();
+        // ---- arm 1: the control, unassisted --------------------------------
         {
+            let inbox = &self.inbox;
             let mut sequence = self
                 .model
                 .sequence(&prompt)
                 .map_err(|error| format!("rank {rank}: the control prefill failed: {error}"))?;
             let mut pending = sequence.open_report().next_token;
+            if tail {
+                for outbox in &self.outboxes {
+                    let _ = outbox.send(pending);
+                }
+            } else {
+                pending = recv_id(inbox, rank)?;
+            }
             gate.control_ids.push(pending);
-            let digest = sequence
-                .state_digest()
-                .map_err(|error| format!("rank {rank}: the control digest failed: {error}"))?;
-            gate.control_digests.push((sequence.position(), digest));
+            if digests {
+                let digest = sequence
+                    .state_digest()
+                    .map_err(|error| format!("rank {rank}: the control digest failed: {error}"))?;
+                gate.control_digests.push((sequence.position(), digest));
+            }
             while gate.control_ids.len() <= wanted {
                 let report = sequence
                     .step(pending)
@@ -179,26 +236,37 @@ impl RankThread<'_> {
                     ));
                 }
                 gate.step_ns.push(report.elapsed_ns);
-                pending = report.next_token;
+                if tail {
+                    pending = report.next_token;
+                    for outbox in &self.outboxes {
+                        let _ = outbox.send(pending);
+                    }
+                } else {
+                    pending = recv_id(inbox, rank)?;
+                }
                 gate.control_ids.push(pending);
-                let digest = sequence
-                    .state_digest()
-                    .map_err(|error| format!("rank {rank}: a control digest failed: {error}"))?;
-                gate.control_digests.push((sequence.position(), digest));
+                if digests {
+                    let digest = sequence.state_digest().map_err(|error| {
+                        format!("rank {rank}: a control digest failed: {error}")
+                    })?;
+                    gate.control_digests.push((sequence.position(), digest));
+                }
             }
         }
         // The prompt's own position is where the control started.
-        let base = gate
-            .control_digests
-            .first()
-            .map(|(at, _)| *at)
-            .ok_or_else(|| format!("rank {rank}: the control recorded no position"))?
-            as usize;
-        assert_eq!(
-            base,
-            prompt.len(),
-            "the prompt is the position the control starts at"
-        );
+        if digests {
+            let base = gate
+                .control_digests
+                .first()
+                .map(|(at, _)| *at)
+                .ok_or_else(|| format!("rank {rank}: the control recorded no position"))?
+                as usize;
+            assert_eq!(
+                base,
+                prompt.len(),
+                "the prompt is the position the control starts at"
+            );
+        }
         // ---- arm 2 and arm 3: the rounds ----------------------------------
         for wrong in [false, true] {
             let label = if wrong {
@@ -210,13 +278,19 @@ impl RankThread<'_> {
                 .model
                 .sequence(&prompt)
                 .map_err(|error| format!("rank {rank}: the {label} prefill failed: {error}"))?;
-            let mut pending = sequence.open_report().next_token;
-            if pending != gate.control_ids[0] {
-                return Err(format!(
-                    "rank {rank}: the {label} prefill argmaxed to {pending}, the control to {}",
-                    gate.control_ids[0]
-                ));
+            // Only the tail's prefill report carries the model's argmax; the
+            // interior ranks report 0, so the check is the tail's and every
+            // rank's first pending id is the control's.
+            if tail {
+                let first = sequence.open_report().next_token;
+                if first != gate.control_ids[0] {
+                    return Err(format!(
+                        "rank {rank}: the {label} prefill argmaxed to {first}, the control to {}",
+                        gate.control_ids[0]
+                    ));
+                }
             }
+            let mut pending = gate.control_ids[0];
             // Emitted ids the assisted stream has produced, which is the
             // control's index they must match.
             let mut emitted = 0usize;
@@ -232,8 +306,15 @@ impl RankThread<'_> {
                     }
                     drafts[k - 1] = bogus;
                 }
+                let round_started = Instant::now();
                 let outcome: RoundOutcome = run_round(&mut sequence, pending, &drafts)
                     .map_err(|error| format!("rank {rank}: a {label} round failed: {error}"))?;
+                let round_ns =
+                    u64::try_from(round_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                gate.round_ns.push(round_ns);
+                if !wrong {
+                    gate.forced_verify_ns.push(outcome.verify_ns);
+                }
                 if wrong {
                     if outcome.rejected != 1 {
                         return Err(format!(
@@ -243,15 +324,12 @@ impl RankThread<'_> {
                     }
                     gate.wrong_verify_ns.push(outcome.verify_ns);
                     gate.wrong_refill_ns.push(outcome.refill_ns);
-                } else {
-                    if outcome.rejected != 0 {
-                        return Err(format!(
-                            "rank {rank}: a teacher-forced round rejected {} rows: a draft that \
-                             was the control's own id did not stand",
-                            outcome.rejected
-                        ));
-                    }
-                    gate.forced_verify_ns.push(outcome.verify_ns);
+                } else if outcome.rejected != 0 {
+                    return Err(format!(
+                        "rank {rank}: a teacher-forced round rejected {} rows: a draft that was \
+                         the control's own id did not stand",
+                        outcome.rejected
+                    ));
                 }
                 // The emitted stream must be the control's own ids.
                 let expected = &gate.control_ids[emitted + 1..emitted + 1 + outcome.emitted.len()];
@@ -265,6 +343,16 @@ impl RankThread<'_> {
                 // The state after the round must be the control's state at the
                 // position the round left the sequence at.
                 let position = sequence.position();
+                if !digests {
+                    if wrong {
+                        gate.wrong_ids.extend_from_slice(&outcome.emitted);
+                    } else {
+                        gate.forced_ids.extend_from_slice(&outcome.emitted);
+                    }
+                    pending = *outcome.emitted.last().expect("a round emits an id");
+                    emitted += outcome.emitted.len();
+                    continue;
+                }
                 let digest = sequence
                     .state_digest()
                     .map_err(|error| format!("rank {rank}: a {label} digest failed: {error}"))?;
@@ -296,7 +384,7 @@ impl RankThread<'_> {
                 emitted += outcome.emitted.len();
             }
         }
-        Ok(gate)
+        Ok(())
     }
 }
 
@@ -305,18 +393,35 @@ fn gate_on_ranks(
     models: &mut [LoadedModel],
     k: usize,
     wanted: usize,
-) -> Vec<Result<RankGate, String>> {
+) -> Vec<(RankGate, Option<String>)> {
     assert_eq!(4, models.len());
     assert!((1..=4).contains(&k));
 
+    let tail = models.len() - 1;
+    let mut pipes: Vec<(Sender<u32>, Option<Receiver<u32>>)> = (0..models.len())
+        .map(|_| {
+            let (sender, receiver) = channel::<u32>();
+            (sender, Some(receiver))
+        })
+        .collect();
     std::thread::scope(|scope| {
         let handles: Vec<_> = models
             .iter_mut()
             .enumerate()
             .map(|(rank, model)| {
+                let outboxes: Vec<Sender<u32>> = pipes
+                    .iter()
+                    .enumerate()
+                    .filter(|(peer, _)| *peer != rank)
+                    .map(|(_, (sender, _))| sender.clone())
+                    .collect();
+                let inbox = pipes[rank].1.take().expect("one receiver per rank");
                 let lent = RankThread {
                     model,
                     rank: rank as u32,
+                    tail: rank == tail,
+                    outboxes,
+                    inbox,
                 };
                 scope.spawn(move || lent.gate(k, wanted))
             })
@@ -381,11 +486,11 @@ fn a_k_plus_one_row_verify_emits_the_unassisted_ids_and_rolls_back_exactly() {
     );
     let mut failures: Vec<String> = Vec::new();
     let mut ran: Vec<RankGate> = Vec::new();
-    for gate in gates {
-        match gate {
-            Ok(gate) => ran.push(gate),
-            Err(message) => failures.push(message),
+    for (gate, failure) in gates {
+        if let Some(message) = failure {
+            failures.push(format!("rank {}: {message}", gate.rank));
         }
+        ran.push(gate);
     }
     // The four ranks walk one model; the ids must be the same four times.
     if let Some(first) = ran.first() {
@@ -402,26 +507,46 @@ fn a_k_plus_one_row_verify_emits_the_unassisted_ids_and_rolls_back_exactly() {
         }
     }
     for gate in &ran {
-        let step = median_ns(&gate.step_ns) / 1e6;
-        let forced = median_ns(&gate.forced_verify_ns) / 1e6;
-        let wrong = median_ns(&gate.wrong_verify_ns) / 1e6;
-        let refill = median_ns(&gate.wrong_refill_ns) / 1e6;
+        let ms = |samples: &[u64]| match samples.is_empty() {
+            true => "n/a".to_owned(),
+            false => format!("{:.3}", median_ns(samples) / 1e6),
+        };
         eprintln!(
-            "rank {}: {:.3} ms/step unassisted; verify {} rows {:.3} ms (delta {:+.3} ms over \
-             the step, {:+.3} ms against {} single steps); wrong-draft verify {:.3} ms + refill \
-             {:.3} ms; digests: {} control positions, {} rounds matched",
+            "rank {}: step {} ms unassisted; verify {} rows {} ms; wrong-draft verify {} ms + \
+             refill {} ms; digests {} control positions, {} round(s) checked; ids {id_preview:?}",
             gate.rank,
-            step,
+            ms(&gate.step_ns),
             k + 1,
-            forced,
-            forced - step,
-            forced - step * (k + 1) as f64,
-            k + 1,
-            wrong,
-            refill,
+            ms(&gate.forced_verify_ns),
+            ms(&gate.wrong_verify_ns),
+            ms(&gate.wrong_refill_ns),
             gate.control_digests.len(),
             gate.forced_verify_ns.len() + gate.wrong_verify_ns.len(),
+            id_preview = &gate.control_ids[..9.min(gate.control_ids.len())],
         );
+        if !gate.round_ns.is_empty() {
+            eprintln!(
+                "rank {}: a round's whole wall {} ms (verify + refill)",
+                gate.rank,
+                ms(&gate.round_ns),
+            );
+        }
+        if let (Some(step), Some(verify)) = (
+            gate.step_ns.first().copied(),
+            gate.forced_verify_ns.first().copied(),
+        ) {
+            let step = step as f64 / 1e6;
+            let verify = verify as f64 / 1e6;
+            eprintln!(
+                "rank {}: first round's {} rows took {verify:.3} ms against {step:.3} ms for \
+                 one step: delta {:+.3} ms over the step, {:+.3} ms against {} steps",
+                gate.rank,
+                k + 1,
+                verify - step,
+                verify - step * (k + 1) as f64,
+                k + 1,
+            );
+        }
     }
     if !failures.is_empty() {
         for failure in &failures {

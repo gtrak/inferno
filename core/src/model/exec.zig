@@ -6559,14 +6559,21 @@ pub const Model = struct {
             );
             const hidden_bytes: u64 = @as(u64, hidden) * @sizeOf(f32);
             if (self.decodeForm(rows)) {
+                // The tile's own destination rows: `denseF32RowRows` addresses
+                // row `r` of what it is handed, so the chunk offset is a view.
+                const rows_out = state_module.view(
+                    &self.state.moe_shared_out,
+                    @as(u64, start) * hidden_bytes,
+                    @as(u64, rows) * hidden_bytes,
+                );
                 try self.denseF32RowRows(
                     &self.state.moe_shared_act,
                     down,
-                    &self.state.moe_shared_out,
+                    &rows_out,
                     rows,
                     1.0,
                     hidden,
-                    start * hidden,
+                    0,
                 );
                 start += rows;
                 continue;
@@ -7464,7 +7471,7 @@ pub const Model = struct {
         // the refused W4A4 block-scaled MMA when a flag asks for the A/B arm.
         // Selected here and **asserted** below, so a forward cannot run a family
         // its shape does not name.
-        const path = try routedPrefillPath(tokens);
+        const path = try self.routedPrefillPath(tokens);
         // The two block-scheduled MMA paths carry a per-layer tile map; the int8
         // GEMM is driven one expert at a time by the batch loop below, so it
         // needs no schedule and no grouped row space.
@@ -7489,7 +7496,7 @@ pub const Model = struct {
             // the flag it asserts is the one that would have *taken* the branch
             // away, not the one that selects it.
             assert(schedule.len == 0);
-            assert(tokens == 1 or !dequantPrefillEnabled());
+            assert(self.decodeForm(tokens) or !dequantPrefillEnabled());
             assert(tokens > 0);
         }
         // One `Q8_1` plane per layer serves every expert: the GEMM gathers its
@@ -7847,15 +7854,26 @@ pub const Model = struct {
 
     /// Which arithmetic the routed experts run at this shape.
     ///
-    /// **A single token is decode and never takes a prefill GEMM**: its
-    /// row-batched GEMV is the right kernel for `M = 1` and is untouched here.
+    /// **The decode form never takes a prefill GEMM**: its row-batched GEMV
+    /// (`gemv_nvfp4_f32_split_rows`, one row of the batch per selected expert's
+    /// token) is the right kernel at one token and at the `k + 1` rows of a
+    /// verify, where the prefill MMA would quantise four activation rows to fp4
+    /// and read every weight tile through the tensor pipe for them. The two
+    /// forms are the same `gemv_nvfp4_f32_block` arithmetic per row - the
+    /// grouped decode launch is documented bit-identical to the single-row
+    /// launch, and the batched rows form to the launches it replaces - so the
+    /// verify's products are the single-token products.
     /// A chunk takes the **dequantise-into-shared HMMA** (`groupedBatchProducts`
     /// -> `launchGroupedDequantHmma`), and the refused W4A4 block-scaled MMA is
     /// reachable only through `INFERNO_GROUPED_PREFILL=1`, which is I-119's A/B
     /// arm rather than a deployment mode.
-    fn routedPrefillPath(tokens: u32) error{ExpertMmaUnavailable}!RoutedPrefillPath {
+    fn routedPrefillPath(
+        self: *const Model,
+        tokens: u32,
+    ) error{ExpertMmaUnavailable}!RoutedPrefillPath {
         assert(tokens > 0);
-        if (tokens == 1) {
+        assert(self.mtp_rows_max >= 1);
+        if (tokens == 1 or self.decodeForm(tokens)) {
             return .gemv;
         } else {
             assert(tokens > 1);

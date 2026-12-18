@@ -7401,8 +7401,11 @@ pub const Model = struct {
         // from the previous forward must never answer for this one.
         self.exec_model.head_pair = null;
         defer self.exec_model.head_pair = null;
+        // Cleared at the start and **not** on the way out: the count and
+        // `head_rows` are this forward's answer, which `verifySequence` reads
+        // after `runForwardIds` returns. A forward whose head is neither banded
+        // nor whole leaves the count at zero, so a stale one can never answer.
         self.exec_model.head_row_count = 0;
-        defer self.exec_model.head_row_count = 0;
         self.exec_model.layer_finite = 0;
         // Per-forward counters: the provider's are cumulative over its
         // lifetime, and a report is one forward (a chunked prefill sums the
@@ -8099,6 +8102,14 @@ pub const Model = struct {
             releaseSequenceSlot(slot_index);
         }
         try self.resetState();
+        // A speculative deployment's restore point is state this deployment
+        // holds: reserved before the prompt's forward opens the expert tier,
+        // which sizes its pool to every byte left beside the arena.
+        if (self.exec_model.mtp_rows_max > 1) {
+            try self.reserveSequenceSnapshot(slot);
+        } else {
+            assert(self.exec_model.mtp_rows_max == 1);
+        }
         var timer = std.time.Timer.start() catch return BindError.Driver;
         const chunk_max: usize = self.exec_model.chunk_tokens;
         var done: usize = 0;
@@ -8342,6 +8353,31 @@ pub const Model = struct {
             .pending = 0,
             .epoch = @max(slot.generation, 1),
         };
+    }
+
+    /// Allocates the open sequence's restore-point shadows, once, **before** the
+    /// first forward opens the expert tier.
+    ///
+    /// The tier sizes its pool to the free VRAM beside the arena (`cuMemGetInfo`
+    /// at open), so a restore point whose shadows are allocated at capture time
+    /// finds the card full - the measured failure is `driver_out_of_memory` on
+    /// the first `capture` and `driver allocation failed` on the driver's own
+    /// stack. A speculative deployment takes the room up front, and the pool
+    /// then asks for the slabs that are actually left: the price is ~14 slabs
+    /// a rank at 4,096 (2,768,896 B each against a ~40 MB shadow set), paid
+    /// only when `INFERNO_MTP_K` is set.
+    fn reserveSequenceSnapshot(self: *Model, slot: *SequenceSlot) !void {
+        assert(slot.model == self);
+        assert(self.sequence_open);
+        assert(self.seq_snapshot == null);
+
+        var view = self.snapshotView(slot);
+        const point = snapshot.Snapshot.init(
+            std.heap.page_allocator,
+            &view,
+        ) catch |err| return snapshotError(err);
+        self.seq_snapshot = point;
+        assert(self.seq_snapshot != null);
     }
 
     /// Captures the open sequence's restore point: the Gated DeltaNet
