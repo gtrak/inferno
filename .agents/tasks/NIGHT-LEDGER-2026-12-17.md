@@ -1045,3 +1045,32 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
 - Cleaned slot-18's caches before dispatch (disk 67 GB free / 93 %). Not dispatched yet: SRV-6
   (MTP in the server) — after MTP-3's adaptive-k API lands; W4-A long-context default still
   awaits the operator's call.
+
+## 16:25 (12-18) — W9 wave landing on main: W9-ROWBOUND (`1d3ccd3`), W9-SUFFIX (`bde49cf`), SRV-5 (`dfef00a`) merged; MTP-3 + W9-ROW still running
+
+- **W9-ROWBOUND merged (`1d3ccd3`)**: `mtp_k_max` 4 → 8 (verify rows 5 → 9) in exec.zig/placement.zig,
+  host `MTP_K_MAX = 8`; the three band-shared q8 GEMVs use `acc[9]` in registers (61-62 regs, 0
+  spills, 0 smem), `moe_dense_f32_gemm_row_rows` walks 5-row batches inside the kernel
+  (37,280 B smem, static_assert ≤ 51,200 — a 9-row tile would have broken rule 37); bit-identity
+  tests at 6/9 rows. k=8 verify gate green; walls 2..9 rows 26.81/32.98/37.57/43.96/51.45/58.15/
+  64.39/72.50 ms (marginal 5.72 over 2→5, 7.14 over 5→9 — the hyper rows kernel's 4-row tile loop
+  does 2 passes at 6-8, 3 at 9).
+- **W9-SUFFIX merged (`bde49cf`)**: suffix/n-gram drafter in Rust (`engine/suffix.rs`,
+  `engine/drafter.rs` portfolio suffix→MTP→plain over the unchanged `run_round`), default off
+  (`INFERNO_SUFFIX_DRAFT`). Structured tool-calling prompt (1,617 tokens): **k=4 → 3.82 ids/round,
+  81.4 % accept, 1.17–1.44× tok/s** (34.8–35.7 vs 24.9–29.8); prompt A cycle 2.1–3.2× (α̂ 1.0);
+  prompt B neutral. Offline k=8: 64.7 % accept / 5.05 ids per round; modelled k=8 ≈ plain today
+  (its measurement regime's marginal row was 19.6 ms cold vs the warm gate 5.45). Targets not
+  met; k=8 verification is now possible on main thanks to W9-ROWBOUND.
+- **SRV-5 merged (`dfef00a`)**: P1 prefix-cache Rust half — `host/src/cache/` (5 files, 2,111
+  lines: chained 128-bit block id, block-hash radix, parked store + LRU + admission, session
+  pinning, PrefixCache plan/hit/evict), `LocalEngine` cache wiring (rank protocol Append/Park/
+  Import/CaptureCheckpoint/RestoreCheckpoint/Shape; cold path ladder + pinned tail; hit path
+  Open(1) → import → restore → Append), server `session_id`/`cache_key`/`usage.cached_tokens`/
+  five config keys/400 with budget; gates: `prefix_cache_identity.rs`, `prefix_cache_engine.rs`,
+  `prefix_cache_ttft.rs`. **TTFT arm: 50k prompt cold 45,716 ms → hit 8,403 ms (5.44×),
+  cached_tokens 40,960** (absolute figures low because a 65,536 plan derives a 1,024-token chunk
+  ~1,100 t/s, not 6,000). Default path unchanged; abi_conformance 10, host lib 179, server
+  suites green; merged + `cargo test -p inferno-server` green.
+- Still running: **MTP-3** (slot-20, sweep2 on the step-0 `sample=false` edit) and **W9-ROW**
+  (slot-19, `42eba9d` committed, queued on the lock).
