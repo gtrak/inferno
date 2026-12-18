@@ -14272,6 +14272,32 @@ pub const Model = struct {
                         shape,
                         tokens,
                     );
+                } else if (tokens > 1 and tokens <= gemv.shared_tokens_max and
+                    self.decodeForm(tokens) and inject_record == null)
+                {
+                    // **A `k + 1`-row verify's projections, the weight read
+                    // once.** The row-batched kernel puts the row on
+                    // `blockIdx.y`, so every row reads the whole weight again:
+                    // the GDN block's three q8 projections (`in_proj_qkv`,
+                    // `in_proj_z`, `out_proj`) are 154 MB a layer on rank 0 and
+                    // measured 3.23 ms at four rows against 1.55 at one.
+                    // `gemv_q8_rows_shared` stages the weight row once for the
+                    // rows the verify has (`gemv_shared_tokens_max`), and a
+                    // written row is the row-batched kernel's word. One row -
+                    // the decode step - and every prefill window keep the
+                    // launches they shipped.
+                    try gemv.launchGemvQ8RowsShared(
+                        &self.gemv_kernels,
+                        &self.ple.stream,
+                        &matrix.codes,
+                        &matrix.scales,
+                        x,
+                        destination,
+                        row_width,
+                        0,
+                        shape,
+                        tokens,
+                    );
                 } else if (tokens >= gemv.tile_tokens) {
                     assert(tokens >= gemv.tile_tokens);
                     assert(inject_record == null);

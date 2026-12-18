@@ -441,6 +441,9 @@ pub const Kernels = struct {
     /// `gemv_q8_rows_shared_f32`: the head's band shared across the verify's
     /// rows, an accumulator a row.
     q8_rows_shared_f32: kernel.Function,
+    /// `gemv_q8_rows_shared`: the same form into BF16 activation rows - the
+    /// GDN projections at a `k + 1`-row verify.
+    q8_rows_shared: kernel.Function,
     q8_rows_f32x: kernel.Function,
     q8_qsplit_f32x: kernel.Function,
     /// The row-batched form of `q8_qsplit_f32x`: the interleaved `q_proj` over
@@ -521,6 +524,7 @@ pub const Kernels = struct {
             .q8_rows_tiled = try module.function("gemv_q8_rows_tiled"),
             .q8_rows_tiled_f32 = try module.function("gemv_q8_rows_tiled_f32"),
             .q8_rows_shared_f32 = try module.function("gemv_q8_rows_shared_f32"),
+            .q8_rows_shared = try module.function("gemv_q8_rows_shared"),
             .q8_rows_f32x = try module.function("gemv_q8_rows_f32x"),
             .q8_qsplit_f32x = try module.function("gemv_q8_qsplit_f32x"),
             .q8_qsplit_f32x_rows = try module.function("gemv_q8_qsplit_f32x_rows"),
@@ -2516,6 +2520,63 @@ pub fn launchGemvQ8RowsSharedF32(
     assert(parameters.len == 9);
 
     try kernels.q8_rows_shared_f32.launch(
+        .{ 1, gridRows(shape.n, rows_per_block), 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_q8_rows_shared`: the BF16-activation product over `rows`
+/// BF16 activation rows with the weight read once, one accumulator a row -
+/// the `k + 1`-row verify form of `launchGemvQ8Rows`.
+///
+/// `rows` is the decode form's 2..5; one row (the decode step) and a prefill
+/// window keep the row-batched and token-tiled launches beside it. A written
+/// row is the row-batched kernel's word (`the shared-band bf16 rows gemv is
+/// bit-identical to one launch per row`).
+pub fn launchGemvQ8RowsShared(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    assert(rows > 0 and rows <= shared_tokens_max);
+    checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
+    assert(y_row_stride >= y_first + shape.n);
+    assert(y.pointer % vector_alignment == 0);
+    assert(y.bytes >= q8OutElements(rows, y_row_stride, y_first, shape.n) * bf16_bytes);
+
+    var weight_arg = weight.pointer;
+    var scale_arg = block_scale.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var first_arg: c_int = @intCast(y_first);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+    };
+    assert(parameters.len == 9);
+
+    try kernels.q8_rows_shared.launch(
         .{ 1, gridRows(shape.n, rows_per_block), 1 },
         .{ block_threads, 1, 1 },
         0,
@@ -10322,6 +10383,133 @@ fn checkQ8RowsSharedAgrees(harness: *Harness, shape: Shape, rows: u32) !void {
         },
     );
     try std.testing.expectEqual(@as(usize, 0), differing);
+}
+
+/// Byte-for-byte comparison of `gemv_q8_rows_shared` against one
+/// `launchGemvQ8Rows` a row, at a projection's layout: BF16 activation rows
+/// and BF16 products at a padded, 16-byte-aligned row stride and a nonzero
+/// `y_first`.
+fn checkQ8RowsSharedBf16Agrees(harness: *Harness, shape: Shape, rows: u32) !void {
+    assert(rows > 1 and rows <= shared_tokens_max);
+    assert(shape.n > 0 and shape.k > 0);
+
+    const allocator = std.testing.allocator;
+    var weights_random = std.Random.DefaultPrng.init(0x0092_3900 + shape.n + shape.k);
+    var activation_random = std.Random.DefaultPrng.init(0x0092_3901 +
+        shape.n + shape.k + rows);
+    var prepared = try prepareQ8(
+        allocator,
+        shape,
+        rows,
+        weights_random.random(),
+        activation_random.random(),
+    );
+    defer prepared.deinit();
+
+    const weights = try upload(&harness.stream, prepared.blob);
+    defer weights.free();
+    const scales = viewAfter(weights, prepared.codes_bytes);
+    const activation_words = try allocator.alloc(u16, @as(usize, rows) * shape.k);
+    defer allocator.free(activation_words);
+    for (activation_words, prepared.activation) |*word, value| {
+        word.* = quant.f32_to_bf16(value);
+    }
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(activation_words));
+    defer x.free();
+
+    const row_stride: u32 = shape.n + 16;
+    // `launchGemvQ8Rows` has no `y_first` (always column 0 of the destination
+    // it is handed), so the eager row view starts at the column the shared
+    // form's `y_first` names; a bf16 destination needs it 16-byte aligned.
+    const y_first: u32 = 8;
+    const total: u64 = @as(u64, rows) * row_stride * bf16_bytes;
+    const eager = try cuda_context.DeviceBuffer.allocate(allocBytes(total));
+    defer eager.free();
+    const shared = try cuda_context.DeviceBuffer.allocate(allocBytes(total));
+    defer shared.free();
+
+    // Eager: the row-batched launch a prefill or a decode step ships, one row
+    // a launch.
+    for (0..rows) |row| {
+        const at: u64 = @as(u64, row);
+        const x_row = subView(
+            x,
+            at * shape.k * bf16_bytes,
+            @as(u64, shape.k) * bf16_bytes,
+        );
+        const y_row = subView(
+            eager,
+            at * row_stride * bf16_bytes + @as(u64, y_first) * bf16_bytes,
+            @as(u64, row_stride - y_first) * bf16_bytes,
+        );
+        try launchGemvQ8Rows(
+            &harness.kernels,
+            &harness.stream,
+            &weights,
+            &scales,
+            &x_row,
+            null,
+            &y_row,
+            null,
+            row_stride,
+            shape,
+            1,
+            null,
+        );
+    }
+    try launchGemvQ8RowsShared(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &scales,
+        &x,
+        &shared,
+        row_stride,
+        y_first,
+        shape,
+        rows,
+    );
+    try harness.stream.synchronize();
+
+    const expected = try allocator.alloc(u16, @intCast(@as(u64, rows) * row_stride));
+    defer allocator.free(expected);
+    const measured = try allocator.alloc(u16, expected.len);
+    defer allocator.free(measured);
+    try download(&harness.stream, &eager, std.mem.sliceAsBytes(expected));
+    try download(&harness.stream, &shared, std.mem.sliceAsBytes(measured));
+
+    var differing: usize = 0;
+    var written: usize = 0;
+    for (0..rows) |row| {
+        const base = row * row_stride + y_first;
+        for (0..shape.n) |column| {
+            const index = base + column;
+            written += 1;
+            if (expected[index] != measured[index]) differing += 1;
+        }
+    }
+    std.debug.print(
+        "    q8 rows shared bf16 {d}x{d} rows={d}: {d} of {d} words differ\n",
+        .{ shape.n, shape.k, rows, differing, written },
+    );
+    try std.testing.expectEqual(@as(usize, 0), differing);
+}
+
+test "the shared-band bf16 rows gemv is bit-identical to one launch per row" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "gemv_q8_rows_shared",
+        std.mem.span(harness.kernels.q8_rows_shared.name),
+    );
+    // The GDN projections' shapes at the verify's row counts: `in_proj_z`.
+    try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = 1536, .k = 640 }, 2);
+    try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = 1536, .k = 640 }, 4);
+    try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = 1536, .k = 640 }, 5);
+    // A width that does not fill the last grid block, so the padding path is
+    // compared as well.
+    try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = 200, .k = 128 }, 3);
 }
 
 test "the shared-band head gemv is bit-identical to one launch a row" {

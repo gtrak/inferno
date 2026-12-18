@@ -3137,38 +3137,44 @@ gemv_q8_rows_tiled_f32(const int8_t *__restrict__ w,
                              y_row_stride, y_first);
 }
 
-// The head's **band shared across the verify's rows**: one weight row set on
-// the grid, an accumulator a row, and only the rows a `k + 1`-row verify
-// actually has.
+// The **band shared across a verify's rows**: one weight row set on the
+// grid, an accumulator a row, and only the rows a `k + 1`-row verify actually
+// has.
 //
-// The two head forms either side of this one each pay for the wrong thing at
-// 2..5 rows. `gemv_q8_rows_f32` puts the row on `blockIdx.y`, so each row
-// reads this rank's 155 MB band again: 0.43 ms at one row, 0.82 at two, 1.62 at
-// four. `gemv_q8_rows_tiled_f32` reads the band once but accumulates a
-// `gemv_tile_tokens` (16) slot tile whatever the row count, so its 1.05 ms
-// floor is arithmetic - 16 slots for four rows is four times the work.
+// The two row-batched forms either side of this one each pay for the wrong
+// thing at 2..5 rows. `gemv_q8_rows` / `gemv_q8_rows_f32` put the row on
+// `blockIdx.y`, so each row reads the whole weight again: the head's 155 MB
+// band reads 0.43 ms at one row, 0.82 at two, 1.62 at four, and the GDN
+// projections' 154 MB a layer the same way. `gemv_q8_rows_tiled` /
+// `gemv_q8_rows_tiled_f32` read the weights once but accumulate a
+// `gemv_tile_tokens` (16) slot tile whatever the row count, so their floor is
+// arithmetic - 16 slots for four rows is four times the work.
 //
 // This form is the tiled one with the tile sized to the rows the caller has:
 // `gemv_shared_tokens_max` (the decode form's row bound) accumulators a lane,
 // a guard on each so a slot past `m` costs a branch and not a multiply. The
-// arithmetic is `gemv_q8_rows_f32`'s unit for unit and in the same order
+// arithmetic is the row-batched kernels' unit for unit and in the same order
 // (`dot_decoded_e4m3_4`'s four `fmaf` chains from zero, summed in the same
 // four-group order `dot_q8_16_bf16` sums them), so a written row is the
-// row-batched kernel's word - which is what
-// `gemv.zig`'s `the shared-band head gemv is bit-identical to one launch a row`
-// compares at 1, 2, 4 and 5 rows.
+// row-batched kernel's word - which is what `gemv.zig`'s
+// `the shared-band head gemv is bit-identical to one launch a row` and
+// `the shared-band bf16 rows gemv is bit-identical to one launch per row`
+// compare at the decode form's row counts.
 //
-// Layouts are `gemv_q8_rows_tiled_f32`'s: `x` is `m` contiguous `k`-wide rows,
-// `y` is `[m][y_row_stride]` written at column `y_first`.
+// Layouts are the tiled forms': `x` is `m` contiguous `k`-wide BF16 rows, `y`
+// is `[m][y_row_stride]` written at column `y_first`. `Out` is `float` for the
+// head's logits (`store_bf16_row`'s f32 spelling: the bf16 word widened) and
+// `__nv_bfloat16` for a projection's activation row.
 constexpr int gemv_shared_tokens_max = 5;
 
-extern "C" __global__ void __launch_bounds__(gemv_block_threads)
-gemv_q8_rows_shared_f32(const int8_t *__restrict__ w,
-                        const float *__restrict__ w_scale,
-                        const __nv_bfloat16 *__restrict__ x,
-                        float *__restrict__ y,
-                        int n, int k, int m,
-                        int y_row_stride, int y_first) {
+template <typename Out>
+__device__ __forceinline__ void gemv_q8_rows_shared_block(
+    const int8_t *__restrict__ w,
+    const float *__restrict__ w_scale,
+    const __nv_bfloat16 *__restrict__ x,
+    Out *__restrict__ y,
+    int n, int k, int m,
+    int y_row_stride, int y_first) {
     const RowSlot slot = row_slot_at(static_cast<int>(blockIdx.y),
                                      gemv_rows_per_block);
     if (slot.row >= n || m <= 0 || m > gemv_shared_tokens_max) {
@@ -3215,9 +3221,6 @@ gemv_q8_rows_shared_f32(const int8_t *__restrict__ w,
         if (t < m) {
             const float total = reduce_row_group(acc[t], slot.group_mask);
             if (slot.chunk_lane == 0) {
-                // `store_bf16_row`'s f32 spelling: the head's logits are the
-                // bf16 word widened, which is what the row-batched head launch
-                // and the widen it replaces wrote (`gemv_q8_block`'s tail).
                 store_bf16_row(
                     y + static_cast<size_t>(t) *
                             static_cast<size_t>(y_row_stride) +
@@ -3226,6 +3229,32 @@ gemv_q8_rows_shared_f32(const int8_t *__restrict__ w,
             }
         }
     }
+}
+
+// The head's f32 product: `store_bf16_row`'s f32 spelling rounds the total to
+// bf16 and widens that same word, which is what the row-batched head launch
+// and the widen it replaced wrote (`gemv_q8_block`'s tail).
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_rows_shared_f32(const int8_t *__restrict__ w,
+                        const float *__restrict__ w_scale,
+                        const __nv_bfloat16 *__restrict__ x,
+                        float *__restrict__ y,
+                        int n, int k, int m,
+                        int y_row_stride, int y_first) {
+    gemv_q8_rows_shared_block(w, w_scale, x, y, n, k, m, y_row_stride, y_first);
+}
+
+// The same form into BF16 activation rows: the GDN projections' `in_proj_qkv`,
+// `in_proj_z` and `out_proj` at a `k + 1`-row verify, where `gemv_q8_rows` is a
+// weight re-read a row.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_rows_shared(const int8_t *__restrict__ w,
+                    const float *__restrict__ w_scale,
+                    const __nv_bfloat16 *__restrict__ x,
+                    __nv_bfloat16 *__restrict__ y,
+                    int n, int k, int m,
+                    int y_row_stride, int y_first) {
+    gemv_q8_rows_shared_block(w, w_scale, x, y, n, k, m, y_row_stride, y_first);
 }
 
 // One q8 row against one **f32** activation row: the f32-activation family's
