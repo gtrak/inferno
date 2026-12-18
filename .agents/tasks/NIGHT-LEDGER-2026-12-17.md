@@ -1228,3 +1228,12 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
 - Merge into main hit conflicts in `drafter.rs`/`mtp.rs`/`speculate.rs` (branch forked before
   W9-SUFFIX2's `mtp_draft_k`/`Option<MtpSeed>` and MTP-4's `AdaptiveDepth` re-fit) — the lane
   (`e5eb7ae0`) is resolving the merge now (combine both sides, then re-run the gates).
+
+## 20:45 (12-18) — SRV-6 merged into main (`1f54752`): MTP in the server is on main (HTTP identity green, 1.24× A / 1.59× B / 1.18× structured)
+
+- The merge (`55bbc3d` on slot-16 → `1f54752` in main) combined SRV-6's `SpeculationConfig`/
+  `RoundDevice`/`max_drafts`/portfolio adaptive with W9-SUFFIX2's `mtp_draft_k`/`Option<MtpSeed>`/
+  `MAX_DRAFTS = MTP_K_MAX` and MTP-4's `speculate.rs` (chain product, rolling mean). `mtp.rs`:
+  `MtpSeedUnavailable` + `Cluster(String)`; `run_round` accepts an empty drafts slice.
+- On main: build clean; host lib 209 passed; server suites green.
+- Still running: W11-HC8 (slot-19, hyper hc8) and W11-Q8S (slot-18, dense Q8 scales).
