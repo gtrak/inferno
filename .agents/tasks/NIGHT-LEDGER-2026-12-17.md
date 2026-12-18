@@ -1140,3 +1140,13 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
 - **SRV-6** (slot-16, `e98b68fd`): MTP in the server — speculative round in LocalEngine behind
   config (drafter mtp|suffix|auto, adaptive k, per-token SSE emission), metrics (acceptance,
   tokens/round, depth, refill), HTTP identity gate (spec on == off id-for-id), end-to-end tok/s.
+
+## 19:40 (12-18) — operator direction: close the base decode gap first; W10-BASE dispatched (slot-19, `90aac098`)
+
+- The base step is 19.94 ms vs basalt's 16.14 ms fixed (+ their 2.80 ms/row vs our 4.92).
+- **W10-BASE**: re-audit the warm step on main `1631f2d` (SKIP=300, four ranks summed); build the
+  per-family **byte budget** from the shapes (bytes/token, achieved GB/s, % of the 474.3 GB/s
+  ceiling); compare with basalt's ~4.4 GB/token at 448 GB/s and their hyper 153 GB/s (34 %);
+  rank the levers (utilization gap, dtype changes — router f32, hyper bf16, dense Q8/FP8/per-layer
+  FP4, PLE — with a KLD risk each; structural re-reads); land the first KLD-neutral arm and run a
+  T=1 probe for any arithmetic arm (rule 20; margin 0.00086).
