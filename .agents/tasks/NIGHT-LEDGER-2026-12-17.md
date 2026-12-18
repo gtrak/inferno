@@ -587,3 +587,23 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   (`recurrent_form`, `denseF32Row` ×3) extended to `tokens <= k_max + 1`, small-row decode-form
   attention for the verify, state rollback via snapshot.zig, equivalence gate (k+1-row verify ≡
   k unassisted single-token steps).
+
+## 02:10 (12-18) — W6-EXP merged (`3191be9`, `95642e2`+`8117c5e`): NVFP4 routed GEMV decode tables → hardware `cvt.rn.f16x2.e2m1x2` — 20.989 → **20.806 ms/token (−0.180)**, routed family 3.4847 → 3.3089 ms
+
+- The term was **not** the grid/passes/occupancy: ncu on the down launch (20×10) showed the LSU at
+  71.4 % of peak against DRAM 71.0 % — 44 LSU instructions per 16-byte weight load, **32 of them
+  the 16-entry e2m1 decode table** (one per nibble). `cvt.rn.f16x2.e2m1x2`
+  (`F2FP.F16.E2M1.UNPACK_B`) exists on **`sm_120a`** — K1's note ("not available on sm_120") was
+  one `a` short. Every e2m1 value is exact in f16, so the widened pair is the table's bits; the
+  e4m3 scale goes through `__nv_cvt_fp8_to_halfraw` (the table's own construction).
+- Both grouped kernels (gate_up + down) now carry no decode tables; the f32 NVFP4 family they
+  share a body with loses them too; activation row staged with `float4`. Fused gate/up gets a
+  grid-stride loop with a **per-kernel** resident-block target (72 regs → 3 blocks/SM = 108 slots;
+  its 200-block grid was 1.85 waves → now 100 blocks, two passes, one wave).
+- Validation: audit families 3.4847 → 3.3089 ms (−0.176 ms/token); paired interleaved burst
+  1,343.27 → 1,331.6 ms per 64 steps = 20.989 → **20.806 ms/token** (−0.180); down 25.8 → 23.4 µs
+  (355.8 → 393.8 GB/s, 98.3 % of stream control), gate/up 46.8 → 45.5 µs (395.5 → 405.1 GB/s,
+  98.9 % of 409.7). Bit-identity: digest `0fbd2d6b82aea526` ×2 (max |d| 0), 65 decode ids
+  identical, grouped-vs-per-expert word-identity test green, lane-gate fast.
+- Refused along the way: rows2/rows4, `__shfl` tables, a 256-entry byte-pair table
+  (bank-conflicted), `__ldcs`, pipelining, every other grid point than 16/20.
