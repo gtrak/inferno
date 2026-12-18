@@ -495,13 +495,32 @@ fn the_mtp_driver_measures_a_burst_with_and_without_the_draft() {
                     run.k_per_round.len(),
                 );
             }
+            // **Conditional per-index acceptance**: draft `i` is compared only
+            // when every earlier draft stood, so a round that stopped at index 0
+            // is no evidence about indices 1 and 2. Counting the unreachable
+            // indices as opportunities — and a coincidental match on an
+            // unreachable row as a hit — reads a chain acceptance of 0.47 as
+            // 0.53 and makes the depth rule's own estimate unreadable beside it.
             let mut hits = vec![0usize; k as usize];
             let mut opps = vec![0usize; k as usize];
-            for (drafts, verified) in run.drafts_per_round.iter().zip(run.verified_per_round.iter()) {
+            for (round, drafts) in run.drafts_per_round.iter().enumerate() {
+                // The round compared `drafted` drafts that stood and, when it
+                // stopped short, the one that did not.
+                let drafted = run.emitted_per_round[round] - 1;
                 for (index, draft) in drafts.iter().enumerate() {
+                    if index > drafted {
+                        break;
+                    }
                     opps[index] += 1;
-                    if verified.get(index) == Some(draft) {
+                    let agreed = run.verified_per_round[round].get(index) == Some(draft);
+                    if index < drafted {
+                        assert!(agreed, "a draft the round kept must have matched its row");
                         hits[index] += 1;
+                    } else {
+                        assert!(
+                            !agreed || index + 1 < run.emitted_per_round[round],
+                            "a draft the round stopped at must not have matched its row"
+                        );
                     }
                 }
             }
