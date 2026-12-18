@@ -123,6 +123,19 @@ fn burst_tokens() -> usize {
         .unwrap_or(64)
 }
 
+/// The box's one-, five- and fifteen-minute load averages, read at a wall's
+/// boundaries: rule 11 quotes them beside every wall.
+fn load_average() -> String {
+    std::fs::read_to_string("/proc/loadavg")
+        .map(|text| {
+            text.split_whitespace()
+                .take(3)
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .unwrap_or_else(|_| "?".to_owned())
+}
+
 fn median_ns(samples: &[u64]) -> f64 {
     if samples.is_empty() {
         return f64::NAN;
@@ -176,6 +189,8 @@ struct Run {
     verified_per_round: Vec<Vec<u32>>,
     matched_per_round: Vec<usize>,
     rounds: usize,
+    /// The load averages when the measured window opened.
+    load_at_start: String,
 }
 
 struct RankThread<'a> {
@@ -220,6 +235,7 @@ impl RankThread<'_> {
             verified_per_round: Vec::new(),
             matched_per_round: Vec::new(),
             rounds: 0,
+            load_at_start: String::new(),
         };
         let failure = self.arms(&mut run, prompt, config, burst, warm).err();
         (run, failure)
@@ -278,6 +294,7 @@ impl RankThread<'_> {
             if measured {
                 if started.is_none() {
                     started = Some(Instant::now());
+                    run.load_at_start = load_average();
                 }
                 let kind = match round.kind {
                     DrafterKind::Suffix => 0,
@@ -445,7 +462,7 @@ fn the_suffix_driver_measures_a_burst_with_and_without_the_drafter() {
         eprintln!(
             "rank {} arm={arm} prompt={name} k={:?}: {} ids in {:.2} s = {:.2} tok/s ({:.2} \
              ms/token), {} rounds (suffix {} / mtp {} / plain {}); plain step {:.2} ms; verify \
-             {:.2} ms; refills {}",
+             {:.2} ms; refills {}; load {} -> {}",
             run.rank,
             (config.suffix_drafts, config.mtp_draft_k),
             run.ids.len(),
@@ -459,6 +476,8 @@ fn the_suffix_driver_measures_a_burst_with_and_without_the_drafter() {
             median_ns(&run.step_ns) / 1e6,
             median_ns(&run.verify_ns) / 1e6,
             run.refill_ns.len(),
+            run.load_at_start,
+            load_average(),
         );
         eprintln!(
             "rank {}: {:.0} ids/s, round wall median {:.2} ms, refill median {:.2} ms over {} \
