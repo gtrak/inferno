@@ -162,8 +162,10 @@ comptime {
 
 /// Activation rows a block of the row-batched grouped decode GEMV stages at
 /// once (`gemv_group_rows_tile` in `kernels/gemv.cu`): a group past the tile
-/// loops over its rows a tile at a time.
-pub const group_rows_tile: u32 = 2;
+/// loops over its rows a tile at a time, and a loop is a second read of the
+/// weight slab. The two kernels dispatch a group of one or two rows to its own
+/// smaller tile, so this is the bound only the three- and four-row groups take.
+pub const group_rows_tile: u32 = 4;
 
 /// Activation rows one pass of the token-tiled forms accumulates at once
 /// (`gemv_tile_tokens` in `kernels/gemv.cu`). Those kernels put the weight rows
