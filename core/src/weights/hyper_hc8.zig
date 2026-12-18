@@ -1015,6 +1015,112 @@ test "the row-parallel quantiser is bit-identical to the serial one" {
     try std.testing.expectEqualSlices(u16, serial_scales, parallel_scales);
 }
 
+test "residentFor claims a mix matrix and nothing beside it" {
+    // Membership is by identity, not by shape: two `[320, 10240]` tensors from
+    // different offsets are different tensors, and a row slice sizes to the
+    // rows it covers.
+    const down = manifest.TensorRef{
+        .dtype = .bf16,
+        .dims = .{ .rank = 2, .values = .{ 320, 10_240, 0, 0, 0 } },
+        .file_index = 3,
+        .file_offset = 4_096,
+        .byte_len = 320 * 10_240 * 2,
+    };
+    const other = manifest.TensorRef{
+        .dtype = .bf16,
+        .dims = .{ .rank = 2, .values = .{ 320, 10_240, 0, 0, 0 } },
+        .file_index = 3,
+        .file_offset = 4_096 + 320 * 10_240 * 2,
+        .byte_len = 320 * 10_240 * 2,
+    };
+    const members = [_]Member{.{
+        .class = .attn_mix_down,
+        .layer = 0,
+        .ref = down,
+        .rows = 320,
+        .cols = 10_240,
+    }};
+
+    try std.testing.expect(sameTensor(down, down));
+    try std.testing.expect(!sameTensor(down, other));
+    const resident = residentFor(members[0..], down, 320).?;
+    try std.testing.expectEqual(residentSlice(320, 10_240).total(), resident.total());
+    // A 12-layer stage's slice of one matrix: the rows it covers, not the whole.
+    const slice = residentFor(members[0..], down, 80).?;
+    try std.testing.expectEqual(@as(u64, 80), slice.codes / 10_240);
+    try std.testing.expect(residentFor(members[0..], other, 320) == null);
+    // More rows than the member has is not a slice of it.
+    try std.testing.expect(residentFor(members[0..], down, 321) == null);
+}
+
+test "the whitelist claims the checkpoint's 194 mix matrices" {
+    // The real manifest when it is there: 48 decoder layers x 2 blocks x 2 mix
+    // matrices plus the final mixer's two, each a whole number of 32-blocks, and
+    // the byte arithmetic the arm is priced on (-148 MB a rank in a layer split
+    // = 50 matrices x 3,072,000 B saved each).
+    const allocator = std.testing.allocator;
+    const directory = std.posix.getenv("INFERNO_MODEL_DIR") orelse {
+        std.debug.print("SKIP: set INFERNO_MODEL_DIR for the hc8 whitelist\n", .{});
+        return error.SkipZigTest;
+    };
+    assert(directory.len > 0);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var loaded = try manifest.build(scratch, directory);
+    defer manifest.unload(&loaded);
+
+    const list = try collect(&loaded.manifest);
+    const items = list.items();
+    try std.testing.expectEqual(@as(usize, shipped_member_count), items.len);
+
+    var source_bytes: u64 = 0;
+    var resident_bytes: u64 = 0;
+    var down_seen: u64 = 0;
+    var up_seen: u64 = 0;
+    for (items) |member| {
+        member.check();
+        source_bytes += member.sourceBytes();
+        resident_bytes += residentSlice(
+            member.rows,
+            member.cols,
+        ).total();
+        switch (member.class) {
+            .attn_mix_down, .mlp_mix_down, .mixer_mix_down => {
+                try std.testing.expectEqual(@as(u32, 320), member.rows);
+                try std.testing.expectEqual(@as(u32, 10_240), member.cols);
+                down_seen += 1;
+            },
+            .attn_mix_up, .mlp_mix_up, .mixer_mix_up => {
+                try std.testing.expectEqual(@as(u32, 10_240), member.rows);
+                try std.testing.expectEqual(@as(u32, 320), member.cols);
+                up_seen += 1;
+            },
+        }
+    }
+    // 48 layers x 2 blocks = 96 of each, plus the final mixer's two.
+    try std.testing.expectEqual(@as(u64, 97), down_seen);
+    try std.testing.expectEqual(@as(u64, 97), up_seen);
+    try std.testing.expectEqual(@as(u64, 1_271_398_400), source_bytes);
+    try std.testing.expectEqual(@as(u64, 675_430_400), resident_bytes);
+    // The whole-model saving, and the per-rank one of a 12-layer stage with the
+    // final mixer (50 matrices).
+    try std.testing.expectEqual(@as(u64, 595_968_000), source_bytes - resident_bytes);
+    try std.testing.expectEqual(@as(u64, 153_600_000), 50 * (6_553_600 - 3_481_600));
+    std.debug.print(
+        "hc8 whitelist: {d} tensors, {d} B bf16 -> {d} B hc8 ({d} B saved; " ++
+            "{d} B a rank in a layer split)\n",
+        .{
+            items.len,
+            source_bytes,
+            resident_bytes,
+            source_bytes - resident_bytes,
+            153_600_000,
+        },
+    );
+}
+
 test "the whitelist names the mix matrices and nothing else" {
     // A shape check on the walk's own rule, without a checkpoint: a hyper block
     // is `mix_down [lowrank, hyper]` and `mix_up [hyper, lowrank]`, and the
