@@ -200,6 +200,7 @@ fn the_local_engine_serves_the_recorded_greedy_chain_frees_its_slot_and_samples_
         // The prefix cache is off in these tests: the chains they pin are the
         // pre-cache prompt path's, byte for byte.
         cache: inferno_server::cache::CacheConfig::default(),
+        speculation: inferno_server::engine::drafter::SpeculationConfig::default(),
     })
     .expect("the local engine starts");
 
@@ -504,6 +505,7 @@ fn the_262144_token_plan_loads_and_generates_the_recorded_chain() {
         // The prefix cache is off in these tests: the chains they pin are the
         // pre-cache prompt path's, byte for byte.
         cache: inferno_server::cache::CacheConfig::default(),
+        speculation: inferno_server::engine::drafter::SpeculationConfig::default(),
     })
     .expect("the local engine starts at the 262,144-token plan");
     assert!(

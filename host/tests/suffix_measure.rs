@@ -40,7 +40,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use inferno_host::engine::drafter::{
-    DrafterConfig, DrafterKind, DrafterPortfolio, MtpSeed, run_drafted_round,
+    DrafterConfig, DrafterKind, DrafterPortfolio, MAX_DRAFTS, MtpSeed, run_drafted_round,
 };
 use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load_with};
 use inferno_host::load::{DenseMode, DeviceSession, LoadedModel, Session};
@@ -282,8 +282,14 @@ impl RankThread<'_> {
         let mut emitted = 0usize;
         let mut started: Option<Instant> = None;
         while emitted < target_total {
-            let round = run_drafted_round(&mut sequence, &mut portfolio, pending, &mut seed)
-                .map_err(|error| format!("rank {rank}: a round failed: {error}"))?;
+            let round = run_drafted_round(
+                &mut sequence,
+                &mut portfolio,
+                pending,
+                &mut seed,
+                MAX_DRAFTS,
+            )
+            .map_err(|error| format!("rank {rank}: a round failed: {error}"))?;
             if !round.all_finite {
                 return Err(format!("rank {rank}: a round was not finite"));
             }

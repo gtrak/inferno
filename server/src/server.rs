@@ -109,6 +109,7 @@ impl AppState {
                     decode_steps: config.warmup.decode_steps,
                 }),
                 cache: cache_config(&config),
+                speculation: config.speculation,
             })?,
             EngineKind::Mock => Arc::new(mock_engine(&tokenizer)),
             EngineKind::Zig => Arc::new(ZigEngine::initialise(&core_config_json(&config))?),

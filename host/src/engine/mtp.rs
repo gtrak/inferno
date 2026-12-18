@@ -77,6 +77,11 @@ pub enum RoundError {
          does not report (run a suffix or plain step first, or pin INFERNO_CHUNK_TOKENS)"
     )]
     MtpSeedUnavailable,
+    /// The engine's rank cluster refused the round or was lost. The adapter
+    /// keeps the cluster's own failure (and whether the cluster survived it):
+    /// that is the engine's fact, not this module's.
+    #[error("the rank cluster refused the round: {0}")]
+    Cluster(String),
 }
 
 /// Runs one round: verify `[pending, drafts]`, accept the longest agreeing
@@ -84,12 +89,16 @@ pub enum RoundError {
 ///
 /// `pending` is the id at the sequence's current position — the id the last
 /// step (or round) emitted, which the sequence has not appended yet.
+///
+/// **No drafts is the plain round**: `[pending]` is one row, the argmax a
+/// single-token step produces, and the accept rule emits that one id (the
+/// drafted loop's plain arm goes through here, so a rank without a drafter and
+/// a rank that chose none run the same call).
 pub fn run_round(
     sequence: &mut Sequence<'_>,
     pending: u32,
     drafts: &[u32],
 ) -> Result<RoundOutcome, RoundError> {
-    assert!(!drafts.is_empty(), "a round drafts at least one id");
     assert!(
         drafts.len() <= MTP_K_MAX,
         "a round drafts at most {MTP_K_MAX} ids ({} verified rows)",

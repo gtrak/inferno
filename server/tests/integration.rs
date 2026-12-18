@@ -52,6 +52,7 @@ fn fixture_config(max_concurrent_requests: u32) -> Config {
         request_timeout_ms: 30_000,
         drain_timeout_ms: 2_000,
         warmup: WarmupConfig::default(),
+        speculation: inferno_server::engine::drafter::SpeculationConfig::default(),
     }
 }
 

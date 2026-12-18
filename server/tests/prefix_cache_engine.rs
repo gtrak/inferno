@@ -190,6 +190,7 @@ fn a_cached_prompt_reopens_through_the_engine_with_the_cold_runs_ids() {
             host_bytes: block_bytes * 3,
             device_bytes: 0,
         },
+        speculation: inferno_server::engine::drafter::SpeculationConfig::default(),
     })
     .expect("the local engine starts");
     let started = Instant::now();

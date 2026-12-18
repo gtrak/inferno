@@ -1,0 +1,576 @@
+//! **The drafted decode loop's end-to-end measurement over HTTP** (SRV-6,
+//! `PLAN-production-server-2026-12-18.md` §6): speculation off against the
+//! three drafted arms — MTP at `k = 2` (adaptive), the suffix drafter at
+//! `k = 4`, and `auto` — on prompt A, prompt B and the structured
+//! (repeated-JSON) prompt.
+//!
+//! **What it measures.** One streamed greedy `/v1/chat/completions` per sample:
+//! `TTFT` is the wall from the request being written to the first content
+//! delta, `TPOT` is the mean gap between the deltas after it (the decode phase
+//! divided by the tokens it produced), and `tok/s` is the decode phase's rate.
+//! The end-to-end rate including the TTFT is reported beside it. Six samples
+//! and one warm-up an arm and prompt, medians quoted (rule 11).
+//!
+//! **What it gates.** Every arm is greedy on the same prompt, so every arm's
+//! text must equal the control's, byte for byte, and its token count must
+//! match: the measurement cannot be quoting a stream that diverged. The arm's
+//! own speculation counters (rounds, acceptance, ids a round, mean depth,
+//! refill, draft and verify walls, the draft prefill) are printed beside the
+//! times, and the relative host load and the wall are printed with every table
+//! so a reader can tell a quiet window from a contended one: **a window's
+//! ratios are quotable and its absolute rate is not** (rule 16).
+//!
+//! Run it alone, under the box lock:
+//!
+//! ```text
+//! tools/gpu-lock.sh env INFERNO_SHARD_LOAD=1 \
+//!     INFERNO_MODEL_DIR=$HOME/models/qwen38-flash-next-nvfp4 \
+//!     cargo test --release -p inferno-server --test mtp_server_throughput -- --nocapture
+//! ```
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use inferno_server::config::{
+    Config, EngineKind, LogConfig, LogFormat, MetricsConfig, WarmupConfig,
+};
+use inferno_server::engine::drafter::{DrafterChoice, SpeculationConfig};
+use inferno_server::engine::{Engine, LocalConfig, LocalEngine, Warmup};
+use inferno_server::server::{AppState, Server};
+use inferno_server::tokenizer::Tokenizer;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::oneshot;
+
+/// Context the plan is made for: the same 4,096 the real-checkpoint gates use.
+const CONTEXT_TOKENS: u32 = 4_096;
+
+/// Prompt A: the published trace's first sixteen ids.
+const PROMPT_A: [u32; 16] = [
+    248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 11553, 13, 5044, 1683, 15060, 1472,
+];
+
+/// Prompt B: ids 20..36 of the same trace.
+const PROMPT_B: [u32; 16] = [
+    1328, 30800, 11, 2814, 47675, 25605, 11, 321, 60445, 55404, 11, 27224, 11, 321, 30246, 303,
+];
+
+/// The structured prompt: repeated JSON records, which is the suffix drafter's
+/// target.
+const STRUCTURED: &str = "Record each ledger row as one JSON object with exactly these keys: \
+\"date\", \"vendor\", \"amount\", \"currency\", \"status\". Already recorded:\n\
+{\"date\":\"2024-01-15\",\"vendor\":\"Acme Corp\",\"amount\":1200.00,\"currency\":\"EUR\",\"status\":\"open\"}\n\
+{\"date\":\"2024-01-16\",\"vendor\":\"Globex Ltd\",\"amount\":840.50,\"currency\":\"EUR\",\"status\":\"open\"}\n\
+{\"date\":\"2024-01-17\",\"vendor\":\"Initech GmbH\",\"amount\":2310.75,\"currency\":\"EUR\",\"status\":\"open\"}\n\
+Record row 4: 2024-01-18, Contoso Inc, 1550.25. Answer with the JSON object and nothing else.";
+
+/// Samples an arm: one warm-up the arm throws away, then six (rule 11).
+const SAMPLES: usize = 6;
+
+fn shard_load_enabled() -> bool {
+    std::env::var("INFERNO_SHARD_LOAD").is_ok_and(|value| value == "1")
+}
+
+fn checkpoint() -> Option<PathBuf> {
+    match std::env::var("INFERNO_MODEL_DIR") {
+        Ok(directory) => Some(PathBuf::from(directory)),
+        Err(_) => {
+            eprintln!("SKIP: set INFERNO_MODEL_DIR to the checkpoint");
+            None
+        }
+    }
+}
+
+/// The machine's 1-minute load average, printed with every window.
+fn load_average() -> String {
+    std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|text| text.split_whitespace().next().map(str::to_owned))
+        .unwrap_or_else(|| "?".to_owned())
+}
+
+/// The arms of the sweep: the control, the three drafted arms, and the control
+/// again at the end so a window's drift is visible inside the table (rule 16).
+fn arms() -> Vec<(&'static str, SpeculationConfig)> {
+    let mtp = SpeculationConfig {
+        enabled: true,
+        k: 2,
+        adaptive: true,
+        drafter: DrafterChoice::Mtp,
+        suffix_depth: 4,
+        suffix_min_match: 3,
+    };
+    vec![
+        ("off", SpeculationConfig::default()),
+        ("mtp k=2 adaptive", mtp),
+        (
+            "suffix k=4",
+            SpeculationConfig {
+                drafter: DrafterChoice::Suffix,
+                adaptive: false,
+                ..mtp
+            },
+        ),
+        (
+            "auto",
+            SpeculationConfig {
+                drafter: DrafterChoice::Auto,
+                ..mtp
+            },
+        ),
+        ("off (bracket)", SpeculationConfig::default()),
+    ]
+}
+
+/// One prompt of the sweep: its name, the chat turn and the token budget.
+struct Prompt {
+    name: &'static str,
+    content: String,
+    max_tokens: u32,
+}
+
+fn prompts(tokenizer: &Tokenizer) -> Vec<Prompt> {
+    vec![
+        Prompt {
+            name: "A",
+            content: tokenizer.decode(&PROMPT_A),
+            max_tokens: 24,
+        },
+        Prompt {
+            name: "B",
+            content: tokenizer.decode(&PROMPT_B),
+            max_tokens: 24,
+        },
+        Prompt {
+            name: "structured",
+            content: STRUCTURED.to_owned(),
+            max_tokens: 32,
+        },
+    ]
+}
+
+/// One sample's timings.
+#[derive(Debug, Clone)]
+struct Sample {
+    /// Request written to the first content delta.
+    ttft_ms: f64,
+    /// Mean gap between the deltas after the first.
+    tpot_ms: f64,
+    /// The decode phase's token rate (the tokens after the first, over the wall
+    /// between the first and the last delta).
+    decode_tps: f64,
+    /// Tokens the stream reported.
+    tokens: u32,
+    /// The text the deltas carried.
+    text: String,
+}
+
+/// The median of a slice of finite samples.
+fn median(mut samples: Vec<f64>) -> f64 {
+    assert!(!samples.is_empty(), "a median of nothing is not a number");
+    samples.sort_by(|left, right| left.partial_cmp(right).expect("finite samples"));
+    let middle = samples.len() / 2;
+    if samples.len() % 2 == 1 {
+        samples[middle]
+    } else {
+        (samples[middle - 1] + samples[middle]) / 2.0
+    }
+}
+
+/// A buffered reader over one connection's bytes, so the chunked body can be
+/// walked as it arrives (the timestamps have to be the instant each event
+/// landed, not the end of the response).
+struct Wire<'a> {
+    stream: &'a mut TcpStream,
+    buffer: Vec<u8>,
+}
+
+impl Wire<'_> {
+    /// Reads more bytes into the buffer; false at the end of the stream.
+    async fn fill(&mut self) -> bool {
+        let mut chunk = [0_u8; 4096];
+        let read = self
+            .stream
+            .read(&mut chunk)
+            .await
+            .expect("the response is readable");
+        if read == 0 {
+            return false;
+        }
+        self.buffer.extend_from_slice(&chunk[..read]);
+        true
+    }
+
+    /// Takes bytes up to `needle` off the buffer, or `None` if it has not
+    /// arrived yet.
+    async fn take_until(&mut self, needle: &[u8]) -> Option<Vec<u8>> {
+        loop {
+            if let Some(at) = find(&self.buffer, needle) {
+                let taken = self.buffer[..at].to_vec();
+                self.buffer.drain(..at + needle.len());
+                return Some(taken);
+            }
+            if !self.fill().await {
+                return None;
+            }
+        }
+    }
+
+    /// Takes exactly `count` bytes off the buffer.
+    async fn take_exactly(&mut self, count: usize) -> Vec<u8> {
+        while self.buffer.len() < count {
+            assert!(self.fill().await, "the body ended before its chunk did");
+        }
+        let taken = self.buffer[..count].to_vec();
+        self.buffer.drain(..count);
+        taken
+    }
+}
+
+/// Offset of `needle` in `haystack`.
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// One streamed chat completion, timed: the wall from writing the request to
+/// each content delta.
+async fn stream_one(address: SocketAddr, body: serde_json::Value) -> Sample {
+    let payload = body.to_string();
+    let started = Instant::now();
+    let mut stream = TcpStream::connect(address).await.expect("connects");
+    let head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        payload.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .expect("writes the head");
+    stream
+        .write_all(payload.as_bytes())
+        .await
+        .expect("writes the body");
+    let mut wire = Wire {
+        stream: &mut stream,
+        buffer: Vec::new(),
+    };
+    let head = wire
+        .take_until(b"\r\n\r\n")
+        .await
+        .expect("the response head arrives");
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .expect("a status code")
+        .parse()
+        .expect("a numeric status");
+    assert_eq!(status, 200, "the request failed: {head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked"),
+        "the SSE body is chunked: {head}"
+    );
+
+    let mut sse: Vec<u8> = Vec::new();
+    let mut first_at: Option<Instant> = None;
+    let mut last_at: Option<Instant> = None;
+    let mut text = String::new();
+    let mut deltas = 0usize;
+    let mut tokens = 0_u32;
+    loop {
+        // One chunk: its size line, its bytes, its CRLF.
+        let Some(size_line) = wire.take_until(b"\r\n").await else {
+            break;
+        };
+        let size_field = String::from_utf8_lossy(&size_line);
+        let size = usize::from_str_radix(
+            size_field.split(';').next().expect("a size field").trim(),
+            16,
+        )
+        .expect("a hex chunk size");
+        if size == 0 {
+            break;
+        }
+        let bytes = wire.take_exactly(size).await;
+        let _ = wire.take_exactly(2).await;
+        let arrived = Instant::now();
+        sse.extend_from_slice(&bytes);
+        // Every complete event the chunk completed is stamped with this read.
+        while let Some(at) = find(&sse, b"\n\n") {
+            let event = String::from_utf8_lossy(&sse[..at]).into_owned();
+            sse.drain(..at + 2);
+            for line in event.lines() {
+                let Some(data) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                if data.trim() == "[DONE]" {
+                    continue;
+                }
+                let document: serde_json::Value =
+                    serde_json::from_str(data).expect("an SSE chunk is a JSON document");
+                if let Some(choices) = document["choices"].as_array()
+                    && let Some(choice) = choices.first()
+                    && let Some(delta) = choice["delta"]["content"].as_str()
+                    && !delta.is_empty()
+                {
+                    first_at.get_or_insert(arrived);
+                    last_at = Some(arrived);
+                    text.push_str(delta);
+                    deltas += 1;
+                }
+                if let Some(count) = document["usage"]["completion_tokens"].as_u64() {
+                    tokens = u32::try_from(count).expect("a token count");
+                }
+            }
+        }
+    }
+    let first_at = first_at.expect("the stream carried no content delta");
+    let last_at = last_at.expect("the stream carried no content delta");
+    let ttft_ms = first_at.duration_since(started).as_secs_f64() * 1000.0;
+    let decode_s = last_at.duration_since(first_at).as_secs_f64();
+    let decoded_tokens = tokens.saturating_sub(1);
+    let tpot_ms = if decoded_tokens == 0 {
+        0.0
+    } else {
+        decode_s * 1000.0 / f64::from(decoded_tokens)
+    };
+    let decode_tps = if decode_s > 0.0 {
+        f64::from(decoded_tokens) / decode_s
+    } else {
+        0.0
+    };
+    assert!(
+        deltas > 0,
+        "the stream carried no content delta (tokens {tokens})"
+    );
+    Sample {
+        ttft_ms,
+        tpot_ms,
+        decode_tps,
+        tokens,
+        text,
+    }
+}
+
+/// The server state's handle for one arm's engine.
+struct Running {
+    address: SocketAddr,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    engine: Arc<LocalEngine>,
+    state: Arc<AppState>,
+}
+
+async fn start(
+    directory: &std::path::Path,
+    tokenizer: &Arc<Tokenizer>,
+    speculation: SpeculationConfig,
+) -> Running {
+    let engine = LocalEngine::start(LocalConfig {
+        model_path: directory.to_path_buf(),
+        context_tokens: CONTEXT_TOKENS,
+        tokenizer: Arc::clone(tokenizer),
+        warmup: Some(Warmup {
+            prompt_tokens: PROMPT_A.to_vec(),
+            decode_steps: 4,
+        }),
+        cache: inferno_server::cache::CacheConfig::default(),
+        speculation,
+    })
+    .expect("the local engine starts");
+    let config = Config {
+        listen: "127.0.0.1:0".to_owned(),
+        model_path: directory.to_path_buf(),
+        model_id: "qwen3.8-flash-next-nvfp4".to_owned(),
+        max_concurrent_requests: 2,
+        max_context: CONTEXT_TOKENS,
+        cache_host_bytes: 0,
+        cache_device_bytes: 0,
+        block_tokens: 2_048,
+        prefill_tail_tokens: 2_048,
+        prefix_checkpoint_tokens: 8_192,
+        engine: EngineKind::Local,
+        log: LogConfig {
+            level: "warn".to_owned(),
+            format: LogFormat::Pretty,
+        },
+        metrics: MetricsConfig { enabled: true },
+        request_timeout_ms: 900_000,
+        drain_timeout_ms: 2_000,
+        warmup: WarmupConfig::default(),
+        speculation,
+    };
+    let state = AppState::with_engine(config, Arc::clone(&engine) as Arc<dyn Engine>)
+        .expect("the server state builds");
+    let server = Server::bind(Arc::clone(&state))
+        .await
+        .expect("the server binds");
+    let address = server.local_addr().expect("a bound address");
+    let (shutdown, signal) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        server
+            .run_until(async move {
+                let _ = signal.await;
+            })
+            .await
+            .expect("the server runs");
+    });
+    let started = Instant::now();
+    while !engine.ready() {
+        assert!(
+            started.elapsed() < Duration::from_secs(900),
+            "the engine did not load within 900 s: {:?}",
+            engine.not_ready_reason()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Running {
+        address,
+        shutdown: Some(shutdown),
+        task: Some(task),
+        engine,
+        state,
+    }
+}
+
+impl Running {
+    async fn stop(mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+        self.engine.shutdown();
+        drop(self.state);
+    }
+}
+
+/// The speculation counters of one arm, as the engine published them.
+fn speculation_metrics(engine: &Arc<LocalEngine>) -> HashMap<String, f64> {
+    let document: serde_json::Value =
+        serde_json::from_str(&engine.metrics_json()).expect("the metrics are JSON");
+    let mut out = HashMap::new();
+    for (key, value) in document.as_object().expect("a JSON object") {
+        if key.starts_with("inferno_gpu_local_spec_")
+            && let Some(number) = value.as_f64()
+        {
+            out.insert(key.clone(), number);
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_drafted_arms_serve_the_control_text_and_the_window_reports_their_walls() {
+    if !shard_load_enabled() {
+        eprintln!("SKIP: set INFERNO_SHARD_LOAD=1 to copy the ~52 GB the four ranks read");
+        return;
+    }
+    let Some(directory) = checkpoint() else {
+        return;
+    };
+    let tokenizer = Arc::new(
+        Tokenizer::from_model_directory(&directory).expect("the checkpoint's tokenizer loads"),
+    );
+    let prompts = prompts(&tokenizer);
+    let table = arms();
+    // The control's answer per prompt (its text and its token count): every
+    // arm must reproduce both.
+    let mut control: HashMap<&'static str, (String, u32)> = HashMap::new();
+
+    for (label, speculation) in table {
+        let running = start(&directory, &tokenizer, speculation).await;
+        eprintln!(
+            "=== arm: {label} (load {}) ready at {:.1} s",
+            load_average(),
+            Instant::now().elapsed().as_secs_f64()
+        );
+        for prompt in &prompts {
+            let body = serde_json::json!({
+                "model": "qwen3.8-flash-next-nvfp4",
+                "messages": [{"role": "user", "content": prompt.content}],
+                "max_tokens": prompt.max_tokens,
+                "temperature": 0.0,
+                "stream": true,
+                "stream_options": {"include_usage": true},
+                "enable_thinking": false,
+            });
+            // One warm-up the arm throws away: a short burst is dominated by
+            // the expert pool's cold fetches.
+            let warm = stream_one(running.address, body.clone()).await;
+            if speculation.enabled {
+                assert!(
+                    !warm.text.is_empty(),
+                    "{label} / {}: the warm-up produced no text",
+                    prompt.name
+                );
+            }
+            let mut samples: Vec<Sample> = Vec::with_capacity(SAMPLES);
+            for _ in 0..SAMPLES {
+                let sample = stream_one(running.address, body.clone()).await;
+                match control.get(prompt.name) {
+                    Some((text, tokens)) => {
+                        assert_eq!(
+                            &sample.text, text,
+                            "{label} / {}: the arm's text is not the control's",
+                            prompt.name
+                        );
+                        assert_eq!(
+                            sample.tokens, *tokens,
+                            "{label} / {}: the arm's token count differs",
+                            prompt.name
+                        );
+                    }
+                    None => {
+                        control.insert(prompt.name, (sample.text.clone(), sample.tokens));
+                    }
+                }
+                samples.push(sample);
+            }
+            let tokens = samples[0].tokens;
+            let ttft = median(samples.iter().map(|s| s.ttft_ms).collect());
+            let tpot = median(samples.iter().map(|s| s.tpot_ms).collect());
+            let decode = median(samples.iter().map(|s| s.decode_tps).collect());
+            eprintln!(
+                "  {label:<17} {:>10} ({tokens:>2} tok): TTFT {ttft:>7.1} ms  TPOT {tpot:>6.1} ms  \
+                 decode {decode:>6.2} tok/s  (load {})",
+                prompt.name,
+                load_average(),
+            );
+        }
+        let metrics = speculation_metrics(&running.engine);
+        if !metrics.is_empty() {
+            eprintln!(
+                "  {label} counters: rounds {:.0}, drafts {:.0}, accepted {:.0}, emitted {:.0}, \
+                 acceptance {:.3}, ids/round {:.2}, depth {:.2}, refills {:.0} ({:.3} ms), \
+                 verify {:.1} ms, draft {:.1} ms, draft prefill {:.1} ms",
+                metrics["inferno_gpu_local_spec_rounds"],
+                metrics["inferno_gpu_local_spec_drafts"],
+                metrics["inferno_gpu_local_spec_accepted"],
+                metrics["inferno_gpu_local_spec_emitted"],
+                metrics["inferno_gpu_local_spec_acceptance"],
+                metrics["inferno_gpu_local_spec_tokens_per_round"],
+                metrics["inferno_gpu_local_spec_depth"],
+                metrics["inferno_gpu_local_spec_refills"],
+                metrics["inferno_gpu_local_spec_refill_ms"],
+                metrics["inferno_gpu_local_spec_verify_ns"] / 1e6,
+                metrics["inferno_gpu_local_spec_draft_ns"] / 1e6,
+                metrics["inferno_gpu_local_spec_draft_prefill_ns"] / 1e6,
+            );
+        }
+        running.stop().await;
+    }
+    eprintln!(
+        "window closed (load {}); a window's ratios are quotable and its absolute rate is not \
+         (rule 16)",
+        load_average()
+    );
+}

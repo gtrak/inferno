@@ -13,6 +13,8 @@ use figment::Figment;
 use figment::providers::{Env, Format, Serialized, Toml};
 use serde::{Deserialize, Serialize};
 
+use crate::engine::drafter::SpeculationConfig;
+
 /// Prefix of the environment overrides (`INFERNO_LOG__LEVEL=debug`).
 ///
 /// The prefix is shared with the engine and the build, which read their own
@@ -155,6 +157,16 @@ pub struct Config {
     pub drain_timeout_ms: u64,
     /// The pass that warms the pools before the engine reports ready.
     pub warmup: WarmupConfig,
+    /// The drafted decode loop (`[speculation]`): whether a greedy request's
+    /// decode runs speculative rounds, at what depth and through which drafter.
+    /// **Off by default** — the decode loop before it, byte for byte.
+    ///
+    /// A request whose sampling mode is not greedy (`temperature > 0`) and one
+    /// whose prompt prefilled in more than one forward run unassisted: the
+    /// accept rule is a greedy rule (`engine::speculate::Round`), and the draft
+    /// module's KV fill reads the prompt's hidden rows, which only the last
+    /// forward leaves in `state.hyper`.
+    pub speculation: SpeculationConfig,
 }
 
 /// The pass that warms the pools before the engine reports ready.
@@ -516,6 +528,7 @@ impl Default for Config {
             request_timeout_ms: 120_000,
             drain_timeout_ms: 10_000,
             warmup: WarmupConfig::default(),
+            speculation: SpeculationConfig::default(),
         }
     }
 }
@@ -726,6 +739,9 @@ impl Config {
                 "model_id must not be empty".to_owned(),
             ));
         }
+        self.speculation
+            .validate()
+            .map_err(|error| ConfigError::Invalid(format!("speculation: {error}")))?;
         tracing_subscriber::EnvFilter::try_new(&self.log.level)
             .map_err(|error| ConfigError::Invalid(format!("log.level: {error}")))?;
         Ok(())
@@ -1013,6 +1029,12 @@ mod tests {
                 "prefill_tail_tokens",
                 "prefix_checkpoint_tokens",
                 "request_timeout_ms",
+                "speculation.adaptive",
+                "speculation.drafter",
+                "speculation.enabled",
+                "speculation.k",
+                "speculation.suffix_depth",
+                "speculation.suffix_min_match",
                 "warmup.decode_steps",
                 "warmup.enabled",
                 "warmup.prompt_tokens",

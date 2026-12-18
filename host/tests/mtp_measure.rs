@@ -458,7 +458,10 @@ fn the_mtp_driver_measures_a_burst_with_and_without_the_draft() {
         let mean_rows = if run.k_per_round.is_empty() {
             f64::from(k) + 1.0
         } else {
-            run.k_per_round.iter().map(|depth| f64::from(*depth)).sum::<f64>()
+            run.k_per_round
+                .iter()
+                .map(|depth| f64::from(*depth))
+                .sum::<f64>()
                 / run.k_per_round.len() as f64
                 + 1.0
         };

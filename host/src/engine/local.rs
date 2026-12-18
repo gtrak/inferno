@@ -88,11 +88,27 @@
 //! cached continuation is the cold continuation id for id. `Open` and `Append`
 //! are the core's one `prefillIds` loop either way.
 //!
-//! **Seam left for the next lane.** **MTP**: a speculative round replaces the
-//! `step` call with a `Verify` command (a `k + 1`-row forward through
-//! `Sequence::verify`) and [`crate::engine::mtp::run_round`] over the tail's
-//! rows, behind `INFERNO_MTP_K` (default 0). `RankCommand` is an enum and the
-//! `Step` arm of [`rank_main`] is where a `Verify` arm goes.
+//! **The drafted decode loop (SRV-6).** Behind `[speculation]` (default off)
+//! a greedy request's decode runs speculative rounds: [`run_drafted_round`]
+//! over the four ranks as its device ([`ClusterRounds`]) — one `Round` command
+//! a suffix or plain round, one `MtpRound` command the module's draft chain and
+//! its verify — and the round's `1..=k + 1` accepted ids are streamed one
+//! [`EngineToken`] each, so the transport emits one SSE delta a token and never
+//! one a round. The portfolio (`DrafterPortfolio`) holds the history, the
+//! drafter choice and the request's rolling acceptance for an adaptive depth;
+//! the seed is the prompt's last row. Both refusals are the request's own
+//! properties ([`speculation_refusal`]): a sampled request runs unassisted (the
+//! accept rule is greedy), and so does a prompt that prefilled in more than one
+//! forward (the draft module's KV fill and the seed read the prompt's hidden
+//! rows, which only the last forward leaves in `state.hyper`). One more cost is
+//! the draft module's KV fill over the prompt — a draft step a prompt row,
+//! published as `inferno_gpu_local_spec_draft_prefill_ns` and paid in TTFT.
+//!
+//! **The core's row bound comes from the configuration.** `INFERNO_MTP_K` is
+//! what the core's plan and `exec.Model` read to place the draft module and to
+//! admit a `k + 1`-row verify, and there is no ABI for it: [`open_cluster`]
+//! writes the depth `[speculation]` asks for before it opens the plan, and `0`
+//! (the default) is the unassisted plan and forward, byte for byte.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -106,7 +122,11 @@ use crate::cache::block::ModelIdentity;
 use crate::cache::{
     BlockPayload, CacheBudget, CacheConfig, CacheShape, HitPlan, PrefixCache, RowBytes,
 };
+use crate::engine::drafter::{
+    DraftedRound, DrafterPortfolio, MtpSeed, RoundDevice, SpeculationConfig, run_drafted_round,
+};
 use crate::engine::loaded::{BlockBytes, Checkpoint, OpenReport, Sequence, StepReport};
+use crate::engine::mtp::{MtpRound, RoundError, RoundOutcome};
 use crate::engine::{
     Engine, EngineError, EngineToken, GenerateRequest, TOKEN_FLAG_ERROR, TOKEN_FLAG_FINAL,
     TOKEN_FLAG_FIRST, TokenSink,
@@ -124,6 +144,11 @@ use crate::tokenizer::Tokenizer;
 /// cards because somebody ran it, so the load is refused until the operator
 /// sets this to `1`.
 const SHARD_LOAD_VARIABLE: &str = "INFERNO_SHARD_LOAD";
+
+/// The core's decode-form row bound and draft-module switch: read by the plan
+/// and by `exec.Model` (`core/src/mem/placement.zig`, `core/src/model/exec.zig`).
+/// The engine writes its configuration's depth here before it opens the plan.
+const CORE_ROW_BOUND_VARIABLE: &str = "INFERNO_MTP_K";
 
 /// How many ranks the layer split plans for: the four cards, one model each.
 const RANKS: usize = 4;
@@ -161,6 +186,9 @@ pub struct LocalConfig {
     /// the default — is the cache switched off, and the prompt path is then
     /// byte for byte the one before it.
     pub cache: CacheConfig,
+    /// The drafted decode loop (`[speculation]`). Speculation off — the default
+    /// — leaves the core's row bound at 0 and the decode loop as it was.
+    pub speculation: SpeculationConfig,
 }
 
 /// The startup warm-up: one short prefill and a few decode steps, run after
@@ -212,6 +240,10 @@ impl LocalEngine {
                 "max_context must be at least one token".to_owned(),
             ));
         }
+        config
+            .speculation
+            .validate()
+            .map_err(|error| EngineError::Failed(format!("speculation: {error}")))?;
         if let Some(warmup) = config.warmup.as_ref() {
             if warmup.prompt_tokens.is_empty() {
                 return Err(EngineError::Failed(
@@ -305,6 +337,13 @@ impl Engine for LocalEngine {
         };
         let stats = &self.inner.stats;
         let cache = &stats.cache;
+        let spec = &stats.speculation;
+        let spec_rounds = spec.rounds.load(Ordering::Relaxed);
+        let spec_drafts = spec.drafts.load(Ordering::Relaxed);
+        let spec_accepted = spec.accepted.load(Ordering::Relaxed);
+        let spec_emitted = spec.emitted.load(Ordering::Relaxed);
+        let spec_refills = spec.refills.load(Ordering::Relaxed);
+        let spec_refill_ns = spec.refill_ns.load(Ordering::Relaxed);
         let document = serde_json::json!({
             "inferno_gpu_local_tokens_generated":
                 stats.tokens_generated.load(Ordering::Relaxed),
@@ -336,6 +375,26 @@ impl Engine for LocalEngine {
             "inferno_gpu_local_cache_evictions": cache.evictions.load(Ordering::Relaxed),
             "inferno_gpu_local_cache_sessions": cache.sessions.load(Ordering::Relaxed),
             "inferno_gpu_local_cache_ladder": cache.ladder.load(Ordering::Relaxed),
+            "inferno_gpu_local_spec_rounds": spec_rounds,
+            "inferno_gpu_local_spec_drafts": spec_drafts,
+            "inferno_gpu_local_spec_accepted": spec_accepted,
+            "inferno_gpu_local_spec_emitted": spec_emitted,
+            "inferno_gpu_local_spec_refills": spec_refills,
+            "inferno_gpu_local_spec_refill_ns": spec_refill_ns,
+            "inferno_gpu_local_spec_draft_ns": spec.draft_ns.load(Ordering::Relaxed),
+            "inferno_gpu_local_spec_verify_ns": spec.verify_ns.load(Ordering::Relaxed),
+            "inferno_gpu_local_spec_draft_prefill_ns":
+                spec.draft_prefill_ns.load(Ordering::Relaxed),
+            // The ratios an operator reads, from the sums above: acceptance is
+            // the share of proposed drafts the target agreed with, tokens per
+            // round is the emitted ids a round, depth is the mean drafts a
+            // round ran at and the refill is the mean rollback wall of a
+            // rejected round.
+            "inferno_gpu_local_spec_acceptance": ratio(spec_accepted, spec_drafts),
+            "inferno_gpu_local_spec_tokens_per_round": ratio(spec_emitted, spec_rounds),
+            "inferno_gpu_local_spec_depth":
+                ratio(spec.depth.load(Ordering::Relaxed), spec_rounds),
+            "inferno_gpu_local_spec_refill_ms": ratio(spec_refill_ns, spec_refills) / 1e6,
         });
         document.to_string()
     }
@@ -444,6 +503,83 @@ struct Stats {
     /// The prefix cache's counters, copied out of the cache after every request
     /// so a scrape reads one consistent snapshot (`inferno_gpu_local_cache_*`).
     cache: CacheCounters,
+    /// The drafted decode loop's counters (`inferno_gpu_local_spec_*`).
+    speculation: SpecCounters,
+}
+
+/// The drafted decode loop's published counters.
+///
+/// The sums are the facts; the ratios an operator reads (`acceptance`,
+/// `tokens_per_round`, the mean depth, the mean refill) are computed from them
+/// in `metrics_json`, so a scrape cannot see a mean of two different windows.
+#[derive(Default)]
+struct SpecCounters {
+    /// Rounds the loop ran (a plain arm's one-row forward is a round too).
+    rounds: AtomicU64,
+    /// Drafts the rounds proposed.
+    drafts: AtomicU64,
+    /// Drafts the target's own rows agreed with.
+    accepted: AtomicU64,
+    /// Ids the rounds emitted: a round's accepted drafts plus the target's own
+    /// id for the first position the drafts did not cover.
+    emitted: AtomicU64,
+    /// Drafts a round ran at, summed over the rounds: the mean depth is
+    /// `depth / rounds`.
+    depth: AtomicU64,
+    /// Rounds a draft did not stand in: what a refill paid for.
+    refills: AtomicU64,
+    /// Wall of the reject-free rollback (`restore_row`) over those rounds.
+    refill_ns: AtomicU64,
+    /// Wall of the MTP chain's draft steps (module pass and band rendezvous).
+    draft_ns: AtomicU64,
+    /// Wall of the verify forwards (the plain arm's one row included).
+    verify_ns: AtomicU64,
+    /// Wall of the draft module's KV fill over the prompts.
+    draft_prefill_ns: AtomicU64,
+}
+
+impl SpecCounters {
+    /// Counts one round: the ids it proposed and kept, the depth it ran at and
+    /// the walls of its halves.
+    fn record(&self, round: &DraftedRound) {
+        let drafted = round.verify.as_ref().map_or(0, |verify| verify.drafted);
+        let verify_ns = round
+            .verify
+            .as_ref()
+            .map_or(round.step_ns, |verify| verify.verify_ns);
+        let refill_ns = round.verify.as_ref().map_or(0, |verify| verify.refill_ns);
+        let draft_ns = round.mtp.as_ref().map_or(0, |mtp| {
+            mtp.draft_ns
+                .iter()
+                .chain(mtp.band_ns.iter())
+                .fold(0u64, |sum, nanos| sum.saturating_add(*nanos))
+        });
+        let depth = u64::try_from(round.drafts.len()).unwrap_or(0);
+        let count = |value: usize| u64::try_from(value).unwrap_or(0);
+        self.rounds.fetch_add(1, Ordering::Relaxed);
+        self.drafts.fetch_add(depth, Ordering::Relaxed);
+        self.accepted
+            .fetch_add(u64::from(drafted), Ordering::Relaxed);
+        self.emitted
+            .fetch_add(count(round.emitted.len()), Ordering::Relaxed);
+        self.depth.fetch_add(depth, Ordering::Relaxed);
+        self.verify_ns.fetch_add(verify_ns, Ordering::Relaxed);
+        self.draft_ns.fetch_add(draft_ns, Ordering::Relaxed);
+        if refill_ns > 0 {
+            self.refills.fetch_add(1, Ordering::Relaxed);
+            self.refill_ns.fetch_add(refill_ns, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A sum over a count, or `0.0` before the first count: the ratio form the
+/// speculation metrics publish (`acceptance`, `tokens_per_round`, mean depth).
+fn ratio(numerator: u64, denominator: u64) -> f64 {
+    if denominator == 0 {
+        0.0
+    } else {
+        numerator as f64 / denominator as f64
+    }
 }
 
 /// The prefix cache's published counters.
@@ -472,6 +608,7 @@ impl Stats {
             decode_steps: AtomicU64::new(0),
             warmup_ms: AtomicU64::new(0),
             cache: CacheCounters::default(),
+            speculation: SpecCounters::default(),
         }
     }
 }
@@ -802,6 +939,28 @@ fn halt_failed(inner: &Inner, cluster: RankCluster, failure: ServeFailure) {
 
 /// Opens the checkpoint over the four ranks and starts their worker threads.
 fn open_cluster(config: &LocalConfig) -> Result<RankCluster, String> {
+    // **The core's decode-form row bound is read from the environment**, by the
+    // plan (`core/src/mem/placement.zig` `mtpKRequested`, which places the draft
+    // module and sizes its KV and indexer) and by `exec.Model.initLoaded` (which
+    // binds it and sets `mtp_rows_max`), and there is no ABI for it. So the
+    // configuration is the authority: the engine writes the depth its own
+    // `[speculation]` section asks for before opening the plan, and `0` (the
+    // default) is the shipped unassisted plan and forward, byte for byte.
+    //
+    // SAFETY: this runs on the engine thread before the four rank workers exist
+    // and before the plan is opened, so nothing in this process is reading the
+    // variable concurrently; the value is written once and never changes for
+    // this engine's life.
+    let row_bound = config.speculation.row_bound();
+    unsafe { std::env::set_var(CORE_ROW_BOUND_VARIABLE, row_bound.to_string()) };
+    tracing::info!(
+        row_bound,
+        enabled = config.speculation.enabled,
+        drafter = ?config.speculation.drafter,
+        k = config.speculation.k,
+        adaptive = config.speculation.adaptive,
+        "the speculative decode loop's row bound"
+    );
     let mut plan = Session::open(&config.model_path, config.context_tokens)
         .map_err(|error| format!("the checkpoint plan is refused: {error}"))?;
     if plan.rank_count() as usize != RANKS {
@@ -1086,6 +1245,22 @@ enum RankCommand {
     /// checkpoint reserve and the plan's chunk bound. Only legal with no
     /// sequence open: it is the driver's startup probe.
     Shape { block_tokens: u32 },
+    /// One drafted round's verify half: `[pending, drafts..]` through
+    /// [`crate::engine::mtp::run_round`], the accept rule and the reject-free
+    /// rollback included. An empty `drafts` is the plain one-row round.
+    Round { pending: u32, drafts: Arc<[u32]> },
+    /// One MTP round: the `k + 1`-step draft chain and its verify through
+    /// [`crate::engine::mtp::run_mtp_round`].
+    MtpRound {
+        pending: u32,
+        last_row: u32,
+        last_token: u32,
+        last_position: u32,
+        k: u32,
+    },
+    /// Fill the draft module's KV over the prompt, teacher-forced, one draft
+    /// step a prompt row ([`crate::engine::mtp::draft_prefill`]).
+    DraftPrefill { prompt: Arc<[u32]> },
     /// Close the open sequence; the rank is ready for the next request.
     Close,
     /// Stop the worker.
@@ -1101,6 +1276,9 @@ enum RankReply {
     Prefilled {
         rank: u32,
         position: u32,
+        /// Forwards this prefill command took (`OpenReport::chunks`): one means
+        /// the whole command ran in a single forward.
+        chunks: u32,
         next_token: u32,
         all_finite: bool,
         logits: Option<Vec<f32>>,
@@ -1135,6 +1313,25 @@ enum RankReply {
         /// The widest forward the plan runs (`PrefillLimits::chunk_tokens_max`):
         /// the chunk bound the cache's namespace carries.
         chunk_max: u32,
+    },
+    /// A drafted round's verify half: the round's outcome and the position the
+    /// sequence holds after its rollback.
+    Rounded {
+        rank: u32,
+        outcome: RoundOutcome,
+        position: u32,
+    },
+    /// An MTP round: the draft chain, its verify and the position after it.
+    MtpRounded {
+        rank: u32,
+        round: MtpRound,
+        position: u32,
+    },
+    /// The draft module's KV was filled over the prompt.
+    DraftPrefilled {
+        rank: u32,
+        steps: u32,
+        elapsed_ns: u64,
     },
     /// The sequence is closed.
     Closed,
@@ -1491,6 +1688,83 @@ fn answer_command(
                 },
             }
         }
+        RankCommand::Round { pending, drafts } => {
+            let Some(state) = open.as_mut() else {
+                return RankReply::Failed {
+                    rank,
+                    message: "a speculative round arrived with no sequence open".to_owned(),
+                };
+            };
+            match crate::engine::mtp::run_round(&mut state.sequence, pending, &drafts) {
+                Ok(outcome) => RankReply::Rounded {
+                    rank,
+                    outcome,
+                    position: state.sequence.position(),
+                },
+                Err(error) => RankReply::Failed {
+                    rank,
+                    message: format!("the speculative round was refused: {error}"),
+                },
+            }
+        }
+        RankCommand::MtpRound {
+            pending,
+            last_row,
+            last_token,
+            last_position,
+            k,
+        } => {
+            let Some(state) = open.as_mut() else {
+                return RankReply::Failed {
+                    rank,
+                    message: "an MTP round arrived with no sequence open".to_owned(),
+                };
+            };
+            let Ok(depth) = usize::try_from(k) else {
+                return RankReply::Failed {
+                    rank,
+                    message: format!("an MTP round of {k} drafts does not fit this machine"),
+                };
+            };
+            match crate::engine::mtp::run_mtp_round(
+                &mut state.sequence,
+                pending,
+                last_row,
+                last_token,
+                last_position,
+                depth,
+            ) {
+                Ok(round) => RankReply::MtpRounded {
+                    rank,
+                    round,
+                    position: state.sequence.position(),
+                },
+                Err(error) => RankReply::Failed {
+                    rank,
+                    message: format!("the MTP round was refused: {error}"),
+                },
+            }
+        }
+        RankCommand::DraftPrefill { prompt } => {
+            let Some(state) = open.as_mut() else {
+                return RankReply::Failed {
+                    rank,
+                    message: "a draft prefill arrived with no sequence open".to_owned(),
+                };
+            };
+            let started = Instant::now();
+            match crate::engine::mtp::draft_prefill(&mut state.sequence, &prompt) {
+                Ok(ids) => RankReply::DraftPrefilled {
+                    rank,
+                    steps: u32::try_from(ids.len()).unwrap_or(u32::MAX),
+                    elapsed_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                },
+                Err(error) => RankReply::Failed {
+                    rank,
+                    message: format!("the draft prefill was refused: {error}"),
+                },
+            }
+        }
         RankCommand::Close => {
             if let Some(state) = open.take() {
                 state.sequence.close();
@@ -1512,6 +1786,7 @@ fn prefill_reply(
     RankReply::Prefilled {
         rank,
         position: report.position,
+        chunks: report.chunks,
         next_token: report.next_token,
         all_finite: report.all_finite == 1,
         logits: (tail && gather).then(|| logits.unwrap_or(&[]).to_vec()),
@@ -1554,6 +1829,11 @@ struct OpenAnswer {
     next_token: u32,
     /// The prompt's last logits row, when the request samples.
     logits: Option<Vec<f32>>,
+    /// Forwards the last prefill command took (`OpenReport::chunks`).
+    chunks: u32,
+    /// Prompt rows the last prefill command carried: equal to the prompt's
+    /// length only when the prompt prefilled in that one command.
+    prefilled_rows: u32,
 }
 
 /// What one decode step answered.
@@ -1714,7 +1994,7 @@ fn run_open_sequence(
     // `usage.cached_tokens`: the tokens the cache served without a forward.
     let cached_tokens = plan.map_or(0, |plan| plan.hit.cached_tokens);
     let mut position = opened.position;
-    let mut token = match next_token(mode, sampler, opened.next_token, opened.logits.as_deref()) {
+    let mut pending = match next_token(mode, sampler, opened.next_token, opened.logits.as_deref()) {
         Ok(token) => token,
         Err(refusal) => {
             let failure = ServeFailure::request(format!("the sampler refused a row: {refusal}"));
@@ -1722,63 +2002,280 @@ fn run_open_sequence(
             return Err(failure);
         }
     };
+    // The drafted decode loop, when this request runs one. A request it cannot
+    // serve (a sampled one, or a prompt that prefilled in more than one
+    // forward) runs the unassisted loop below and says why in the log.
+    let mut drafted = match start_drafted(cluster, inner, mode, &prompt, &opened) {
+        Ok(drafted) => drafted,
+        Err(failure) => {
+            let _ = emit_error(sink, &failure.message);
+            return Err(failure);
+        }
+    };
     let mut policy = StopPolicy::new(request, Arc::clone(&inner.config.tokenizer));
     let mut first = true;
+    // The ids the loop has still to stream, each with the row it occupies. The
+    // unassisted loop queues one at a time; a drafted round queues the `1..=k + 1`
+    // ids its verify accepted, one `EngineToken` each, so the transport sees one
+    // SSE delta a token and never one a round.
+    let mut queued: VecDeque<(u32, u32)> = VecDeque::new();
+    queued.push_back((pending, position));
     loop {
-        let end = policy.absorb(token, position, inner.config.context_tokens);
-        let last = end != TokenEnd::Continue;
-        let mut flags = 0_u32;
-        if first {
-            flags |= TOKEN_FLAG_FIRST;
-        }
-        if last {
-            flags |= TOKEN_FLAG_FINAL;
-        }
-        inner.stats.tokens_generated.fetch_add(1, Ordering::Relaxed);
-        // The first token carries the request's cached-token count: it is what
-        // the transport reports as `usage.cached_tokens`.
-        let cached = if first { cached_tokens } else { 0 };
-        if sink
-            .blocking_send(EngineToken {
-                id: token,
-                flags,
-                cached_tokens: cached,
-            })
-            .is_err()
-        {
-            // The consumer is gone: the request is over and the caller's
-            // `close_on_ranks` frees the slot.
-            return Ok(ServeOutcome::ClientGone);
-        }
-        if last {
-            return Ok(ServeOutcome::Completed(end));
-        }
-        if cancel.load(Ordering::Acquire) {
-            return Ok(ServeOutcome::Cancelled);
-        }
-        first = false;
-        let answer = match step_on_ranks(cluster, token, gather) {
-            Ok(answer) => answer,
-            Err(failure) => {
-                let _ = emit_error(sink, &failure.message);
-                return Err(failure);
+        while let Some((token, at)) = queued.pop_front() {
+            let end = policy.absorb(token, at, inner.config.context_tokens);
+            let last = end != TokenEnd::Continue;
+            let mut flags = 0_u32;
+            if first {
+                flags |= TOKEN_FLAG_FIRST;
             }
-        };
-        inner.stats.decode_steps.fetch_add(1, Ordering::Relaxed);
-        position = answer.position;
-        if cancel.load(Ordering::Acquire) {
-            return Ok(ServeOutcome::Cancelled);
-        }
-        token = match next_token(mode, sampler, answer.next_token, answer.logits.as_deref()) {
-            Ok(token) => token,
-            Err(refusal) => {
-                let failure =
-                    ServeFailure::request(format!("the sampler refused a row: {refusal}"));
-                let _ = emit_error(sink, &failure.message);
-                return Err(failure);
+            if last {
+                flags |= TOKEN_FLAG_FINAL;
             }
-        };
+            inner.stats.tokens_generated.fetch_add(1, Ordering::Relaxed);
+            // The first token carries the request's cached-token count: it is what
+            // the transport reports as `usage.cached_tokens`.
+            let cached = if first { cached_tokens } else { 0 };
+            if sink
+                .blocking_send(EngineToken {
+                    id: token,
+                    flags,
+                    cached_tokens: cached,
+                })
+                .is_err()
+            {
+                // The consumer is gone: the request is over and the caller's
+                // `close_on_ranks` frees the slot.
+                return Ok(ServeOutcome::ClientGone);
+            }
+            if last {
+                return Ok(ServeOutcome::Completed(end));
+            }
+            if cancel.load(Ordering::Acquire) {
+                return Ok(ServeOutcome::Cancelled);
+            }
+            first = false;
+        }
+        match drafted.as_mut() {
+            Some(loop_state) => {
+                // One drafted round from `pending`, which occupies row
+                // `position`. The round's ids are the rows after it.
+                let start = position;
+                let room = inner.config.context_tokens.saturating_sub(start);
+                let max_drafts = usize::try_from(room.saturating_sub(1)).unwrap_or(0);
+                let round = match run_drafted_round(
+                    &mut loop_state.device,
+                    &mut loop_state.portfolio,
+                    pending,
+                    &mut loop_state.seed,
+                    max_drafts,
+                ) {
+                    Ok(round) => round,
+                    Err(error) => {
+                        let failure = loop_state.device.take_failure().unwrap_or_else(|| {
+                            ServeFailure::request(format!("the speculative round failed: {error}"))
+                        });
+                        let _ = emit_error(sink, &failure.message);
+                        return Err(failure);
+                    }
+                };
+                if !round.all_finite {
+                    let failure = ServeFailure::request(
+                        "a speculative round was not finite on every rank".to_owned(),
+                    );
+                    let _ = emit_error(sink, &failure.message);
+                    return Err(failure);
+                }
+                inner.stats.decode_steps.fetch_add(1, Ordering::Relaxed);
+                inner.stats.speculation.record(&round);
+                position = loop_state.device.position();
+                for (offset, id) in round.emitted.iter().enumerate() {
+                    let at = start + 1 + u32::try_from(offset).unwrap_or(0);
+                    queued.push_back((*id, at));
+                }
+                pending = *round.emitted.last().expect("a round emits an id");
+            }
+            None => {
+                let answer = match step_on_ranks(cluster, pending, gather) {
+                    Ok(answer) => answer,
+                    Err(failure) => {
+                        let _ = emit_error(sink, &failure.message);
+                        return Err(failure);
+                    }
+                };
+                inner.stats.decode_steps.fetch_add(1, Ordering::Relaxed);
+                position = answer.position;
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(ServeOutcome::Cancelled);
+                }
+                pending =
+                    match next_token(mode, sampler, answer.next_token, answer.logits.as_deref()) {
+                        Ok(token) => token,
+                        Err(refusal) => {
+                            let failure = ServeFailure::request(format!(
+                                "the sampler refused a row: {refusal}"
+                            ));
+                            let _ = emit_error(sink, &failure.message);
+                            return Err(failure);
+                        }
+                    };
+                queued.push_back((pending, position));
+            }
+        }
     }
+}
+
+/// The drafted decode loop's state for one request: the portfolio (which
+/// drafter, at which depth, over which history), the MTP seed and the four
+/// ranks as the round's device.
+///
+/// The seed is `Some` because this loop only runs over a prompt that prefilled
+/// in one forward ([`speculation_refusal`]): the prompt's last row is the last
+/// forward's, so `MtpSeed::after_prefill` names a row that exists. (A chunked
+/// prefill is the case W9-SUFFIX2's `Option<MtpSeed>` and
+/// `RoundError::MtpSeedUnavailable` exist for.)
+struct Drafted<'a> {
+    portfolio: DrafterPortfolio,
+    seed: Option<MtpSeed>,
+    device: ClusterRounds<'a>,
+}
+
+/// The four ranks as a drafted round's device ([`RoundDevice`]): one command
+/// broadcast to every rank, the tail's answer taken as the round's own, and the
+/// peers checked to have accepted the same ids.
+struct ClusterRounds<'a> {
+    cluster: &'a RankCluster,
+    /// The sequence's position after the last round, as the tail answered it.
+    position: u32,
+    /// The cluster's failure from the last round, when the round failed for the
+    /// cluster's reason rather than the accept rule's: the round itself only
+    /// knows [`RoundError::Cluster`], and the engine needs the cluster's own
+    /// failure — whether the cluster survived it decides a poisoned engine.
+    failure: Option<ServeFailure>,
+}
+
+impl ClusterRounds<'_> {
+    /// The cluster's failure from the last round, if it had one.
+    fn take_failure(&mut self) -> Option<ServeFailure> {
+        self.failure.take()
+    }
+}
+
+impl RoundDevice for ClusterRounds<'_> {
+    fn verify_round(&mut self, pending: u32, drafts: &[u32]) -> Result<RoundOutcome, RoundError> {
+        match round_on_ranks(self.cluster, pending, drafts) {
+            Ok((outcome, position)) => {
+                self.position = position;
+                Ok(outcome)
+            }
+            Err(failure) => {
+                let message = failure.message.clone();
+                self.failure = Some(failure);
+                Err(RoundError::Cluster(message))
+            }
+        }
+    }
+
+    fn mtp_round(&mut self, pending: u32, seed: MtpSeed, k: usize) -> Result<MtpRound, RoundError> {
+        match mtp_round_on_ranks(self.cluster, pending, seed, k) {
+            Ok((round, position)) => {
+                self.position = position;
+                Ok(round)
+            }
+            Err(failure) => {
+                let message = failure.message.clone();
+                self.failure = Some(failure);
+                Err(RoundError::Cluster(message))
+            }
+        }
+    }
+
+    fn position(&self) -> u32 {
+        self.position
+    }
+}
+
+/// Why a request cannot run drafted rounds, or `None` when it runs them.
+///
+/// Two refusals, both a property of the request and neither a failure: the
+/// accept rule is a greedy rule (`engine::speculate::Round`), so a sampled
+/// request runs unassisted; and the draft module's KV fill and the round's seed
+/// are the prompt's hidden rows, which only the last forward leaves in
+/// `state.hyper` — so a prompt that prefilled in more than one forward runs
+/// unassisted too.
+fn speculation_refusal(
+    mode: Mode,
+    opened: &OpenAnswer,
+    prompt_len: usize,
+    enabled: bool,
+) -> Option<&'static str> {
+    if !enabled {
+        return Some("speculation is off");
+    }
+    if !mode.is_greedy() {
+        return Some("a sampled request runs unassisted");
+    }
+    if opened.chunks != 1 || opened.prefilled_rows as usize != prompt_len {
+        return Some("the prompt prefilled in more than one forward");
+    }
+    None
+}
+
+/// Starts the drafted decode loop for one request, or answers `None` (with the
+/// reason in the log) when this request cannot run one and is served by the
+/// unassisted loop.
+///
+/// The draft module's KV is empty at a sequence's open and is not part of the
+/// target's prefill, so a deployment whose portfolio can choose the module
+/// fills it teacher-forced over the prompt before the first round
+/// ([`crate::engine::mtp::draft_prefill`]) — the cost is published as
+/// `inferno_gpu_local_spec_draft_prefill_ns` and is paid in TTFT.
+fn start_drafted<'a>(
+    cluster: &'a RankCluster,
+    inner: &'a Inner,
+    mode: Mode,
+    prompt: &Arc<[u32]>,
+    opened: &OpenAnswer,
+) -> Result<Option<Drafted<'a>>, ServeFailure> {
+    let settings = inner.config.speculation;
+    if let Some(reason) = speculation_refusal(mode, opened, prompt.len(), settings.enabled) {
+        if settings.enabled {
+            tracing::info!(
+                reason,
+                prompt_tokens = prompt.len(),
+                "the request runs unassisted"
+            );
+        }
+        return Ok(None);
+    }
+    // The draft module's KV is filled only when the portfolio can choose the
+    // module: `mtp_draft_k` is the depth its fallback chains (`mtp_k` is the
+    // core's row bound and may be non-zero for a suffix-only deployment).
+    if settings.portfolio().mtp_draft_k > 0 {
+        let nanos = draft_prefill_on_ranks(cluster, prompt)?;
+        inner
+            .stats
+            .speculation
+            .draft_prefill_ns
+            .fetch_add(nanos, Ordering::Relaxed);
+    }
+    let config = settings.portfolio();
+    let mut portfolio = if settings.adaptive {
+        DrafterPortfolio::with_adaptive(config)
+    } else {
+        DrafterPortfolio::new(config)
+    };
+    // The history starts as the prompt: a round's suffix match is against the
+    // ids the sequence holds, and the sequence's position is the prompt's.
+    portfolio.push_all(prompt);
+    Ok(Some(Drafted {
+        portfolio,
+        seed: Some(MtpSeed::after_prefill(prompt)),
+        device: ClusterRounds {
+            cluster,
+            position: opened.position,
+            failure: None,
+        },
+    }))
 }
 
 /// The next token: the device argmax on the greedy path, the host sampler on
@@ -1970,6 +2467,12 @@ fn prefill_command(
     command: RankCommand,
     gather: bool,
 ) -> Result<OpenAnswer, ServeFailure> {
+    // The rows this command carries: `Open` a whole prompt, `Append` a suffix.
+    let prefilled_rows = match &command {
+        RankCommand::Open { prompt, .. } => prompt.len(),
+        RankCommand::Append { ids, .. } => ids.len(),
+        _ => 0,
+    };
     cluster.broadcast(command);
     let tail = cluster.tail();
     let mut answer: Option<OpenAnswer> = None;
@@ -1979,6 +2482,7 @@ fn prefill_command(
             RankReply::Prefilled {
                 rank: from,
                 position,
+                chunks,
                 next_token,
                 all_finite,
                 logits,
@@ -1996,6 +2500,8 @@ fn prefill_command(
                         position,
                         next_token,
                         logits,
+                        chunks,
+                        prefilled_rows: u32::try_from(prefilled_rows).unwrap_or(0),
                     });
                 }
             }
@@ -2549,6 +3055,198 @@ fn step_on_ranks(
     Ok(answer)
 }
 
+/// One drafted round's verify half on all four ranks: every rank runs
+/// `mtp::run_round` over its own sequence, so every rank holds the same ids;
+/// the tail's answer is the round's and the peers must agree with it (a
+/// disagreement is a divergent sequence, which is a lost cluster).
+fn round_on_ranks(
+    cluster: &RankCluster,
+    pending: u32,
+    drafts: &[u32],
+) -> Result<(RoundOutcome, u32), ServeFailure> {
+    cluster.broadcast(RankCommand::Round {
+        pending,
+        drafts: Arc::from(drafts),
+    });
+    let tail = cluster.tail();
+    let mut answers: Vec<Option<(u32, RoundOutcome)>> = vec![None; cluster.parties()];
+    let mut refused: Option<String> = None;
+    for (rank, slot) in answers.iter_mut().enumerate() {
+        match receive_reply(cluster, rank)? {
+            RankReply::Rounded {
+                rank: from,
+                outcome,
+                position,
+            } => {
+                if from as usize != rank {
+                    return Err(ServeFailure::lost(format!(
+                        "rank {rank} answered as rank {from}"
+                    )));
+                }
+                if !outcome.all_finite {
+                    refused.get_or_insert(format!("rank {rank}'s round was not finite"));
+                }
+                *slot = Some((position, outcome));
+            }
+            RankReply::Failed {
+                rank: from,
+                message,
+            } => {
+                refused.get_or_insert(format!("rank {from}: {message}"));
+            }
+            other => {
+                return Err(ServeFailure::lost(format!(
+                    "rank {rank} answered a speculative round with {other:?}"
+                )));
+            }
+        }
+    }
+    if let Some(message) = refused {
+        return Err(ServeFailure::request(message));
+    }
+    let Some(Some((position, outcome))) = answers.get(tail).cloned() else {
+        return Err(ServeFailure::lost(
+            "the tail rank answered no speculative round".to_owned(),
+        ));
+    };
+    for (rank, answer) in answers.iter().enumerate() {
+        let Some((_, peer)) = answer else {
+            return Err(ServeFailure::lost(format!(
+                "rank {rank} answered no speculative round"
+            )));
+        };
+        if peer.emitted != outcome.emitted || peer.drafted != outcome.drafted {
+            return Err(ServeFailure::lost(format!(
+                "rank {rank} accepted {} drafts of {} ids, the tail {} of {}: the ranks' \
+                 sequences disagree",
+                peer.drafted,
+                peer.emitted.len(),
+                outcome.drafted,
+                outcome.emitted.len()
+            )));
+        }
+    }
+    Ok((outcome, position))
+}
+
+/// One MTP round on all four ranks: the draft chain (a four-rank band
+/// rendezvous a step) and the `k + 1`-row verify. The tail's record is the
+/// round's; the peers' must have proposed and accepted the same ids.
+fn mtp_round_on_ranks(
+    cluster: &RankCluster,
+    pending: u32,
+    seed: MtpSeed,
+    k: usize,
+) -> Result<(MtpRound, u32), ServeFailure> {
+    let depth = u32::try_from(k).map_err(|_| ServeFailure::request("an MTP depth".to_owned()))?;
+    cluster.broadcast(RankCommand::MtpRound {
+        pending,
+        last_row: seed.last_row,
+        last_token: seed.last_token,
+        last_position: seed.last_position,
+        k: depth,
+    });
+    let tail = cluster.tail();
+    let mut answers: Vec<Option<(u32, MtpRound)>> = vec![None; cluster.parties()];
+    let mut refused: Option<String> = None;
+    for (rank, slot) in answers.iter_mut().enumerate() {
+        match receive_reply(cluster, rank)? {
+            RankReply::MtpRounded {
+                rank: from,
+                round,
+                position,
+            } => {
+                if from as usize != rank {
+                    return Err(ServeFailure::lost(format!(
+                        "rank {rank} answered as rank {from}"
+                    )));
+                }
+                if !round.verify.all_finite {
+                    refused.get_or_insert(format!("rank {rank}'s MTP round was not finite"));
+                }
+                *slot = Some((position, round));
+            }
+            RankReply::Failed {
+                rank: from,
+                message,
+            } => {
+                refused.get_or_insert(format!("rank {from}: {message}"));
+            }
+            other => {
+                return Err(ServeFailure::lost(format!(
+                    "rank {rank} answered an MTP round with {other:?}"
+                )));
+            }
+        }
+    }
+    if let Some(message) = refused {
+        return Err(ServeFailure::request(message));
+    }
+    let Some(Some((position, round))) = answers.get(tail).cloned() else {
+        return Err(ServeFailure::lost(
+            "the tail rank answered no MTP round".to_owned(),
+        ));
+    };
+    for (rank, answer) in answers.iter().enumerate() {
+        let Some((_, peer)) = answer else {
+            return Err(ServeFailure::lost(format!(
+                "rank {rank} answered no MTP round"
+            )));
+        };
+        if peer.drafts != round.drafts || peer.emitted != round.emitted {
+            return Err(ServeFailure::lost(format!(
+                "rank {rank} proposed {} drafts and emitted {}, the tail {} and {}: the ranks' \
+                 sequences disagree",
+                peer.drafts.len(),
+                peer.emitted.len(),
+                round.drafts.len(),
+                round.emitted.len()
+            )));
+        }
+    }
+    Ok((round, position))
+}
+
+/// Fills the draft module's KV over the prompt on all four ranks and answers
+/// the wall time, in nanoseconds. One draft step a prompt row: the module is
+/// not part of the target's prefill, so its cache starts empty and is filled
+/// teacher-forced (`mtp::draft_prefill`).
+fn draft_prefill_on_ranks(cluster: &RankCluster, prompt: &Arc<[u32]>) -> Result<u64, ServeFailure> {
+    let replies = collective(
+        cluster,
+        RankCommand::DraftPrefill {
+            prompt: Arc::clone(prompt),
+        },
+    )?;
+    if let Some(message) = refusal_of(&replies) {
+        return Err(ServeFailure::request(message));
+    }
+    let mut elapsed: Option<u64> = None;
+    for (rank, reply) in replies.into_iter().enumerate() {
+        match reply {
+            RankReply::DraftPrefilled {
+                rank: from,
+                steps,
+                elapsed_ns,
+            } => {
+                if from as usize != rank {
+                    return Err(ServeFailure::lost(format!(
+                        "rank {rank} answered as rank {from}"
+                    )));
+                }
+                tracing::debug!(rank, steps, elapsed_ns, "the draft module's KV is filled");
+                elapsed = Some(elapsed_ns);
+            }
+            other => {
+                return Err(ServeFailure::lost(format!(
+                    "rank {rank} answered a draft prefill with {other:?}"
+                )));
+            }
+        }
+    }
+    elapsed.ok_or_else(|| ServeFailure::lost("no rank answered a draft prefill".to_owned()))
+}
+
 /// Closes the sequence on all four ranks.
 fn close_on_ranks(cluster: &RankCluster) -> Result<(), ServeFailure> {
     cluster.broadcast(RankCommand::Close);
@@ -2765,6 +3463,7 @@ mod tests {
             tokenizer: fixture(),
             warmup: None,
             cache: CacheConfig::default(),
+            speculation: SpeculationConfig::default(),
         }));
         inner.set_phase(Phase::Ready);
         let engine = handle(&inner);
@@ -2831,6 +3530,154 @@ mod tests {
         );
     }
 
+    /// An `OpenAnswer` for the refusal test: a prompt of `rows` rows prefilled
+    /// in `chunks` forwards.
+    fn open_answer(chunks: u32, rows: u32) -> OpenAnswer {
+        OpenAnswer {
+            position: 16,
+            next_token: 279,
+            logits: None,
+            chunks,
+            prefilled_rows: rows,
+        }
+    }
+
+    /// **The drafted loop's two refusals**: it is a greedy rule over the prompt
+    /// rows the last forward leaves in `state.hyper`, so a sampled request and a
+    /// prompt that prefilled in more than one forward both run the unassisted
+    /// loop — and the configuration's switch is the first answer.
+    #[test]
+    fn a_request_is_speculated_only_when_it_is_greedy_and_prefilled_in_one_forward() {
+        let one_forward = open_answer(1, 16);
+        assert_eq!(
+            speculation_refusal(Mode::greedy(), &one_forward, 16, true),
+            None,
+            "a greedy request over a one-forward prompt runs drafted rounds"
+        );
+        assert_eq!(
+            speculation_refusal(Mode::greedy(), &one_forward, 16, false),
+            Some("speculation is off"),
+            "the default configuration runs the decode loop it always ran"
+        );
+        assert_eq!(
+            speculation_refusal(Mode::temperature(0.8), &one_forward, 16, true),
+            Some("a sampled request runs unassisted"),
+            "the accept rule is a greedy rule"
+        );
+        // A prompt that took two forwards: only the last one's rows are in the
+        // hidden state the seed and the draft KV fill read.
+        assert_eq!(
+            speculation_refusal(Mode::greedy(), &open_answer(2, 16), 16, true),
+            Some("the prompt prefilled in more than one forward")
+        );
+        // A single forward of a suffix (the prefix cache's pinned tail): the
+        // forward holds the tail's rows, not the prompt's.
+        assert_eq!(
+            speculation_refusal(Mode::greedy(), &open_answer(1, 2_048), 50_000, true),
+            Some("the prompt prefilled in more than one forward")
+        );
+    }
+
+    /// **The speculation metrics**: every ratio is the sums', a fresh engine
+    /// publishes zeros rather than a NaN, and a round's ids, drafts, accepted
+    /// drafts, depth and refill are all counted.
+    #[test]
+    fn the_speculation_metrics_publish_the_rounds_sums_and_their_ratios() {
+        let inner = Arc::new(Inner::new(LocalConfig {
+            model_path: PathBuf::from("/nonexistent"),
+            context_tokens: 64,
+            tokenizer: fixture(),
+            warmup: None,
+            cache: CacheConfig::default(),
+            speculation: SpeculationConfig::default(),
+        }));
+        let engine = handle(&inner);
+        let metrics = |engine: &LocalEngine| -> serde_json::Value {
+            serde_json::from_str(&engine.metrics_json()).expect("metrics are JSON")
+        };
+        let empty = metrics(&engine);
+        assert_eq!(empty["inferno_gpu_local_spec_rounds"], 0);
+        for key in [
+            "inferno_gpu_local_spec_acceptance",
+            "inferno_gpu_local_spec_tokens_per_round",
+            "inferno_gpu_local_spec_depth",
+            "inferno_gpu_local_spec_refill_ms",
+        ] {
+            assert_eq!(
+                empty[key].as_f64(),
+                Some(0.0),
+                "{key} before any round must be zero and not a NaN: {empty}"
+            );
+        }
+        // One round: three drafts proposed, two stood, the target's own id for
+        // the third position emitted, one refill of 0.2 ms.
+        inner.stats.speculation.record(&DraftedRound {
+            kind: crate::engine::drafter::DrafterKind::Suffix,
+            emitted: vec![11, 12, 13],
+            drafts: vec![12, 13, 14],
+            matched: 4,
+            verify: Some(RoundOutcome {
+                pending: 11,
+                emitted: vec![11, 12, 13],
+                drafted: 2,
+                verified: vec![12, 13, 99],
+                verify_ns: 1_000_000,
+                refill_ns: 200_000,
+                rejected: 1,
+                all_finite: true,
+            }),
+            mtp: None,
+            step_ns: 0,
+            all_finite: true,
+        });
+        // A second round with no draft at all: the plain arm, one id.
+        inner.stats.speculation.record(&DraftedRound {
+            kind: crate::engine::drafter::DrafterKind::Plain,
+            emitted: vec![42],
+            drafts: Vec::new(),
+            matched: 0,
+            verify: None,
+            mtp: None,
+            step_ns: 500_000,
+            all_finite: true,
+        });
+        let after = metrics(&engine);
+        assert_eq!(after["inferno_gpu_local_spec_rounds"], 2);
+        assert_eq!(after["inferno_gpu_local_spec_drafts"], 3);
+        assert_eq!(after["inferno_gpu_local_spec_accepted"], 2);
+        assert_eq!(after["inferno_gpu_local_spec_emitted"], 4);
+        assert_eq!(after["inferno_gpu_local_spec_refills"], 1);
+        assert_eq!(after["inferno_gpu_local_spec_refill_ns"], 200_000);
+        assert_eq!(after["inferno_gpu_local_spec_verify_ns"], 1_500_000);
+        assert_eq!(
+            after["inferno_gpu_local_spec_acceptance"]
+                .as_f64()
+                .expect("a ratio"),
+            2.0 / 3.0
+        );
+        assert_eq!(
+            after["inferno_gpu_local_spec_tokens_per_round"]
+                .as_f64()
+                .expect("a ratio"),
+            2.0,
+            "four ids over two rounds"
+        );
+        assert_eq!(
+            after["inferno_gpu_local_spec_depth"]
+                .as_f64()
+                .expect("a ratio"),
+            1.5,
+            "three drafts over two rounds"
+        );
+        assert_eq!(
+            after["inferno_gpu_local_spec_refill_ms"]
+                .as_f64()
+                .expect("a ratio"),
+            0.2,
+            "one refill of 200 us"
+        );
+    }
+
     #[test]
     fn the_version_names_the_local_engine() {
         // `submit` on an unstarted handle is never reachable: `start` is the
@@ -2842,6 +3689,7 @@ mod tests {
             tokenizer: fixture(),
             warmup: None,
             cache: CacheConfig::default(),
+            speculation: SpeculationConfig::default(),
         }));
         let engine = LocalEngine {
             inner,
