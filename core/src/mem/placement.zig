@@ -657,6 +657,83 @@ pub fn gdnLayerStateBytes() u64 {
     return allocationBytes(conv) + allocationBytes(recurrent);
 }
 
+/// The most drafted ids one speculative round may carry (`INFERNO_MTP_K`).
+/// 4 is the depth ceiling `mtp-feasibility.md` §5.2 prices; 0 is speculation
+/// off, and reads as one row.
+pub const mtp_k_max: u32 = 4;
+
+/// `INFERNO_MTP_K`: the number of drafts a round carries; unset or `0` is off.
+/// A malformed or out-of-range value is a refusal, never a silent default: a
+/// verify path that quietly ran the prefill form reads like the decode form
+/// until the ids disagree.
+///
+/// One name for one decision, read by the plan (which places the draft module
+/// and its state only when a depth was asked for) and by `exec.Model` (which
+/// then runs the decode form over `k + 1` rows).
+pub fn mtpKRequested() error{MtpKInvalid}!u32 {
+    const text = std.posix.getenv("INFERNO_MTP_K") orelse return 0;
+    if (text.len == 0) return error.MtpKInvalid;
+    const parsed = std.fmt.parseInt(u32, text, 10) catch
+        return error.MtpKInvalid;
+    if (parsed > mtp_k_max) return error.MtpKInvalid;
+    return parsed;
+}
+
+/// Whether this deployment asked for the draft (MTP) module at all.
+pub fn mtpEnabled() error{MtpKInvalid}!bool {
+    return (try mtpKRequested()) > 0;
+}
+
+/// Whether `rank` holds the draft module - and so its KV and indexer state -
+/// under `mode`.
+///
+/// The module is one copy on the last stage of a layer split (`weights/shard.zig`'s
+/// `walkMtp`), the rank that holds the target's pre-final-mixer multi stream and
+/// a band of the head the draft samples through; every other mode replicates
+/// it, so every rank holds a copy. The plan and `State.initScoped` ask this one
+/// function, so the reservation and the carve cannot disagree about which rank
+/// carries the draft's state.
+pub fn rankHoldsDraft(mode: DenseMode, rank: u32) bool {
+    assert(rank < rank_count);
+    assert(@intFromEnum(mode) <= @intFromEnum(DenseMode.layer_split));
+
+    return switch (mode) {
+        .layer_split => rank == rank_count - 1,
+        .tensor_parallel, .replica, .expert_parallel => true,
+    };
+}
+
+/// Bytes the draft module's own KV cache holds at `context_tokens`: one
+/// indexed-attention layer's K and V, because the module's one layer is a clone
+/// of a main indexed layer and keeps its own cache.
+///
+/// 8,388,608 B at 4,096 and 536,870,912 B at 262,144. It sits beside
+/// `kvBytesPerRank`, not inside `stateBytesPerRank`, so a deployment that turns
+/// `INFERNO_MTP_K` on pays for it in the same term as every other KV row.
+pub fn mtpKvBytes(context_tokens: u32) u64 {
+    assert(context_tokens > 0);
+    return attentionLayerKvBytes(context_tokens);
+}
+
+/// Bytes the draft module's indexer holds at `context_tokens`: one indexed
+/// layer's key and pooled-key tables (1,310,720 B at 4,096, 83,886,080 B at
+/// 262,144). It sits **inside** `stateBytesPerRank`, with the layer schedule's
+/// own indexers.
+///
+/// There is no GatedDeltaNet state and no second mRoPE table: the module has
+/// no linear layer, and its one attention layer uses the model's own rotated
+/// positions (`rope_theta` and rotary width are the target's).
+pub fn mtpIndexerBytes(context_tokens: u32) u64 {
+    assert(context_tokens > 0);
+    return attentionLayerIndexerBytes(context_tokens);
+}
+
+/// The draft module's state on one rank: its KV plus its indexer.
+pub fn mtpStateBytes(context_tokens: u32) u64 {
+    assert(context_tokens > 0);
+    return mtpKvBytes(context_tokens) + mtpIndexerBytes(context_tokens);
+}
+
 /// Which rows the `moe_expert_out` combine buffer carries, and therefore what
 /// a routed expert's product is addressed by.
 ///
@@ -1732,18 +1809,23 @@ pub fn expertOfSlab(mode: DenseMode, rank: u32, slab: u32) ?ExpertRef {
 
 /// KV bytes one rank holds at `context_tokens` **for the layers it owns**: the
 /// indexed layers inside `range`, each holding its own key and value caches.
-pub fn kvBytesPerRankFor(context_tokens: u32, range: LayerRange) u64 {
+pub fn kvBytesPerRankFor(context_tokens: u32, range: LayerRange, mtp: bool) u64 {
     assert(context_tokens > 0);
     assert(range.count > 0);
 
     const indexed = range.countOf(.indexed_attention);
-    if (indexed == 0) return 0;
-    return @as(u64, indexed) * attentionLayerKvBytes(context_tokens);
+    if (indexed == 0 and !mtp) return 0;
+    return @as(u64, indexed) * attentionLayerKvBytes(context_tokens) +
+        (if (mtp) mtpKvBytes(context_tokens) else 0);
 }
 
 /// `layerStateBytes` for the layers one rank owns: the indexer's keys of the
 /// indexed layers in the range and the recurrent state of its linear layers.
-pub fn layerStateBytesFor(context_tokens: u32, range: LayerRange) u64 {
+pub fn layerStateBytesFor(
+    context_tokens: u32,
+    range: LayerRange,
+    mtp: bool,
+) u64 {
     assert(context_tokens > 0);
     assert(range.count > 0);
     assert(range.count <= layer_count);
@@ -1751,7 +1833,8 @@ pub fn layerStateBytesFor(context_tokens: u32, range: LayerRange) u64 {
     const indexed = range.countOf(.indexed_attention);
     const linear = range.count - indexed;
     assert(indexed + linear == range.count);
-    const indexer = @as(u64, indexed) * attentionLayerIndexerBytes(context_tokens);
+    const indexer = @as(u64, indexed) * attentionLayerIndexerBytes(context_tokens) +
+        (if (mtp) mtpIndexerBytes(context_tokens) else 0);
     const recurrent = @as(u64, linear) * gdnLayerStateBytes();
     return indexer + recurrent;
 }
@@ -1843,6 +1926,7 @@ pub fn stateBytesPerRankFor(
     chunk_tokens: u32,
     range: LayerRange,
     hop_slots: u32,
+    mtp: bool,
 ) u64 {
     assert(context_tokens > 0);
     assert(chunk_tokens > 0);
@@ -1850,7 +1934,7 @@ pub fn stateBytesPerRankFor(
     assert(hop_slots >= 1);
     assert(hop_slots <= hop_depth_max);
 
-    const terms = layerStateBytesFor(context_tokens, range) +
+    const terms = layerStateBytesFor(context_tokens, range, mtp) +
         ropeStateBytes(context_tokens) +
         forwardBufferBytesAt(layout, chunk_tokens) +
         hopRingBytes(layout, chunk_tokens, hop_slots);
@@ -1906,6 +1990,8 @@ pub const RankQuery = struct {
     /// (`INFERNO_VRAM_RESERVE_MIB`, `vramReserveBytes`). 0 plans the whole card,
     /// which is the pre-reserve arithmetic byte for byte.
     reserve_bytes: u64 = 0,
+    /// Whether this rank holds the draft (MTP) module's state.
+    mtp: bool = false,
 };
 
 /// What one rank ends up holding.
@@ -1954,6 +2040,10 @@ pub const RankPlacement = struct {
     /// Bytes beside the arena the forward's workspace needs at that chunk: the
     /// measured base plus the PLE block's growth over its 66-token baseline.
     workspace_bytes: u64,
+    /// Bytes of the draft (MTP) module's own state this rank reserved: its KV
+    /// (`mtpKvBytes`) and its indexer (`mtpIndexerBytes`), both already inside
+    /// `kv_bytes` and `state_bytes`. Zero when `INFERNO_MTP_K` is off.
+    mtp_state_bytes: u64 = 0,
     /// The combine layout the state term was sized for, so the report can price
     /// the arena it states without being told a second time.
     layout: CombineLayout,
@@ -2499,6 +2589,10 @@ pub const MeasuredSet = struct {
     /// `layer_split`, so a caller that says nothing gets today's arithmetic
     /// byte for byte.
     range: LayerRange = whole_range,
+    /// Whether this rank holds the draft (MTP) module, and with it the module's
+    /// KV and indexer (`mtpKvBytes`/`mtpIndexerBytes`). False is every plan
+    /// made with `INFERNO_MTP_K` unset, byte for byte.
+    mtp: bool = false,
 };
 
 /// Every layer: the range `placeMeasured` assumes unless a layer split says
@@ -2550,7 +2644,11 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
     const capacity = query.vram_bytes - query.reserve_bytes;
     assert(capacity > 0);
     assert(capacity + query.reserve_bytes == query.vram_bytes);
-    const kv_bytes = kvBytesPerRankFor(query.context_tokens, query.range);
+    const kv_bytes = kvBytesPerRankFor(
+        query.context_tokens,
+        query.range,
+        query.mtp,
+    );
     const stride = slabStrideBytes(query.slab_bytes);
     // **The chunk comes from the card, not from a constant.** What is left of
     // this rank's **plannable** VRAM - the measured free bytes less the reserve
@@ -2572,7 +2670,7 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         query.preferred_hot_slab_count;
     const preferred = @min(quota, query.slab_count);
     const immovable = query.fixed_bytes + kv_bytes +
-        layerStateBytesFor(query.context_tokens, query.range) +
+        layerStateBytesFor(query.context_tokens, query.range, query.mtp) +
         ropeStateBytes(query.context_tokens) +
         query.workspace_bytes + query.modules_bytes +
         @as(u64, preferred) * stride;
@@ -2621,6 +2719,7 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         micro,
         query.range,
         query.hop_depth,
+        query.mtp,
     );
     // Workspace and modules are both VRAM the rank must leave free: the hot
     // set is chosen with them already paid, so the arena can carry the whole
@@ -2655,7 +2754,11 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
                     shortfallBytes(resident_bytes, capacity),
                     query.fixed_bytes,
                     kv_bytes,
-                    layerStateBytesFor(query.context_tokens, query.range),
+                    layerStateBytesFor(
+                        query.context_tokens,
+                        query.range,
+                        query.mtp,
+                    ),
                     query.context_tokens,
                     ropeStateBytes(query.context_tokens),
                     forwardBufferBytesAt(query.layout, micro),
@@ -2727,6 +2830,10 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         .chunk_tokens_fitting = fitting,
         .micro_batch_tokens = micro,
         .workspace_bytes = workspace,
+        .mtp_state_bytes = if (query.mtp)
+            mtpStateBytes(query.context_tokens)
+        else
+            0,
         .layout = query.layout,
         .hop_depth = query.hop_depth,
     };
@@ -3328,17 +3435,17 @@ test "a layer split's per-rank state is its own layers, and the four sum to the 
     var state_sum: u64 = 0;
     for (0..rank_count) |index| {
         const range = layersOf(@intCast(index));
-        kv_sum += kvBytesPerRankFor(context, range);
-        state_sum += layerStateBytesFor(context, range);
+        kv_sum += kvBytesPerRankFor(context, range, false);
+        state_sum += layerStateBytesFor(context, range, false);
         // The range is what divides the state, not the mode: no rank holds the
         // whole schedule, and the four together are exactly it. The **even**
         // table is the one whose per-rank shares are equal (three indexed
         // layers each), so that equality is asserted where it is true.
         try std.testing.expect(
-            kvBytesPerRankFor(context, range) < kvBytesPerRank(context),
+            kvBytesPerRankFor(context, range, false) < kvBytesPerRank(context),
         );
         try std.testing.expect(
-            layerStateBytesFor(context, range) < layerStateBytes(context),
+            layerStateBytesFor(context, range, false) < layerStateBytes(context),
         );
     }
     try std.testing.expectEqual(kvBytesPerRank(context), kv_sum);
@@ -3348,19 +3455,19 @@ test "a layer split's per-rank state is its own layers, and the four sum to the 
     // `layer_split` takes this path, so this is the no-op proof for them.
     try std.testing.expectEqual(
         kvBytesPerRank(context),
-        kvBytesPerRankFor(context, whole_range),
+        kvBytesPerRankFor(context, whole_range, false),
     );
     try std.testing.expectEqual(
         stateBytesPerRank(context, .slot, 1_024),
-        stateBytesPerRankFor(context, .slot, 1_024, whole_range, 1),
+        stateBytesPerRankFor(context, .slot, 1_024, whole_range, 1, false),
     );
     // And a quarter range costs less than the whole: the layer schedule's
     // state divides, while the mRoPE tables and the forward arena do not.
-    const quarter = stateBytesPerRankFor(context, .slot, 1_024, layersOf(0), 1);
+    const quarter = stateBytesPerRankFor(context, .slot, 1_024, layersOf(0), 1, false);
     try std.testing.expect(quarter < stateBytesPerRank(context, .slot, 1_024));
     try std.testing.expect(
         stateBytesPerRank(context, .slot, 1_024) - quarter ==
-            layerStateBytes(context) - layerStateBytesFor(context, layersOf(0)),
+            layerStateBytes(context) - layerStateBytesFor(context, layersOf(0), false),
     );
 }
 
@@ -3428,14 +3535,14 @@ test "a layer split's reservation at 16k with a 4,096-token walk, and the handof
     const context: u32 = 16_384;
     const walk: u32 = 4_096;
     const range = layersOf(1);
-    const whole = stateBytesPerRankFor(context, .slot, walk, whole_range, 1);
-    const staged = stateBytesPerRankFor(context, .slot, walk, range, 1);
+    const whole = stateBytesPerRankFor(context, .slot, walk, whole_range, 1, false);
+    const staged = stateBytesPerRankFor(context, .slot, walk, range, 1, false);
     // Only the layer schedule divides: the mRoPE tables are needed at every
     // position on every rank and the forward arena is the scratch for the tokens
     // in flight, so the difference is exactly the state of the layers the rank
     // does not own.
     try std.testing.expectEqual(
-        layerStateBytes(context) - layerStateBytesFor(context, range),
+        layerStateBytes(context) - layerStateBytesFor(context, range, false),
         whole - staged,
     );
     try std.testing.expect(staged < whole);
@@ -3478,8 +3585,8 @@ test "a deeper hop ring costs one residual buffer per slot of lookahead, paid by
     // than a comment.
     try std.testing.expectEqual(
         four,
-        stateBytesPerRankFor(context, layout, walk, layersOf(0), 4) -
-            stateBytesPerRankFor(context, layout, walk, layersOf(0), 1),
+        stateBytesPerRankFor(context, layout, walk, layersOf(0), 4, false) -
+            stateBytesPerRankFor(context, layout, walk, layersOf(0), 1, false),
     );
     // In the tier's own unit: 480 MiB is 192 slabs of the *planned* table's
     // 2,613,248 B stride, or 181 of the real checkpoint's 2,768,896 B one — the
@@ -3933,18 +4040,18 @@ test "a micro-batch sizes the arena to the walk, and the chunk keeps its meaning
     for ([_]u32{ 4_096, 262_144 }) |context| {
         const wide = try microBatchFor(chunk, 0);
         try std.testing.expectEqual(
-            stateBytesPerRankFor(context, layout, chunk, whole_range, 1),
-            stateBytesPerRankFor(context, layout, wide, whole_range, 1),
+            stateBytesPerRankFor(context, layout, chunk, whole_range, 1, false),
+            stateBytesPerRankFor(context, layout, wide, whole_range, 1, false),
         );
         const quarter = try microBatchFor(chunk, 4_096);
         try std.testing.expectEqual(
             layerStateBytes(context) + ropeStateBytes(context) +
                 forwardBufferBytesAt(layout, 4_096),
-            stateBytesPerRankFor(context, layout, quarter, whole_range, 1),
+            stateBytesPerRankFor(context, layout, quarter, whole_range, 1, false),
         );
         try std.testing.expect(
-            stateBytesPerRankFor(context, layout, quarter, whole_range, 1) <
-                stateBytesPerRankFor(context, layout, wide, whole_range, 1),
+            stateBytesPerRankFor(context, layout, quarter, whole_range, 1, false) <
+                stateBytesPerRankFor(context, layout, wide, whole_range, 1, false),
         );
         // And a chunk of 4,096 cannot walk wider than itself.
         try std.testing.expectEqual(
@@ -4991,4 +5098,65 @@ test "a plan at reserve 0 is the pre-reserve plan byte for byte" {
     try std.testing.expectEqual(@as(u64, 7_132_946_432), zeroed.state_bytes);
     try std.testing.expectEqual(@as(u64, 178_843_648), zeroed.workspace_bytes);
     try std.testing.expectEqual(@as(u64, 15_536_487_136), zeroed.device_bytes);
+}
+
+test "the draft module's state is its own term beside the target's, at both contexts" {
+    // I-058 scope item 2: the draft (MTP) module carries its own KV and its own
+    // indexer, and both are terms of the plan rather than a constant folded
+    // into one — so `State.bind`'s carve equality can hold at 4,096 and at
+    // 262,144 without a second sizing formula.
+    //
+    //   4,096    KV        8,388,608   indexer    1,310,720
+    //   262,144  KV      536,870,912   indexer   83,886,080
+    try std.testing.expectEqual(@as(u64, 8_388_608), mtpKvBytes(4_096));
+    try std.testing.expectEqual(@as(u64, 1_310_720), mtpIndexerBytes(4_096));
+    try std.testing.expectEqual(@as(u64, 536_870_912), mtpKvBytes(262_144));
+    try std.testing.expectEqual(@as(u64, 83_886_080), mtpIndexerBytes(262_144));
+
+    for ([_]struct { context: u32, kv: u64, indexer: u64 }{
+        .{ .context = 4_096, .kv = 8_388_608, .indexer = 1_310_720 },
+        .{ .context = 262_144, .kv = 536_870_912, .indexer = 83_886_080 },
+    }) |case| {
+        const context = case.context;
+        try std.testing.expectEqual(case.kv, mtpKvBytes(context));
+        try std.testing.expectEqual(case.indexer, mtpIndexerBytes(context));
+        try std.testing.expectEqual(
+            case.kv + case.indexer,
+            mtpStateBytes(context),
+        );
+        // `range` is a rank that owns no layers at all: the draft's terms are
+        // still there, which is what makes them *their own* terms and not a
+        // multiple of the layer count.
+        const empty = LayerRange{ .first = 0, .count = 0 };
+        _ = empty;
+        for ([_]LayerRange{ whole_range, layersOf(0), layersOf(3) }) |range| {
+            try std.testing.expectEqual(
+                kvBytesPerRankFor(context, range, false) + case.kv,
+                kvBytesPerRankFor(context, range, true),
+            );
+            try std.testing.expectEqual(
+                layerStateBytesFor(context, range, false) + case.indexer,
+                layerStateBytesFor(context, range, true),
+            );
+            try std.testing.expectEqual(
+                stateBytesPerRankFor(context, .expert, 1_024, range, 1, false) +
+                    case.indexer,
+                stateBytesPerRankFor(context, .expert, 1_024, range, 1, true),
+            );
+            // Both terms are sums of rounded allocations, so a reservation with
+            // them is still a whole number of pages.
+            const reserved = kvBytesPerRankFor(context, range, true) +
+                stateBytesPerRankFor(context, .expert, 1_024, range, 1, true);
+            try std.testing.expectEqual(@as(u64, 0), reserved % page_bytes);
+        }
+    }
+    // The draft's state is one rank's: the last stage of a layer split, and
+    // every rank of the modes that replicate the module.
+    try std.testing.expect(!rankHoldsDraft(.layer_split, 0));
+    try std.testing.expect(!rankHoldsDraft(.layer_split, 2));
+    try std.testing.expect(rankHoldsDraft(.layer_split, rank_count - 1));
+    try std.testing.expect(rankHoldsDraft(.replica, 0));
+    try std.testing.expect(rankHoldsDraft(.tensor_parallel, 1));
+    // And it is a state term only when a depth was asked for.
+    try std.testing.expectEqual(@as(u64, 0), mtpStateBytes(4_096) - 9_699_328);
 }

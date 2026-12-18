@@ -181,6 +181,9 @@ pub const ShardError = error{
     /// A hot slot pinned for a slab the measurement never saw is a pool slot
     /// the tail cannot use, so the plan refuses rather than guessing.
     RouteProfileTooSparse,
+    /// `INFERNO_MTP_K` is not a depth this build has: a malformed or
+    /// out-of-range value is a refusal, never a silent default.
+    MtpKInvalid,
 };
 
 /// Where a rank keeps one tensor.
@@ -294,7 +297,12 @@ pub fn shardingFor(role: manifest.Role) placement.Sharding {
         // their output is per-head state. `walkAttention` tells the two apart;
         // the row is the block's.
         .linear_attn => .tensor_parallel,
-        // The MTP head and the vision tower are not this engine's to load.
+        // The draft (MTP) module is one copy, not a shard: under a layer split
+        // `effectiveSharding` makes it `.layer_local` on the last stage, which
+        // is the only rank that holds the pre-mixer stream the draft reads and
+        // a band of the head it samples through.
+        .mtp => .replicated,
+        // The vision tower is not this engine's to load.
         .deferred => .host_resident,
     };
 }
@@ -403,12 +411,18 @@ pub fn walkRank(
     subject: *const manifest.Manifest,
     rank: u32,
     mode: placement.DenseMode,
+    mtp: bool,
     sink: Sink,
 ) !void {
     assert(rank < rank_count);
     assert(subject.layers.len == subject.text.config.num_hidden_layers);
 
     try walkGlobal(subject, rank, mode, sink);
+    if (mtp) {
+        try walkMtp(subject, rank, mode, sink);
+    } else {
+        assert(!mtp);
+    }
     const owned = placement.layersOf(rank);
     for (subject.layers) |*layer| {
         assert(layer.index < subject.layers.len);
@@ -471,6 +485,86 @@ fn walkGlobal(
         try emitFull(mixer.mix_up, .hyper_connection_mixer, null, sink);
     } else {
         assert(mode == .layer_split);
+    }
+}
+
+/// The speculative-decoding (MTP) module: two `fc` projections, two pre-norms,
+/// its own final mixer, and one indexed-attention layer — both hyper blocks,
+/// nine attention/indexer tensors, the router, the shared expert and all 512
+/// FP8-blockwise experts with their `128 x 128` inverse scales.
+///
+/// **Whose bytes these are.** `placement.rankHoldsDraft`: under a layer split
+/// the module is one rank's, whole - the last stage, which holds the target's
+/// pre-final-mixer multi stream the draft consumes, the final mixer and a vocab
+/// band of the head it samples through. That is `effectiveSharding`'s
+/// `.layer_local` for `.mtp` (nothing else is layer-local in the design's
+/// policy), 2,698,026,496 B = 974 of that rank's expert slabs. Every other mode
+/// replicates it, which is what `shardingFor(.mtp)` names.
+///
+/// **Walked only at `INFERNO_MTP_K > 0`.** With the switch off the plan is the
+/// one that shipped, byte for byte: the module's 2.7 GB does not take 811 slabs
+/// off the tail's fetch pool for a pass nothing runs.
+///
+/// The tensors live in three files (`model-00009` 9, `model-00010` 20, the
+/// 53.7 GB `model-fp8-mtp-ple` 3,072); each emitted item carries its own
+/// `TensorRef`, whose `file_index` is what the loader's copy reads, so spanning
+/// files is the walk's own doing and not a special case in the copy.
+fn walkMtp(
+    subject: *const manifest.Manifest,
+    rank: u32,
+    mode: placement.DenseMode,
+    sink: Sink,
+) !void {
+    assert(rank < rank_count);
+    const module = if (subject.mtp) |*bound| bound else return;
+    if (!placement.rankHoldsDraft(mode, rank)) return;
+    assert(module.layer.experts.len == subject.text.config.num_experts);
+
+    try emitFull(module.fc_embedding, .mtp, null, sink);
+    try emitFull(module.fc_hidden, .mtp, null, sink);
+    try emitFull(module.pre_norm_embedding, .mtp, null, sink);
+    try emitFull(module.pre_norm_hidden, .mtp, null, sink);
+    try emitFull(module.mixer.norm, .mtp, null, sink);
+    try emitFull(module.mixer.mix_down, .mtp, null, sink);
+    try emitFull(module.mixer.mix_up, .mtp, null, sink);
+
+    const layer = &module.layer;
+    for ([_]struct { block: *const manifest.HyperConnection }{
+        .{ .block = &layer.attn_hyper_connection },
+        .{ .block = &layer.mlp_hyper_connection },
+    }) |entry| {
+        try emitFull(entry.block.block_inject, .mtp, null, sink);
+        try emitFull(entry.block.norm, .mtp, null, sink);
+        try emitFull(entry.block.mix_down, .mtp, null, sink);
+        try emitFull(entry.block.mix_up, .mtp, null, sink);
+    }
+    for ([_]manifest.TensorRef{
+        layer.self_attn.q_proj,
+        layer.self_attn.k_proj,
+        layer.self_attn.v_proj,
+        layer.self_attn.o_proj,
+        layer.self_attn.q_norm,
+        layer.self_attn.k_norm,
+        layer.self_attn.indexer_qk_proj,
+        layer.self_attn.indexer_q_norm,
+        layer.self_attn.indexer_k_norm,
+        layer.router_gate,
+        layer.shared_expert.gate_proj,
+        layer.shared_expert.up_proj,
+        layer.shared_expert.down_proj,
+        layer.shared_expert_gate,
+    }) |ref| {
+        try emitFull(ref, .mtp, null, sink);
+    }
+    for (layer.experts) |*expert| {
+        for ([_]manifest.Fp8BlockProjection{
+            expert.gate_proj,
+            expert.up_proj,
+            expert.down_proj,
+        }) |projection| {
+            try emitFull(projection.weight, .mtp, null, sink);
+            try emitFull(projection.scale_inv, .mtp, null, sink);
+        }
     }
 }
 
@@ -779,6 +873,21 @@ pub const Accounting = struct {
     device_bytes_all: u64 = 0,
     /// Of which the region that cannot move: everything that is not a slab.
     fixed_bytes: u64 = 0,
+    /// Alignment padding **inside** the fixed region: the bytes `ExtentSink`
+    /// spends rounding each fixed tensor's slot up to `alignment_bytes`.
+    ///
+    /// Not part of `fixed_bytes`, because that number is the checkpoint's own
+    /// byte sum and is what `checkCompleteness` reconciles against the
+    /// manifest; but the arena has to hold the padding too, so the region is
+    /// sized from `fixed_bytes + fixed_padding_bytes`. With the 3,101 tensors
+    /// of the draft module (1,536 of them 200-byte FP8 inverse scales, which
+    /// round to 208) the padding outgrew the 4,095 B the page rounding used to
+    /// absorb and the extent cursor passed the region the arena was sized for.
+    fixed_padding_bytes: u64 = 0,
+    /// Where the fixed region's cursor stands after the walk: the same sum the
+    /// extent pass computes, accumulated here once so the arena is sized from
+    /// it before the extents exist.
+    fixed_cursor: u64 = 0,
     /// Bytes this rank gathers out of the read-only mapping.
     mapping_bytes: u64 = 0,
     /// Slabs this rank owns.
@@ -893,6 +1002,16 @@ const CountSink = struct {
         }
         switch (item.storage) {
             .device_fixed => {
+                // The same alignment `ExtentSink.add` takes for the same item,
+                // from the same walk order, so the two cursors cannot disagree.
+                const slot = std.mem.alignForward(
+                    u64,
+                    self.accounting.fixed_cursor,
+                    alignment_bytes,
+                );
+                self.accounting.fixed_padding_bytes += slot + bytes -
+                    (self.accounting.fixed_cursor + bytes);
+                self.accounting.fixed_cursor = slot + bytes;
                 self.accounting.fixed_bytes += bytes;
                 self.accounting.device_bytes_all += bytes;
             },
@@ -924,13 +1043,14 @@ pub fn account(
     subject: *const manifest.Manifest,
     rank: u32,
     mode: placement.DenseMode,
+    mtp: bool,
     members: ?[]const dense_fp8.Member,
 ) !Accounting {
     assert(rank < rank_count);
     assert(subject.layers.len > 0);
 
     var counter = CountSink{ .members = members };
-    try walkRank(subject, rank, mode, counter.sink());
+    try walkRank(subject, rank, mode, mtp, counter.sink());
     const slab = try slabBytes(subject);
     if (counter.accounting.slab_count == 0) {
         return ShardError.slab_layout_mismatch;
@@ -957,7 +1077,7 @@ pub fn account(
         assert(counter.accounting.device_bytes_all ==
             counter.accounting.fixed_bytes + slab_total);
     }
-    try checkCompleteness(&counter.accounting, subject, mode, rank);
+    try checkCompleteness(&counter.accounting, subject, mode, rank, mtp);
     return counter.accounting;
 }
 
@@ -1376,6 +1496,7 @@ pub fn buildSlabIndex(
 fn expectedRankBytes(
     subject: *const manifest.Manifest,
     mode: placement.DenseMode,
+    mtp: bool,
 ) !u64 {
     assert(subject.layers.len > 0);
     assert(subject.total(.deferred).count > 0);
@@ -1387,6 +1508,9 @@ fn expectedRankBytes(
         } else {
             assert(role != .deferred);
         }
+        // The draft module is walked only at `INFERNO_MTP_K > 0`; with the
+        // switch off its bytes are in no rank's accounting either.
+        if (role == .mtp and !mtp) continue;
         text_bytes += subject.total(role).bytes;
     }
     var split_bytes: u64 = subject.total(.expert).bytes;
@@ -1511,6 +1635,7 @@ fn layerTensorBytes(layer: *const manifest.Layer) u64 {
 fn expectedRankBytesScoped(
     subject: *const manifest.Manifest,
     rank: u32,
+    mtp: bool,
 ) u64 {
     assert(rank < rank_count);
     assert(subject.layers.len == placement.layer_count);
@@ -1527,6 +1652,9 @@ fn expectedRankBytesScoped(
         const mixer = &subject.final_mixer;
         total += mixer.norm.byte_len + mixer.mix_down.byte_len +
             mixer.mix_up.byte_len;
+        // The draft module is the last stage's whole (`walkMtp`), and the plan
+        // walks it only when a draft depth was asked for.
+        if (mtp) total += subject.total(.mtp).bytes;
     } else {
         assert(rank + 1 < rank_count);
     }
@@ -1539,7 +1667,10 @@ fn expectedRankBytesScoped(
 
 /// The whole deployment's bytes under a layer split: every text tensor once,
 /// plus the embedding row on each of the four ranks.
-fn expectedDeploymentBytesScoped(subject: *const manifest.Manifest) u64 {
+fn expectedDeploymentBytesScoped(
+    subject: *const manifest.Manifest,
+    mtp: bool,
+) u64 {
     assert(subject.layers.len == placement.layer_count);
 
     var layers: u64 = 0;
@@ -1550,7 +1681,7 @@ fn expectedDeploymentBytesScoped(subject: *const manifest.Manifest) u64 {
     const deployment = @as(u64, rank_count) * subject.embed_tokens.byte_len +
         subject.lm_head.byte_len +
         mixer.norm.byte_len + mixer.mix_down.byte_len + mixer.mix_up.byte_len +
-        layers;
+        layers + (if (mtp) subject.total(.mtp).bytes else 0);
     assert(deployment > 0);
     return deployment;
 }
@@ -1562,6 +1693,7 @@ fn checkCompleteness(
     subject: *const manifest.Manifest,
     mode: placement.DenseMode,
     rank: u32,
+    mtp: bool,
 ) !void {
     assert(accounting.tensors > 0);
     assert(accounting.device_bytes_all > 0);
@@ -1575,9 +1707,9 @@ fn checkCompleteness(
     // it asserts the mode replicates its dense set; a layer split's expectation
     // is its own range's, so the whole-model form is never asked for one.
     const expected = (if (mode == .layer_split)
-        expectedRankBytesScoped(subject, rank)
+        expectedRankBytesScoped(subject, rank, mtp)
     else
-        try expectedRankBytes(subject, mode)) - accounting.convertedBytesFreed();
+        try expectedRankBytes(subject, mode, mtp)) - accounting.convertedBytesFreed();
     const actual = accounting.device_bytes_all + accounting.mapping_bytes;
     if (actual != expected) {
         std.debug.print(
@@ -1754,6 +1886,7 @@ fn collectExtents(
     slab_bytes_total: u64,
     hot: placement.HotSet,
     mode: placement.DenseMode,
+    mtp: bool,
     members: ?[]const dense_fp8.Member,
 ) ![]Extent {
     assert(rank < rank_count);
@@ -1764,14 +1897,14 @@ fn collectExtents(
         .members = members,
         .fixed_region_bytes = std.mem.alignForward(
             u64,
-            accounting.fixed_bytes,
+            accounting.fixed_bytes + accounting.fixed_padding_bytes,
             placement.page_bytes,
         ),
         .slab_stride_bytes = placement.slabStrideBytes(slab_bytes_total),
         .hot = hot,
     };
     errdefer collector.extents.deinit();
-    try walkRank(subject, rank, mode, collector.sink());
+    try walkRank(subject, rank, mode, mtp, collector.sink());
     // The fixed region holds exactly the bytes the accounting pass summed, plus
     // the padding between tensors.
     assert(collector.fixed_cursor <= collector.fixed_region_bytes);
@@ -1854,6 +1987,11 @@ pub const Shards = struct {
     /// gives exactly those bytes to the fetch pool; `false` is the pre-split
     /// shape (`INFERNO_HOT_SLABS=0`), where the pool keeps its old cap.
     hot_split: bool,
+    /// Whether the draft (MTP) module was walked (`INFERNO_MTP_K > 0`). The
+    /// binder reads the plan's own answer rather than the environment a second
+    /// time: a walk and a bind that disagreed about the module would shift
+    /// every extent after it.
+    mtp: bool,
 
     pub fn free(self: *Shards, allocator: std.mem.Allocator) void {
         assert(self.ranks.len == rank_count);
@@ -1899,6 +2037,7 @@ pub fn plan(
             },
         );
     }
+    const mtp = placement.mtpEnabled() catch return ShardError.MtpKInvalid;
     const hot_request = try hotSlabRequest();
     const hot_policy = try hotPolicyRequest();
     if (hot_policy == .demand and hot_request != .preferred) {
@@ -2095,6 +2234,7 @@ pub fn plan(
         .context_tokens = context_tokens,
         .mode = mode,
         .hot_split = hot_split,
+        .mtp = mtp,
     };
     var ready: u32 = 0;
     errdefer for (self.ranks[0..ready]) |*rank| rank.free(allocator);
@@ -2115,6 +2255,7 @@ pub fn plan(
             context_tokens,
             self.slab_bytes,
             mode,
+            mtp and placement.rankHoldsDraft(mode, @intCast(index)),
             hot_request,
             demands[index],
             chunk_request,
@@ -2156,9 +2297,10 @@ pub fn plan(
                 subject,
                 mode,
                 rank.rank,
+                mtp and placement.rankHoldsDraft(mode, rank.rank),
             );
         }
-        const expected = expectedDeploymentBytesScoped(subject);
+        const expected = expectedDeploymentBytesScoped(subject, mtp);
         if (total != expected) {
             std.debug.print(
                 "shard: the four ranks account for {d} B against {d} B of " ++
@@ -2476,6 +2618,7 @@ fn planRank(
     context_tokens: u32,
     slab_bytes_total: u64,
     mode: placement.DenseMode,
+    mtp: bool,
     hot_request: HotRequest,
     demand: ?DemandRank,
     chunk_request: u32,
@@ -2496,20 +2639,24 @@ fn planRank(
         break :blk whitelist.items();
     } else null;
 
-    const accounting = try account(subject, rank, mode, members);
-    // The fixed region starts on a page boundary, and that rounding is VRAM
-    // the placement has to leave free just like the forward's workspace; both
-    // are handed to it so the hot set is sized with them already paid.
+    const accounting = try account(subject, rank, mode, mtp, members);
+    // The fixed region holds each tensor's slot rounded to `alignment_bytes`
+    // (what `ExtentSink` writes) and starts on a page boundary: that rounding is
+    // VRAM the placement has to leave free just like the forward's workspace,
+    // so both are handed to it and the hot set is sized with them already paid.
+    const fixed_padded = accounting.fixed_bytes +
+        accounting.fixed_padding_bytes;
+    assert(fixed_padded == accounting.fixed_cursor);
     const fixed_region = std.mem.alignForward(
         u64,
-        accounting.fixed_bytes,
+        fixed_padded,
         placement.page_bytes,
     );
-    const page_pad = fixed_region - accounting.fixed_bytes;
+    const page_pad = fixed_region - fixed_padded;
     const record = try placement.placeMeasured(.{
         .vram_bytes = vram_bytes,
         .reserve_bytes = reserve_bytes,
-        .fixed_bytes = accounting.fixed_bytes,
+        .fixed_bytes = fixed_padded,
         .slab_bytes = slab_bytes_total,
         .slab_count = accounting.slab_count,
         .context_tokens = context_tokens,
@@ -2558,6 +2705,9 @@ fn planRank(
         // reservation, so `placeMeasured` sizes the expert pool *after* them and
         // the depth shows up as slabs rather than as a silently larger arena.
         .hop_depth = hop_depth,
+        // The draft module's state is this rank's exactly when the walk emitted
+        // the module here (`placement.rankHoldsDraft`).
+        .mtp = mtp,
     });
     // The residency map the loader fills and the tier admits, built from the
     // count the placement decided on: one number, one set.
@@ -2580,6 +2730,7 @@ fn planRank(
         slab_bytes_total,
         hot,
         mode,
+        mtp,
         members,
     );
     errdefer allocator.free(extents);
@@ -3304,10 +3455,12 @@ test "the policy maps every role onto the placement's sharding" {
     //
     //   host (4)       embed_tokens, ngram_table, ngram_index, ngram_scale
     //   parallel (3)   lm_head and linear_attn (tensor), expert (expert)
-    //   replicated(15) both hyper-connection blocks, the mixer, the router, the
+    //   replicated(16) both hyper-connection blocks, the mixer, the router, the
     //                  shared expert and its gate, q/k/v/o, attn_norm, the
-    //                  indexer, and the three PLE tensors
-    //   deferred (1)   not this engine's to load
+    //                  indexer, the three PLE tensors, and the draft (MTP)
+    //                  module - one copy, `.layer_local` on the last stage
+    //                  under a layer split
+    //   deferred (1)   not this engine's to load (the vision tower)
     //
     // The four host roles are the gather-only ones: one row per token, read out
     // of the mapping, so no rank spends VRAM on them. Everything that a kernel
@@ -3336,7 +3489,7 @@ test "the policy maps every role onto the placement's sharding" {
     }
     try std.testing.expectEqual(@as(u32, 4), host);
     try std.testing.expectEqual(@as(u32, 3), parallel);
-    try std.testing.expectEqual(@as(u32, 15), replicated);
+    try std.testing.expectEqual(@as(u32, 16), replicated);
     try std.testing.expectEqual(@as(u32, 1), deferred);
     // No role may fall outside the three buckets, whatever `shardingFor` grows.
     try std.testing.expectEqual(
@@ -3506,8 +3659,13 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
     // Every rank: one whole copy of what is replicated, a quarter of what is
     // not, and its own expert shard. Pinned to the checkpoint's own bytes.
     //
-    //   fixed     6,821,103,360 = replicated 6,220,138,240 + a quarter of the
+    //   fixed     9,519,129,856 = replicated 8,918,164,736 + a quarter of the
     //                            sliced set 600,965,120
+    //                            (the replicated set now carries the draft (MTP)
+    //                            module whole, 2,698,026,496 B: it is one copy,
+    //                            `.layer_local` on the last stage under a layer
+    //                            split, and the design table's TP row replicates
+    //                            it like any other non-sliced tensor)
     //   slabs    16,987,078,656 = 6,144 slabs of 2,764,824 shipped NVFP4
     //   mapping  52,471,644,442 = embed 1,271,398,400 + table 51,200,245,760
     //                            + 282 B of index and scale
@@ -3518,7 +3676,7 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
     // the difference, 235,929,600 B, exactly as the plan change says.
     for (&plan_shards.ranks) |*rank| {
         try std.testing.expectEqual(
-            @as(u64, 6_821_103_360),
+            @as(u64, 9_519_129_856),
             rank.accounting.fixed_bytes,
         );
         try std.testing.expectEqual(
@@ -3558,7 +3716,7 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
     // One rank's device bytes: the checkpoint's text weights are 129.04 GB,
     // of which a rank holds 23.81 GB and gathers 52.47 GB from the mapping.
     try std.testing.expectEqual(
-        @as(u64, 23_808_182_016),
+        @as(u64, 26_506_208_512),
         plan_shards.device_bytes_checkpoint,
     );
     try std.testing.expectEqual(
@@ -3566,8 +3724,17 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
         plan_shards.mapping_bytes_checkpoint,
     );
     try std.testing.expectEqual(
-        @as(u64, 3_595_888_608),
+        @as(u64, 897_862_112),
         plan_shards.deferred_bytes,
+    );
+    // The draft module's bytes are a role of their own now, not deferred.
+    try std.testing.expectEqual(
+        @as(u64, 2_698_026_496),
+        loaded.manifest.total(.mtp).bytes,
+    );
+    try std.testing.expectEqual(
+        @as(u64, 3_101),
+        loaded.manifest.total(.mtp).count,
     );
 
     // --- replica mode: every non-expert tensor whole on every rank ----------
@@ -3600,10 +3767,10 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
         replica.slab_count,
     );
     const dense_whole: u64 = 1_271_398_400 + 36 * 31_457_280;
-    const replica_fixed = @as(u64, 6_821_103_360) +
+    const replica_fixed = @as(u64, 9_519_129_856) +
         @divExact(dense_whole, 4) * 3;
     try std.testing.expectEqual(
-        @as(u64, 8_623_998_720),
+        @as(u64, 11_322_025_216),
         replica_fixed,
     );
     for (&replica.ranks, 0..) |*rank, index| {
@@ -3646,7 +3813,13 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
         // rank. This is replica mode's claim, stated over the walk itself:
         // first row zero, row count the tensor's own.
         var whole = WholeSink{};
-        try walkRank(&loaded.manifest, @intCast(index), .replica, whole.sink());
+        try walkRank(
+            &loaded.manifest,
+            @intCast(index),
+            .replica,
+            false,
+            whole.sink(),
+        );
         try std.testing.expect(whole.count > 0);
         try std.testing.expect(
             whole.count > 1_000,
@@ -4316,7 +4489,7 @@ test "the real checkpoint's layer-split plan gives each rank its own layers" {
         const range = placement.layersOf(rank.rank);
         // The KV is this rank's indexed layers only.
         try std.testing.expectEqual(
-            placement.kvBytesPerRankFor(16_384, range),
+            placement.kvBytesPerRankFor(16_384, range, false),
             rank.kv_bytes,
         );
         // The tier addresses this rank's own layers, 512 experts each. The
