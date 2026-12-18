@@ -297,18 +297,15 @@ impl MtpSeed {
     }
 
     /// The seed after a prompt of `prompt` tokens that prefilled in `chunks`
-    /// forwards: the single-forward seed, refused by name for a chunked
-    /// prefill rather than seeding a row that does not exist.
-    pub fn after_prefill_chunks(prompt: &[u32], chunks: u32) -> Result<Self, String> {
-        if chunks != 1 {
-            return Err(format!(
-                "a {}-token prompt prefilled in {chunks} chunks: state.hyper holds the last \
-                 chunk's rows, so the MTP seed row is not the prompt's last row and the Rust ABI \
-                 does not report it (pin INFERNO_CHUNK_TOKENS >= the prompt to run MTP over it)",
-                prompt.len()
-            ));
+    /// forwards: `Some` for a one-forward prefill, `None` (`run_drafted_round`'s
+    /// "seed unknown") for a chunked one — the last chunk's last row is not the
+    /// prompt's last row and the Rust ABI does not report it.
+    pub fn after_prefill_chunks(prompt: &[u32], chunks: u32) -> Option<Self> {
+        if chunks == 1 {
+            Some(Self::after_prefill(prompt))
+        } else {
+            None
         }
-        Ok(Self::after_prefill(prompt))
     }
 }
 
@@ -411,15 +408,21 @@ pub struct DraftedRound {
 /// the round emitted.
 ///
 /// `pending` is the id at the sequence's current position: the id the last step
-/// or round emitted, which the sequence has not appended yet. The seed is only
-/// read on an MTP round; it is kept up to date on every kind so a round that
-/// falls back to plain or to the suffix drafter still leaves the module a seed
-/// its next round can chain from.
+/// or round emitted, which the sequence has not appended yet.
+///
+/// **The seed is read only on an MTP round and is `None` until one forward's
+/// hidden rows are known.** After a prompt that prefilled in one chunk the
+/// caller seeds it ([`MtpSeed::after_prefill`]); after a *chunked* prefill the
+/// seed row is the last chunk's, which the Rust ABI does not report, so the
+/// caller passes `None` and the first round runs the suffix drafter or a plain
+/// step — whose verify rows are known, and which sets the seed for every round
+/// after it. An MTP round chosen while the seed is `None` is refused by name
+/// rather than seeded at a row the last forward did not write.
 pub fn run_drafted_round(
     sequence: &mut Sequence<'_>,
     portfolio: &mut DrafterPortfolio,
     pending: u32,
-    seed: &mut MtpSeed,
+    seed: &mut Option<MtpSeed>,
 ) -> Result<DraftedRound, RoundError> {
     // The history must end at `pending`: the round drafts the token that
     // follows it, so the suffix match is against the history including it.
@@ -432,11 +435,11 @@ pub fn run_drafted_round(
             let mut rows = Vec::with_capacity(found.drafts.len() + 1);
             rows.push(pending);
             rows.extend_from_slice(&found.drafts);
-            *seed = MtpSeed {
+            *seed = Some(MtpSeed {
                 last_row: u32::try_from(stood).expect("a hidden row"),
                 last_token: rows[stood],
                 last_position: sequence.position() - 1,
-            };
+            });
             DraftedRound {
                 kind: DrafterKind::Suffix,
                 emitted: verify.emitted.clone(),
@@ -449,19 +452,22 @@ pub fn run_drafted_round(
             }
         }
         Chosen::Mtp { k } => {
+            let Some(at) = *seed else {
+                return Err(RoundError::MtpSeedUnavailable);
+            };
             let round = run_mtp_round(
                 sequence,
                 pending,
-                seed.last_row,
-                seed.last_token,
-                seed.last_position,
+                at.last_row,
+                at.last_token,
+                at.last_position,
                 k,
             )?;
-            *seed = MtpSeed {
+            *seed = Some(MtpSeed {
                 last_row: round.last_row,
                 last_token: round.last_token,
                 last_position: sequence.position() - 1,
-            };
+            });
             DraftedRound {
                 kind: DrafterKind::Mtp,
                 emitted: round.emitted.clone(),
@@ -479,11 +485,11 @@ pub fn run_drafted_round(
             // whose id every rank holds (`step`'s argmax is the tail's alone).
             let (rows, report) = sequence.verify(&[pending])?;
             assert_eq!(rows.len(), 1, "a one-row verify answers one id");
-            *seed = MtpSeed {
+            *seed = Some(MtpSeed {
                 last_row: 0,
                 last_token: pending,
                 last_position: sequence.position() - 1,
-            };
+            });
             DraftedRound {
                 kind: DrafterKind::Plain,
                 emitted: vec![rows[0]],
@@ -733,8 +739,8 @@ mod tests {
     }
 
     /// `MtpSeed::after_prefill` names the prefill's last row, the seed the
-    /// measurement harness hands the first round; a chunked prefill is refused
-    /// by name rather than seeded at a row the last forward did not write.
+    /// measurement harness hands the first round; a chunked prefill has no
+    /// seed (its row is the last chunk's, which the ABI does not report).
     #[test]
     fn the_seed_after_a_prefill_is_its_last_row() {
         let prompt = [10u32, 11, 12, 13];
@@ -747,11 +753,11 @@ mod tests {
                 last_position: 3
             }
         );
-        assert_eq!(MtpSeed::after_prefill_chunks(&prompt, 1), Ok(seed));
-        let refused = MtpSeed::after_prefill_chunks(&prompt, 2).expect_err("two chunks");
-        assert!(
-            refused.contains("chunks"),
-            "the refusal names the reason: {refused}"
+        assert_eq!(MtpSeed::after_prefill_chunks(&prompt, 1), Some(seed));
+        assert_eq!(
+            MtpSeed::after_prefill_chunks(&prompt, 2),
+            None,
+            "a chunked prefill's seed row is the last chunk's, which the ABI does not report"
         );
     }
 
