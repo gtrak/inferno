@@ -80,7 +80,8 @@ pub struct OpenReport {
     pub position: u32,
     /// The argmax of the prompt's last logits row.
     pub next_token: u32,
-    /// 1 when every layer of every chunk stayed finite.
+    /// 1 when every layer this rank walked stayed finite in every chunk (the
+    /// rank's own scope mask: on a layer split that is its 14/12/10/12 layers).
     pub all_finite: u32,
     /// That argmax's logit value.
     pub next_value: f32,

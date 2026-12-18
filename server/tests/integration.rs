@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use inferno_server::config::{Config, EngineKind, LogConfig, LogFormat, MetricsConfig};
-use inferno_server::engine::{Engine, MockConfig, MockEngine};
+use inferno_server::engine::{Engine, EngineError, GenerateRequest, MockConfig, MockEngine};
 use inferno_server::server::{AppState, Server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -624,6 +624,124 @@ async fn health_is_alive_and_readiness_tracks_the_engine() {
 
     harness.stop().await;
     warm.stop().await;
+}
+
+/// An engine that is still loading and says so, the way `LocalEngine` does
+/// while it copies the checkpoint into four cards.
+struct LoadingEngine;
+
+impl Engine for LoadingEngine {
+    fn version(&self) -> String {
+        "inferno-loading 0.0.0".to_owned()
+    }
+
+    fn submit(
+        &self,
+        _req_id: u64,
+        _req: GenerateRequest,
+    ) -> Result<(), inferno_server::engine::EngineError> {
+        Err(inferno_server::engine::EngineError::NotInitialised)
+    }
+
+    fn cancel(&self, _req_id: u64) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn metrics_json(&self) -> String {
+        String::from("{\"inferno_gpu_local_ready\": 0}")
+    }
+
+    fn ready(&self) -> bool {
+        false
+    }
+
+    fn not_ready_reason(&self) -> Option<String> {
+        Some("the checkpoint is loading".to_owned())
+    }
+}
+
+#[tokio::test]
+async fn healthz_is_503_until_ready_and_names_the_engines_reason() {
+    // Loading: 503 with the engine's own reason in the body.
+    let loading = Harness::start(Arc::new(LoadingEngine), 4).await;
+    let response = request(loading.address, "GET", "/healthz", None).await;
+    assert_eq!(response.status, 503, "{}", response.text());
+    let body = response.json();
+    assert_eq!(body["status"], "not_ready");
+    assert_eq!(body["reason"], "the checkpoint is loading");
+    loading.stop().await;
+
+    // Ready: 200, the same answer `/readyz` gives.
+    let warm = Harness::quick().await;
+    let response = request(warm.address, "GET", "/healthz", None).await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    let body = response.json();
+    assert_eq!(body["status"], "ready");
+    assert_eq!(body["model"], "inferno-fixture");
+    assert!(
+        body["engine"]
+            .as_str()
+            .expect("engine")
+            .starts_with("inferno-mock"),
+        "healthz reports the engine version: {body}"
+    );
+    warm.stop().await;
+}
+
+#[tokio::test]
+async fn stats_reports_requests_tokens_ttft_and_tpot() {
+    let harness = Harness::quick().await;
+    let response = request(
+        harness.address,
+        "POST",
+        "/v1/chat/completions",
+        Some(chat_body(11, false)),
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.text());
+
+    let response = request(harness.address, "GET", "/v1/stats", None).await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    let body = response.json();
+    assert_eq!(body["model"], "inferno-fixture");
+    assert_eq!(body["engine"]["kind"], "mock");
+    assert_eq!(body["engine"]["ready"], true);
+    assert!(body["engine"]["reason"].is_null());
+    assert_eq!(body["requests"]["ok"], 1);
+    assert_eq!(body["tokens_generated"], 11);
+    assert_eq!(body["queue_depth"], 0);
+    assert_eq!(body["in_flight"], 0);
+    assert_eq!(body["engine_errors"], 0);
+    // One request: one TTFT, and ten gaps between eleven tokens.
+    assert_eq!(body["ttft_seconds"]["count"], 1);
+    assert!(
+        body["ttft_seconds"]["mean"]
+            .as_f64()
+            .is_some_and(|mean| mean > 0.0),
+        "TTFT must be a positive mean: {body}"
+    );
+    assert_eq!(body["tpot_seconds"]["count"], 10);
+    assert!(
+        body["tpot_seconds"]["mean"]
+            .as_f64()
+            .is_some_and(|mean| mean > 0.0),
+        "TPOT must be a positive mean: {body}"
+    );
+    assert!(
+        body["engine_metrics"]["inferno_gpu_mock_tokens_emitted"]
+            .as_u64()
+            .is_some_and(|count| count >= 11),
+        "the engine's own counters must be carried: {body}"
+    );
+
+    // A request with no tokens observed yet has a null mean, not a zero one.
+    let cold = Harness::quick().await;
+    let body = request(cold.address, "GET", "/v1/stats", None).await.json();
+    assert_eq!(body["ttft_seconds"]["count"], 0);
+    assert!(body["ttft_seconds"]["mean"].is_null());
+    assert!(body["tpot_seconds"]["mean"].is_null());
+    harness.stop().await;
+    cold.stop().await;
 }
 
 #[tokio::test]

@@ -1,8 +1,9 @@
 //! The HTTP surface.
 //!
 //! `/v1/chat/completions` and `/v1/completions` generate, `/v1/models` describes
-//! the model, `/health` and `/readyz` are probes, `/metrics` exports Prometheus
-//! text. Errors use the OpenAI envelope with the status the situation deserves.
+//! the model, `/health` and `/readyz`/`/healthz` are probes, `/metrics` exports
+//! Prometheus text and `/v1/stats` the same counters as JSON. Errors use the
+//! OpenAI envelope with the status the situation deserves.
 
 pub mod chat;
 pub mod completions;
@@ -10,6 +11,7 @@ pub mod errors;
 pub mod generate;
 pub mod health;
 pub mod models;
+pub mod stats;
 
 use std::sync::Arc;
 
@@ -30,8 +32,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/chat/completions", post(chat::chat_completions))
         .route("/v1/completions", post(completions::completions))
         .route("/v1/models", get(models::list_models))
+        .route("/v1/stats", get(stats::stats))
         .route("/health", get(health::health))
         .route("/readyz", get(health::ready))
+        .route("/healthz", get(health::ready))
         .route("/metrics", get(metrics))
         .with_state(state)
 }

@@ -160,6 +160,7 @@ fn generation_stream(
             min_p: plan.sampling.min_p,
             seed: plan.sampling.seed,
             stop_token_ids: plan.stop_token_ids.clone(),
+            stop_strings: plan.stop_strings.clone(),
             stream: plan.stream,
             priority: 0,
             sink,

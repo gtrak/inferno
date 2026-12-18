@@ -41,7 +41,11 @@ pub enum ValueSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum EngineKind {
-    /// The real Zig core through the C ABI.
+    /// The real checkpoint over four in-process rank worker threads
+    /// (`engine::LocalEngine`): the loaded-model API, layer split 14/12/10/12.
+    Local,
+    /// The real Zig core through the C ABI (issue I-15; the core does not
+    /// export that ABI yet, so this refuses to start).
     Zig,
     /// A deterministic GPU-free engine, for tests and benchmarks.
     Mock,
@@ -50,6 +54,7 @@ pub enum EngineKind {
 impl std::fmt::Display for EngineKind {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Local => write!(formatter, "local"),
             Self::Zig => write!(formatter, "zig"),
             Self::Mock => write!(formatter, "mock"),
         }
@@ -207,11 +212,16 @@ include!(concat!(env!("OUT_DIR"), "/core_variables.rs"));
 /// The generated half above cannot take a name away from this one, so the
 /// hand-maintained list shrinks only when a name's reader stops being spelled
 /// as a bare `getenv` call in `core/src`.
-const FOREIGN_VARIABLES: [(&str, &str); 63] = [
+const FOREIGN_VARIABLES: [(&str, &str); 65] = [
     ("alloc_debug", "core/testing_alloc.zig"),
     ("allow_stale", "host/perf/freshness.rs (I-086 escape hatch)"),
     ("bench", "core/kernels/{gemv,moe}.zig benchmark switch"),
     ("chunk_tokens", "core/weights/shard.zig (I-119 chunk arm)"),
+    (
+        "decode_ids",
+        "host/src/bin/perfbench.rs: prints the tail rank's argmax sequence \
+         (INFERNO_DECODE_IDS)",
+    ),
     (
         "dense_int8",
         "core/weights/dense_int8.zig: the Q8_0 dense arm",
@@ -248,6 +258,12 @@ const FOREIGN_VARIABLES: [(&str, &str); 63] = [
         "hyper_layout",
         "core/kernels/elementwise.zig: the one-term block on its conflict-free \
          layout (default off, read through `hyper_mma_layout_variable`)",
+    ),
+    (
+        "hyper_read_fused",
+        "core/kernels/elementwise.zig: the one-term block with its scale pass \
+         folded into the `down` staging loop (read through \
+         `hyper_mma_read_fused_variable`)",
     ),
     (
         "expert_mma",
@@ -416,7 +432,7 @@ impl Default for Config {
             max_concurrent_requests: 8,
             max_context: 32768,
             kv_bytes: 4 * 1024 * 1024 * 1024,
-            engine: EngineKind::Zig,
+            engine: EngineKind::Local,
             log: LogConfig::default(),
             metrics: MetricsConfig::default(),
             request_timeout_ms: 120_000,

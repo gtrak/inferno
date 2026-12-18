@@ -17,6 +17,7 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prometheus_client::registry::Registry;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Status label of `inferno_requests_total`.
 #[derive(Debug, Clone, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -34,6 +35,15 @@ pub struct Metrics {
     tokens_generated: Counter,
     ttft: Histogram,
     inter_token: Histogram,
+    /// Nanosecond sums and counts beside the two histograms.
+    ///
+    /// `prometheus_client`'s `Histogram::sum`/`count` are compiled only under
+    /// its `test-util` feature, so `/v1/stats` cannot read them back out of the
+    /// registry. These mirror the same observations in the units a mean needs.
+    ttft_nanos: AtomicU64,
+    ttft_count: AtomicU64,
+    inter_token_nanos: AtomicU64,
+    inter_token_count: AtomicU64,
     queue_depth: Gauge,
     in_flight: Gauge,
     engine_errors: Counter,
@@ -107,6 +117,10 @@ impl Metrics {
             tokens_generated,
             ttft,
             inter_token,
+            ttft_nanos: AtomicU64::new(0),
+            ttft_count: AtomicU64::new(0),
+            inter_token_nanos: AtomicU64::new(0),
+            inter_token_count: AtomicU64::new(0),
             queue_depth,
             in_flight,
             engine_errors,
@@ -144,11 +158,17 @@ impl Metrics {
     /// Records the TTFT of one request.
     pub fn observe_ttft(&self, seconds: f64) {
         self.ttft.observe(seconds);
+        self.ttft_nanos
+            .fetch_add(nanos_of(seconds), Ordering::Relaxed);
+        self.ttft_count.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Records the gap between two tokens.
     pub fn observe_inter_token(&self, seconds: f64) {
         self.inter_token.observe(seconds);
+        self.inter_token_nanos
+            .fetch_add(nanos_of(seconds), Ordering::Relaxed);
+        self.inter_token_count.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts one engine failure.
@@ -165,6 +185,80 @@ impl Metrics {
     pub fn enter_queue(&self) {
         self.queue_depth.inc();
     }
+
+    /// The counters and histograms as a value, for `/v1/stats`.
+    ///
+    /// `/metrics` is the Prometheus text of the same registry; this is the
+    /// structured copy for a caller that wants `ttft` and `tpot` as numbers
+    /// rather than as a bucket series to reduce.
+    pub fn snapshot(&self) -> MetricsSnapshot {
+        let requests = ["ok", "client_gone", "timeout", "error", "rejected"]
+            .into_iter()
+            .map(|status| {
+                let count = self
+                    .requests
+                    .get_or_create(&RequestStatus {
+                        status: status.to_owned(),
+                    })
+                    .get();
+                (status.to_owned(), count)
+            })
+            .collect();
+        MetricsSnapshot {
+            requests,
+            tokens_generated: self.tokens_generated.get(),
+            ttft_count: self.ttft_count.load(Ordering::Relaxed),
+            ttft_sum: self.ttft_nanos.load(Ordering::Relaxed) as f64 / 1e9,
+            inter_token_count: self.inter_token_count.load(Ordering::Relaxed),
+            inter_token_sum: self.inter_token_nanos.load(Ordering::Relaxed) as f64 / 1e9,
+            queue_depth: self.queue_depth.get(),
+            in_flight: self.in_flight.get(),
+            engine_errors: self.engine_errors.get(),
+        }
+    }
+}
+
+/// A duration in whole nanoseconds, saturating at `u64::MAX` and flooring a
+/// negative or non-finite value to zero (a clock that went backwards is not a
+/// latency).
+fn nanos_of(seconds: f64) -> u64 {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return 0;
+    }
+    let nanos = seconds * 1e9;
+    if nanos >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        nanos as u64
+    }
+}
+
+/// What [`Metrics::snapshot`] hands out: the control plane's counters as plain
+/// numbers.
+///
+/// `ttft_*` and `inter_token_*` are the two histograms' `count` and `sum`, so a
+/// mean is one division: TTFT is `ttft_sum / ttft_count` and TPOT (the mean
+/// gap between tokens) is `inter_token_sum / inter_token_count`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetricsSnapshot {
+    /// One `(status, count)` pair per status the registry was born with.
+    pub requests: Vec<(String, u64)>,
+    /// Tokens the engine emitted over every request, finished or not.
+    pub tokens_generated: u64,
+    /// Requests whose first token arrived (the TTFT histogram's count).
+    pub ttft_count: u64,
+    /// Sum of those TTFTs, in seconds.
+    pub ttft_sum: f64,
+    /// Inter-token gaps recorded (one per token after a request's first).
+    pub inter_token_count: u64,
+    /// Sum of those gaps, in seconds.
+    pub inter_token_sum: f64,
+    /// Admitted requests still waiting for their first token.
+    pub queue_depth: i64,
+    /// Requests holding an admission permit.
+    pub in_flight: i64,
+    /// Engine failures reported through the token callback or `submit`.
+    pub engine_errors: u64,
 }
 
 impl Default for Metrics {
