@@ -496,9 +496,12 @@ fn the_mtp_driver_measures_a_burst_with_and_without_the_draft() {
                     by_depth[(*depth as usize).min(k as usize)] += 1;
                 }
                 eprintln!(
-                    "rank {}: draft depth per round {by_depth:?} over {} round(s) (depth 1..={k})",
+                    "rank {}: draft depth per round {by_depth:?} over {} round(s) (depth 1..={k}); \
+                     first {}: {:?}",
                     run.rank,
                     run.k_per_round.len(),
+                    run.k_per_round.len().min(12),
+                    &run.k_per_round[..run.k_per_round.len().min(12)],
                 );
             }
             // **Conditional per-index acceptance**: draft `i` is compared only
