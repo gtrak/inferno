@@ -81,15 +81,16 @@ fn prompt(directory: &Path, name: &str) -> Vec<u32> {
 }
 
 /// The portfolio configuration of the arm `INFERNO_DRAFTER` selects, from the
-/// environment's depths. `plain` drafts nothing; `suffix` drops the MTP depth so
-/// the portfolio falls through to a plain step; `mtp` drops the suffix depth;
-/// `auto` keeps both, which is the engine's own rule.
+/// environment's depths. `plain` drafts nothing; `suffix` drops the portfolio's
+/// MTP fallback (the core's `INFERNO_MTP_K` row bound stays, so a `k = 8` suffix
+/// round is legal) and `mtp` drops the suffix depth; `auto` keeps both, which is
+/// the engine's own rule.
 fn portfolio_config(arm: &str) -> Result<DrafterConfig, String> {
     let environment = DrafterConfig::from_env().map_err(|error| error.to_string())?;
     match arm.to_ascii_lowercase().as_str() {
         "auto" => Ok(environment),
         "suffix" => Ok(DrafterConfig {
-            mtp_k: 0,
+            mtp_draft_k: 0,
             ..environment
         }),
         "mtp" => Ok(DrafterConfig {
@@ -98,7 +99,7 @@ fn portfolio_config(arm: &str) -> Result<DrafterConfig, String> {
         }),
         "plain" => Ok(DrafterConfig {
             suffix_drafts: 0,
-            mtp_k: 0,
+            mtp_draft_k: 0,
             ..environment
         }),
         other => Err(format!(
@@ -260,7 +261,7 @@ impl RankThread<'_> {
         // forward's walk is all `state.hyper` holds): refuse the arm by name
         // rather than seeding a row that does not exist.
         let open = sequence.open_report();
-        let mut seed = if config.mtp_k > 0 {
+        let mut seed = if config.mtp_draft_k > 0 {
             MtpSeed::after_prefill_chunks(prompt, open.chunks)
                 .map_err(|reason| format!("rank {rank}: {reason}"))?
         } else {
@@ -451,7 +452,7 @@ fn the_suffix_driver_measures_a_burst_with_and_without_the_drafter() {
              ms/token), {} rounds (suffix {} / mtp {} / plain {}); plain step {:.2} ms; verify \
              {:.2} ms; refills {}",
             run.rank,
-            (config.suffix_drafts, config.mtp_k),
+            (config.suffix_drafts, config.mtp_draft_k),
             run.ids.len(),
             run.decode_ns as f64 / 1e9,
             tps,
@@ -476,7 +477,7 @@ fn the_suffix_driver_measures_a_burst_with_and_without_the_drafter() {
         if run.rounds == 0 {
             continue;
         }
-        let max_drafts = config.suffix_drafts.max(config.mtp_k).max(1);
+        let max_drafts = config.suffix_drafts.max(config.mtp_draft_k).max(1);
         let mut counts = vec![0usize; max_drafts + 2];
         for emitted in &run.emitted_per_round {
             counts[*emitted.min(&(max_drafts + 1))] += 1;
