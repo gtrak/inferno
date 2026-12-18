@@ -105,6 +105,66 @@ comptime {
     assert(@alignOf(F32GroupPair) == 8);
 }
 
+/// One group of the **row-batched fused gate/up** grouped decode GEMV
+/// (`GemvF32GroupPairRows` in `kernels/gemv.cu`): one expert's two matrices,
+/// the m rows of the activation each of its pairs reads, and the first `act`
+/// row its `silu(gate) * up` products land in.
+///
+/// It carries `F32GroupPair`'s operands plus the row list and the two row
+/// counts, and no arithmetic of its own: each row's word is the fused single-row
+/// kernel's word for that pair.
+pub const F32GroupPairRows = extern struct {
+    w_packed_gate: u64,
+    w_scales_gate: u64,
+    w_packed_up: u64,
+    w_scales_up: u64,
+    x_rows: u64,
+    gate_scale_2: f32,
+    up_scale_2: f32,
+    act_first: i32,
+    m: i32,
+};
+
+/// Bytes one `F32GroupPairRows` record occupies; `kernels/gemv.cu`
+/// static-asserts the same number against its own struct.
+pub const f32_group_pair_rows_bytes: u64 = 56;
+
+comptime {
+    assert(@sizeOf(F32GroupPairRows) == f32_group_pair_rows_bytes);
+    assert(@alignOf(F32GroupPairRows) == 8);
+}
+
+/// One group of the **row-batched** grouped decode GEMV (`GemvF32GroupRows` in
+/// `kernels/gemv.cu`): one expert's matrix, the m `act` rows of its pairs (a
+/// contiguous block from `x_first`) and the m destination rows it scatters to.
+///
+/// The activation rows are contiguous because the fused gate/up launch wrote
+/// them back to back; the destinations are the layer's `moe_expert_out` rows
+/// and are a scatter, so they come from the route-pair table.
+pub const F32GroupRows = extern struct {
+    w_packed: u64,
+    w_scales: u64,
+    y_rows: u64,
+    scale_2: f32,
+    x_first: i32,
+    m: i32,
+    pad: i32,
+};
+
+/// Bytes one `F32GroupRows` record occupies; `kernels/gemv.cu` static-asserts
+/// the same number against its own struct.
+pub const f32_group_rows_bytes: u64 = 40;
+
+comptime {
+    assert(@sizeOf(F32GroupRows) == f32_group_rows_bytes);
+    assert(@alignOf(F32GroupRows) == 8);
+}
+
+/// Activation rows a block of the row-batched grouped decode GEMV stages at
+/// once (`gemv_group_rows_tile` in `kernels/gemv.cu`): a group past the tile
+/// loops over its rows a tile at a time.
+pub const group_rows_tile: u32 = 2;
+
 /// Activation rows one pass of the token-tiled forms accumulates at once
 /// (`gemv_tile_tokens` in `kernels/gemv.cu`). Those kernels put the weight rows
 /// on the grid and the token in the inner loop, so each decoded weight is used
@@ -359,6 +419,10 @@ pub const Kernels = struct {
     nvfp4_f32_split_rows_tiled: kernel.Function,
     nvfp4_f32_split_grouped: kernel.Function,
     nvfp4_f32_split_grouped_gate_up: kernel.Function,
+    /// The row-batched forms of those two: an m-row group per expert, the weight
+    /// stream read once per expert.
+    nvfp4_f32_split_grouped_rows: kernel.Function,
+    nvfp4_f32_split_grouped_gate_up_rows: kernel.Function,
     fp8_blockwise: kernel.Function,
     fp8_rows: kernel.Function,
     fp8_rows_f32: kernel.Function,
@@ -376,6 +440,9 @@ pub const Kernels = struct {
     q8_rows_tiled_f32: kernel.Function,
     q8_rows_f32x: kernel.Function,
     q8_qsplit_f32x: kernel.Function,
+    /// The row-batched form of `q8_qsplit_f32x`: the interleaved `q_proj` over
+    /// `m` f32 activation rows in one launch.
+    q8_qsplit_f32x_rows: kernel.Function,
     q8_pair_f32x: kernel.Function,
     q8_rows_tiled_f32x: kernel.Function,
     q8_rows_mma: kernel.Function,
@@ -430,6 +497,8 @@ pub const Kernels = struct {
             .nvfp4_f32_split_rows_tiled = try module.function("gemv_nvfp4_f32_split_rows_tiled"),
             .nvfp4_f32_split_grouped = try module.function("gemv_nvfp4_f32_split_grouped"),
             .nvfp4_f32_split_grouped_gate_up = try module.function("gemv_nvfp4_f32_split_grouped_gate_up"),
+            .nvfp4_f32_split_grouped_rows = try module.function("gemv_nvfp4_f32_split_grouped_rows"),
+            .nvfp4_f32_split_grouped_gate_up_rows = try module.function("gemv_nvfp4_f32_split_grouped_gate_up_rows"),
             .fp8_blockwise = try module.function("gemv_fp8_blockwise_bf16"),
             .fp8_rows = try module.function("gemv_fp8_rows"),
             .fp8_rows_f32 = try module.function("gemv_fp8_rows_f32"),
@@ -447,6 +516,7 @@ pub const Kernels = struct {
             .q8_rows_tiled_f32 = try module.function("gemv_q8_rows_tiled_f32"),
             .q8_rows_f32x = try module.function("gemv_q8_rows_f32x"),
             .q8_qsplit_f32x = try module.function("gemv_q8_qsplit_f32x"),
+            .q8_qsplit_f32x_rows = try module.function("gemv_q8_qsplit_f32x_rows"),
             .q8_pair_f32x = try module.function("gemv_q8_pair_f32x"),
             .q8_rows_tiled_f32x = try module.function("gemv_q8_rows_tiled_f32x"),
             .q8_rows_mma = try module.function("gemv_q8_rows_mma"),
@@ -1009,6 +1079,135 @@ pub fn nvfp4StageBytes(k: u32) u32 {
     assert(bytes > 0);
     assert(bytes <= std.math.maxInt(u32));
     return @intCast(bytes);
+}
+
+/// Dynamic shared bytes the **row-batched** grouped kernels stage a group's
+/// rows in: `rows` of `nvfp4StageBytes(k)`. The launch declares the tile's
+/// bytes; a group with fewer rows uses a prefix of them, and one with more
+/// loops a tile at a time.
+///
+pub fn nvfp4StageRowsBytes(k: u32, rows: u32) u32 {
+    assert(rows > 0);
+
+    const bytes: u64 = @as(u64, rows) * nvfp4StageBytes(k);
+    assert(bytes > 0);
+    assert(bytes <= std.math.maxInt(u32));
+    return @intCast(bytes);
+}
+
+/// Launches `gemv_nvfp4_f32_split_grouped_gate_up_rows`: **one launch for
+/// `group_count` experts' gate, up and `silu(gate) * up` over every row routed
+/// to each**, the row-batched form of `launchGemvNvfp4F32SplitGroupedGateUp`.
+///
+/// The grid, the block and the shared-memory stage are the one-row kernel's over
+/// an `F32GroupPairRows` table: `.y` is the group (one expert), and one group's
+/// `m` rows share the weight stream a `gemv_group_rows_tile`-row stage at a
+/// time. `x` is the activation matrix the group row indices name, `y` the matrix
+/// the `act` rows live in.
+///
+/// Every destination word is the fused single-row kernel's word for the same
+/// pair (`the row-batched grouped nvfp4 gemv is bit-identical to one launch per
+/// expert and row`), so the launch is a batching lever and nothing else.
+pub fn launchGemvNvfp4F32SplitGroupedGateUpRows(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    groups: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    n: u32,
+    k: u32,
+    group_count: u32,
+) kernel.KernelError!void {
+    assert(n > 0);
+    assert(k > 0);
+    assert(group_count > 0);
+    assert(@intFromPtr(stream.handle) != 0);
+
+    assert(n % lanes_per_row == 0);
+    assert(k % 32 == 0);
+    assert(groups.pointer % @alignOf(F32GroupPairRows) == 0);
+    assert(groups.bytes >= @as(u64, group_count) * f32_group_pair_rows_bytes);
+    assert(x.pointer % vector_alignment == 0);
+    assert(y.pointer % vector_alignment == 0);
+
+    var groups_arg = groups.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(n);
+    var k_arg: c_int = @intCast(k);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&groups_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+    };
+    assert(parameters.len == 5);
+
+    const row_blocks = gridRows(n, rows_per_block);
+    const passes =
+        groupedRowBlockPasses(row_blocks, group_count, grouped_fused_target_blocks);
+    try kernels.nvfp4_f32_split_grouped_gate_up_rows.launch(
+        .{ gridRows(row_blocks, passes), group_count, 1 },
+        .{ block_threads, 1, 1 },
+        nvfp4StageRowsBytes(k, group_rows_tile),
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_nvfp4_f32_split_grouped_rows`: **one launch for
+/// `group_count` experts' down projections over every row routed to each**, the
+/// row-batched form of `launchGemvNvfp4F32SplitGrouped`.
+///
+/// `x` is the matrix the groups' contiguous `act` rows live in (`x_first`) and
+/// `y` the matrix `y_rows` indexes; the weight stream is read once per expert
+/// per `gemv_group_rows_tile` rows, as the fused gate/up launch reads it.
+pub fn launchGemvNvfp4F32SplitGroupedRows(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    groups: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    n: u32,
+    k: u32,
+    group_count: u32,
+) kernel.KernelError!void {
+    assert(n > 0);
+    assert(k > 0);
+    assert(group_count > 0);
+    assert(@intFromPtr(stream.handle) != 0);
+
+    assert(n % lanes_per_row == 0);
+    assert(k % 32 == 0);
+    assert(groups.pointer % @alignOf(F32GroupRows) == 0);
+    assert(groups.bytes >= @as(u64, group_count) * f32_group_rows_bytes);
+    assert(x.pointer % vector_alignment == 0);
+    assert(y.pointer % vector_alignment == 0);
+
+    var groups_arg = groups.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(n);
+    var k_arg: c_int = @intCast(k);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&groups_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+    };
+    assert(parameters.len == 5);
+
+    const row_blocks = gridRows(n, rows_per_block);
+    const passes = groupedRowBlockPasses(row_blocks, group_count, grouped_target_blocks);
+    try kernels.nvfp4_f32_split_grouped_rows.launch(
+        .{ gridRows(row_blocks, passes), group_count, 1 },
+        .{ block_threads, 1, 1 },
+        nvfp4StageRowsBytes(k, group_rows_tile),
+        stream.handle,
+        parameters[0..],
+    );
 }
 
 /// Launches `gemv_nvfp4_f32_split_rows_tiled`: the same product with the weight
@@ -2351,6 +2550,71 @@ pub fn launchGemvQ8QSplitF32x(
 
     try kernels.q8_qsplit_f32x.launch(
         .{ gridRows(shape.n, rows_per_block), 1, 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_q8_qsplit_f32x_rows`: the interleaved `q_proj` over `rows`
+/// f32 activation rows in one launch - the `k + 1`-row verify form of
+/// `launchGemvQ8QSplitF32x`.
+///
+/// `query` and `gate` are `[rows][row_stride]` accumulators and `row_stride`
+/// is their width (the attention block's `num_heads * head_dim`), so batch row
+/// `b`'s head block lands at `b * row_stride + head * head_dim`. Every word is
+/// the single-row launch's word for the same row: the kernel runs the same
+/// `gemv_q8_row_acc_f32x` and only the store's base differs.
+pub fn launchGemvQ8QSplitF32xRows(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    query: *const cuda_context.DeviceBuffer,
+    gate: *const cuda_context.DeviceBuffer,
+    shape: Shape,
+    head_dim: u32,
+    rows: u32,
+    row_stride: u32,
+) kernel.KernelError!void {
+    assert(rows > 0);
+    checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_f32);
+    assert(head_dim > 0);
+    assert(shape.n % (2 * head_dim) == 0);
+    assert(row_stride >= shape.n / 2);
+    assert(query.pointer % vector_alignment == 0);
+    assert(gate.pointer % vector_alignment == 0);
+    assert(query.bytes >= @as(u64, rows) * row_stride * f32_bytes);
+    assert(gate.bytes >= @as(u64, rows) * row_stride * f32_bytes);
+
+    var weight_arg = weight.pointer;
+    var scale_arg = block_scale.pointer;
+    var x_arg = x.pointer;
+    var query_arg = query.pointer;
+    var gate_arg = gate.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var head_arg: c_int = @intCast(head_dim);
+    var rows_arg: c_int = @intCast(rows);
+    var stride_arg: c_int = @intCast(row_stride);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&query_arg),
+        @ptrCast(&gate_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&head_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&stride_arg),
+    };
+    assert(parameters.len == 10);
+
+    try kernels.q8_qsplit_f32x_rows.launch(
+        .{ gridRows(shape.n, rows_per_block), rows, 1 },
         .{ block_threads, 1, 1 },
         0,
         stream.handle,
@@ -9783,6 +10047,165 @@ test "the interleaved-block int8 gemv is bit-identical to one launch per head an
     // A head dim that does not fill a grid block of 32 rows and a head count
     // whose blocks do not fill the last one, so the padding path is compared too.
     try checkQHeadsQ8Split(&harness, 3, 24, 640);
+    // The row-batched form at the verify's row counts, against the same eager
+    // launches the single-row form is compared to.
+    try std.testing.expectEqualStrings(
+        "gemv_q8_qsplit_f32x_rows",
+        std.mem.span(harness.kernels.q8_qsplit_f32x_rows.name),
+    );
+    try checkQHeadsQ8SplitRows(&harness, 24, 256, 2560, 2);
+    try checkQHeadsQ8SplitRows(&harness, 24, 256, 2560, 5);
+    try checkQHeadsQ8SplitRows(&harness, 3, 24, 640, 3);
+}
+
+/// Byte-for-byte comparison of `gemv_q8_qsplit_f32x_rows` against one
+/// `gemv_q8_rows_f32x` launch per (row, head, half), the launches a multi-row
+/// `projectQHeads` issues today.
+fn checkQHeadsQ8SplitRows(
+    harness: *Harness,
+    heads: u32,
+    head_dim: u32,
+    k: u32,
+    rows: u32,
+) !void {
+    assert(heads > 0 and head_dim > 0 and k > 0);
+    assert(rows > 1);
+
+    const allocator = std.testing.allocator;
+    const width: u32 = heads * head_dim;
+    const shape = Shape{ .n = 2 * width, .k = k };
+    var weights_random = std.Random.DefaultPrng.init(0x0092_3500 + shape.n + k);
+    var activation_random = std.Random.DefaultPrng.init(0x0092_3501 + shape.n + k);
+    var prepared = try prepareQ8(
+        allocator,
+        shape,
+        rows,
+        weights_random.random(),
+        activation_random.random(),
+    );
+    defer prepared.deinit();
+
+    const weights = try upload(&harness.stream, prepared.blob);
+    defer weights.free();
+    const scales = viewAfter(weights, prepared.codes_bytes);
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(prepared.activation));
+    defer x.free();
+    const total: u64 = @as(u64, rows) * width * f32_bytes;
+    const eager_query = try cuda_context.DeviceBuffer.allocate(allocBytes(total));
+    defer eager_query.free();
+    const eager_gate = try cuda_context.DeviceBuffer.allocate(allocBytes(total));
+    defer eager_gate.free();
+    const split_query = try cuda_context.DeviceBuffer.allocate(allocBytes(total));
+    defer split_query.free();
+    const split_gate = try cuda_context.DeviceBuffer.allocate(allocBytes(total));
+    defer split_gate.free();
+
+    const blocks_per_row: u64 = @as(u64, k) / dense_int8.block_elements;
+    const block_shape = Shape{ .n = head_dim, .k = k };
+    for (0..rows) |row| {
+        const x_row = subView(x, row * k * f32_bytes, k * f32_bytes);
+        const query_row = subView(
+            eager_query,
+            row * width * f32_bytes,
+            width * f32_bytes,
+        );
+        const gate_row = subView(
+            eager_gate,
+            row * width * f32_bytes,
+            width * f32_bytes,
+        );
+        for (0..heads) |head| {
+            const start: u64 = @as(u64, head) * 2 * head_dim;
+            try launchGemvQ8RowsF32x(
+                &harness.kernels,
+                &harness.stream,
+                &viewAfter(weights, start * @as(u64, k)),
+                &viewAfter(scales, start * blocks_per_row * f32_bytes),
+                &x_row,
+                null,
+                &query_row,
+                null,
+                width,
+                @intCast(head * head_dim),
+                block_shape,
+                1,
+                null,
+            );
+            try launchGemvQ8RowsF32x(
+                &harness.kernels,
+                &harness.stream,
+                &viewAfter(weights, (start + head_dim) * @as(u64, k)),
+                &viewAfter(scales, (start + head_dim) * blocks_per_row * f32_bytes),
+                &x_row,
+                null,
+                &gate_row,
+                null,
+                width,
+                @intCast(head * head_dim),
+                block_shape,
+                1,
+                null,
+            );
+        }
+    }
+    try launchGemvQ8QSplitF32xRows(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &scales,
+        &x,
+        &split_query,
+        &split_gate,
+        shape,
+        head_dim,
+        rows,
+        width,
+    );
+    try harness.stream.synchronize();
+
+    const expected = try allocator.alloc(f32, @intCast(@as(u64, rows) * width));
+    defer allocator.free(expected);
+    const measured = try allocator.alloc(f32, expected.len);
+    defer allocator.free(measured);
+    const sides = [_][2]*const cuda_context.DeviceBuffer{
+        .{ &eager_query, &split_query },
+        .{ &eager_gate, &split_gate },
+    };
+    for (sides, 0..) |side, side_index| {
+        try download(&harness.stream, side[0], std.mem.sliceAsBytes(expected));
+        try download(&harness.stream, side[1], std.mem.sliceAsBytes(measured));
+        if (!std.mem.eql(
+            u8,
+            std.mem.sliceAsBytes(expected),
+            std.mem.sliceAsBytes(measured),
+        )) {
+            var first_bad: usize = 0;
+            while (first_bad < expected.len and
+                @as(u32, @bitCast(expected[first_bad])) ==
+                    @as(u32, @bitCast(measured[first_bad]))) : (first_bad += 1)
+            {}
+            std.debug.print(
+                "  FAIL q8 qsplit rows {s} heads={d} head_dim={d} k={d} rows={d}: " ++
+                    "word {d} (row {d} col {d}) differs\n",
+                .{
+                    if (side_index == 0) "query" else "gate",
+                    heads,
+                    head_dim,
+                    k,
+                    rows,
+                    first_bad,
+                    first_bad / width,
+                    first_bad % width,
+                },
+            );
+            return error.Q8QSplitRowsMismatch;
+        }
+    }
+    std.debug.print(
+        "  q8 qsplit rows heads={d} head_dim={d} k={d} rows={d}: byte-identical " ++
+            "to one launch per (row, head, half)\n",
+        .{ heads, head_dim, k, rows },
+    );
 }
 
 /// Byte-for-byte comparison of the **paired** form against two single-matrix
@@ -10356,6 +10779,381 @@ test "the grouped f32 nvfp4 gemv is bit-identical to one launch per expert" {
     // pass reaches - not `blockIdx.x` - is only a scheduling choice.
     try checkNvfp4F32GroupedAgree(&harness, .{ .n = 2560, .k = 640 }, 7);
     try checkNvfp4F32GroupedAgree(&harness, .{ .n = 2560, .k = 640 }, 1);
+}
+
+test "the row-batched grouped nvfp4 gemv is bit-identical to one launch per expert and row" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "gemv_nvfp4_f32_split_grouped_rows",
+        std.mem.span(harness.kernels.nvfp4_f32_split_grouped_rows.name),
+    );
+    try std.testing.expectEqualStrings(
+        "gemv_nvfp4_f32_split_grouped_gate_up_rows",
+        std.mem.span(harness.kernels.nvfp4_f32_split_grouped_gate_up_rows.name),
+    );
+    try std.testing.expect(harness.kernels.nvfp4_f32_split_grouped_gate_up_rows.handle !=
+        harness.kernels.nvfp4_f32_split_grouped.handle);
+
+    // The routed expert's gate/up and down shapes at the verify's row counts:
+    // a one-row group beside a two-row one (the tile), a group past the tile
+    // (three and five rows - a k + 1 verify's worst expert), the ten experts a
+    // token selects, and the single group the launch must survive.
+    const gate_up: Shape = .{ .n = 640, .k = 2560 };
+    const down: Shape = .{ .n = 2560, .k = 640 };
+    try checkNvfp4F32GroupedRowsAgree(&harness, gate_up, down, 5, 5);
+    try checkNvfp4F32GroupedRowsAgree(&harness, gate_up, down, 10, 2);
+    try checkNvfp4F32GroupedRowsAgree(&harness, gate_up, down, 1, 1);
+    try checkNvfp4F32GroupedRowsAgree(&harness, gate_up, down, 7, 3);
+    try checkNvfp4F32GroupedRowsAgree(&harness, gate_up, down, 10, 5);
+}
+
+/// Byte-for-byte comparison of the **row-batched grouped** kernels against the
+/// row-batched launch the decode form used per expert (`split_rows`) and the
+/// fused single-row grouped launch, one launch per (group, row).
+///
+/// `gate_up` is the shape of the fused gate/up pair (`n` the intermediate width,
+/// `k` the hidden width) and `down` the transposed shape of the projection that
+/// consumes the fused kernel's `act` rows - the two are a pair, since the down
+/// kernel reads the gate/up kernel's output.
+///
+/// Group `g` carries `1 + g % rows_max` rows, each reading its own activation
+/// row from a permuted gather and landing in its own destination row: a table
+/// that ignored `m`, `act_first` or the row list would still produce plausible
+/// numbers and must be caught by the bytes.
+fn checkNvfp4F32GroupedRowsAgree(
+    harness: *Harness,
+    gate_up: Shape,
+    down: Shape,
+    group_count: u32,
+    rows_max: u32,
+) !void {
+    assert(gate_up.n > 0 and gate_up.k > 0);
+    assert(down.n == gate_up.k and down.k == gate_up.n);
+    assert(gate_up.n % lanes_per_row == 0 and down.n % lanes_per_row == 0);
+    assert(gate_up.k % 32 == 0 and down.k % 32 == 0);
+    assert(group_count > 0);
+    assert(rows_max > 0);
+
+    const allocator = std.testing.allocator;
+    const groups: usize = group_count;
+    var total_rows: usize = 0;
+    for (0..groups) |group| total_rows += 1 + (group % rows_max);
+    const gate_packed_per = @as(usize, gate_up.n) * (gate_up.k / 2);
+    const gate_scale_per = @as(usize, gate_up.n) * (gate_up.k / nvfp4_block_elems);
+    const down_packed_per = @as(usize, down.n) * (down.k / 2);
+    const down_scale_per = @as(usize, down.n) * (down.k / nvfp4_block_elems);
+    const packed_host = try allocator.alloc(u8, 2 * groups * gate_packed_per +
+        groups * down_packed_per);
+    defer allocator.free(packed_host);
+    const scales = try allocator.alloc(u8, 2 * groups * gate_scale_per +
+        groups * down_scale_per);
+    defer allocator.free(scales);
+    const rows_host = try allocator.alloc(f32, total_rows * gate_up.k);
+    defer allocator.free(rows_host);
+    const original = try allocator.alloc(f32, @max(gate_up.k, down.k));
+    defer allocator.free(original);
+
+    var random_state = std.Random.DefaultPrng.init(0x00a7_0100 + gate_up.n + rows_max);
+    const random = random_state.random();
+    fillNormal(random, rows_host, activation_scale);
+    const base_scale_2: f32 = 1.0 / (6.0 * 448.0);
+    const scale_2_of = struct {
+        fn get(base: f32, slot: usize) f32 {
+            return base * (1.0 + 0.25 * @as(f32, @floatFromInt(slot)));
+        }
+    }.get;
+    const gate_up_base = 0;
+    const down_base = 2 * groups * gate_packed_per;
+    for (0..2 * groups) |slot| {
+        const scale_2 = scale_2_of(base_scale_2, slot);
+        for (0..gate_up.n) |row| {
+            const at = slot * @as(usize, gate_up.n) + row;
+            fillNormal(random, original[0..gate_up.k], weight_scale);
+            quantiseNvfp4Row(
+                original[0..gate_up.k],
+                packed_host[gate_up_base + at * (gate_up.k / 2) ..][0 .. gate_up.k / 2],
+                scales[at * (gate_up.k / nvfp4_block_elems) ..][0 .. gate_up.k / nvfp4_block_elems],
+                scale_2,
+            );
+        }
+    }
+    const down_scales_base = 2 * groups * gate_scale_per;
+    for (0..groups) |group| {
+        const scale_2 = scale_2_of(base_scale_2, 2 * groups + group);
+        for (0..down.n) |row| {
+            const at = group * @as(usize, down.n) + row;
+            fillNormal(random, original[0..down.k], weight_scale);
+            quantiseNvfp4Row(
+                original[0..down.k],
+                packed_host[down_base + at * (down.k / 2) ..][0 .. down.k / 2],
+                scales[down_scales_base + at * (down.k / nvfp4_block_elems) ..][0 .. down.k / nvfp4_block_elems],
+                scale_2,
+            );
+        }
+    }
+
+    // The gather and the scatter are both permutations of the pair list, so a
+    // kernel that read its row as `row_base + b` in place of the list is caught.
+    const x_rows_host = try allocator.alloc(i32, total_rows);
+    defer allocator.free(x_rows_host);
+    const y_rows_host = try allocator.alloc(i32, total_rows);
+    defer allocator.free(y_rows_host);
+    for (0..total_rows) |index| {
+        x_rows_host[index] = @intCast(total_rows - 1 - index);
+        y_rows_host[index] = @intCast((index * 7) % total_rows);
+    }
+
+    const weights_device = try upload(&harness.stream, packed_host);
+    defer weights_device.free();
+    const scales_device = try upload(&harness.stream, scales);
+    defer scales_device.free();
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(rows_host));
+    defer x.free();
+    const x_rows = try upload(&harness.stream, std.mem.sliceAsBytes(x_rows_host));
+    defer x_rows.free();
+    const y_rows = try upload(&harness.stream, std.mem.sliceAsBytes(y_rows_host));
+    defer y_rows.free();
+    // Identity row indices over the `act` matrix, for the down reference's
+    // gather: a group's `act` rows are the contiguous span from `x_first`.
+    const act_index_host = try allocator.alloc(i32, total_rows);
+    defer allocator.free(act_index_host);
+    for (0..total_rows) |index| act_index_host[index] = @intCast(index);
+    const act_index = try upload(&harness.stream, std.mem.sliceAsBytes(act_index_host));
+    defer act_index.free();
+
+    // The `act` rows are the fused gate/up kernel's output rows, `gate_up.n`
+    // wide; the down projection reads them as `down.k` wide - the same width by
+    // construction. Its output rows are `down.n` wide.
+    const act_reference = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, total_rows) * gate_up.n * f32_bytes),
+    );
+    defer act_reference.free();
+    const act_fused = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, total_rows) * gate_up.n * f32_bytes),
+    );
+    defer act_fused.free();
+    const down_reference = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, total_rows) * down.n * f32_bytes),
+    );
+    defer down_reference.free();
+    const down_grouped = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, total_rows) * down.n * f32_bytes),
+    );
+    defer down_grouped.free();
+
+    const pair_rows = try allocator.alloc(F32GroupPairRows, groups);
+    defer allocator.free(pair_rows);
+    const down_rows = try allocator.alloc(F32GroupRows, groups);
+    defer allocator.free(down_rows);
+    {
+        var first: u32 = 0;
+        for (0..groups) |group| {
+            const m: u32 = 1 + @as(u32, @intCast(group)) % rows_max;
+            pair_rows[group] = .{
+                .w_packed_gate = weights_device.pointer +
+                    gate_up_base + 2 * group * gate_packed_per,
+                .w_scales_gate = scales_device.pointer +
+                    2 * group * gate_scale_per,
+                .w_packed_up = weights_device.pointer +
+                    gate_up_base + (2 * group + 1) * gate_packed_per,
+                .w_scales_up = scales_device.pointer +
+                    (2 * group + 1) * gate_scale_per,
+                .x_rows = x_rows.pointer + @as(u64, first) * @sizeOf(i32),
+                .gate_scale_2 = scale_2_of(base_scale_2, 2 * group),
+                .up_scale_2 = scale_2_of(base_scale_2, 2 * group + 1),
+                .act_first = @intCast(first),
+                .m = @intCast(m),
+            };
+            down_rows[group] = .{
+                .w_packed = weights_device.pointer +
+                    down_base + group * down_packed_per,
+                .w_scales = scales_device.pointer +
+                    down_scales_base + group * down_scale_per,
+                .y_rows = y_rows.pointer + @as(u64, first) * @sizeOf(i32),
+                .scale_2 = scale_2_of(base_scale_2, 2 * groups + group),
+                .x_first = @intCast(first),
+                .m = @intCast(m),
+                .pad = 0,
+            };
+            first += m;
+        }
+        try std.testing.expectEqual(@as(u32, @intCast(total_rows)), first);
+    }
+
+    // Reference, per (group, row): the fused single-row grouped launch for that
+    // pair, which is the fused kernel the decode form issues per expert and row.
+    for (0..groups) |group| {
+        const first_rows: u64 = rowOffset(group, rows_max);
+        const m: u32 = 1 + @as(u32, @intCast(group)) % rows_max;
+        const pair_record = try allocator.alloc(F32GroupPair, 1);
+        defer allocator.free(pair_record);
+        for (0..m) |b| {
+            pair_record[0] = .{
+                .w_packed_gate = weights_device.pointer +
+                    gate_up_base + 2 * group * gate_packed_per,
+                .w_scales_gate = scales_device.pointer +
+                    2 * group * gate_scale_per,
+                .w_packed_up = weights_device.pointer +
+                    gate_up_base + (2 * group + 1) * gate_packed_per,
+                .w_scales_up = scales_device.pointer +
+                    (2 * group + 1) * gate_scale_per,
+                .x = x.pointer +
+                    @as(u64, @intCast(x_rows_host[first_rows + b])) *
+                        gate_up.k * f32_bytes,
+                .y = act_reference.pointer +
+                    (first_rows + b) * gate_up.n * f32_bytes,
+                .gate_scale_2 = scale_2_of(base_scale_2, 2 * group),
+                .up_scale_2 = scale_2_of(base_scale_2, 2 * group + 1),
+            };
+            const table = try upload(&harness.stream, std.mem.sliceAsBytes(pair_record));
+            defer table.free();
+            try launchGemvNvfp4F32SplitGroupedGateUp(
+                &harness.kernels,
+                &harness.stream,
+                &table,
+                gate_up.n,
+                gate_up.k,
+                1,
+            );
+        }
+    }
+
+    const pair_table = try upload(&harness.stream, std.mem.sliceAsBytes(pair_rows));
+    defer pair_table.free();
+    try launchGemvNvfp4F32SplitGroupedGateUpRows(
+        &harness.kernels,
+        &harness.stream,
+        &pair_table,
+        &x,
+        &act_fused,
+        gate_up.n,
+        gate_up.k,
+        group_count,
+    );
+    const down_table = try upload(&harness.stream, std.mem.sliceAsBytes(down_rows));
+    defer down_table.free();
+    try launchGemvNvfp4F32SplitGroupedRows(
+        &harness.kernels,
+        &harness.stream,
+        &down_table,
+        &act_fused,
+        &down_grouped,
+        down.n,
+        down.k,
+        group_count,
+    );
+
+    // The down reference: the row-batched launch per expert over its contiguous
+    // `act` rows, which is the call the decode form made per expert.
+    for (0..groups) |group| {
+        const first_rows: u64 = rowOffset(group, rows_max);
+        const m: u32 = 1 + @as(u32, @intCast(group)) % rows_max;
+        const w = subView(
+            weights_device,
+            down_base + group * down_packed_per,
+            down_packed_per,
+        );
+        const s = subView(
+            scales_device,
+            down_scales_base + group * down_scale_per,
+            down_scale_per,
+        );
+        try launchGemvNvfp4F32SplitRows(
+            &harness.kernels,
+            &harness.stream,
+            &w,
+            &s,
+            scale_2_of(base_scale_2, 2 * groups + group),
+            &act_reference,
+            subView(act_index, first_rows * @sizeOf(i32), @as(u64, m) * @sizeOf(i32)),
+            &down_reference,
+            subView(y_rows, first_rows * @sizeOf(i32), @as(u64, m) * @sizeOf(i32)),
+            1,
+            down.n,
+            down.k,
+            m,
+        );
+    }
+    try harness.stream.synchronize();
+
+    // The two comparisons: the fused outputs at `gate_up.n` a row and the down
+    // outputs at `down.n` a row.
+    const want_act = try allocator.alloc(f32, total_rows * gate_up.n);
+    defer allocator.free(want_act);
+    const got_act = try allocator.alloc(f32, total_rows * gate_up.n);
+    defer allocator.free(got_act);
+    const want_down = try allocator.alloc(f32, total_rows * down.n);
+    defer allocator.free(want_down);
+    const got_down = try allocator.alloc(f32, total_rows * down.n);
+    defer allocator.free(got_down);
+    try download(&harness.stream, &act_reference, std.mem.sliceAsBytes(want_act));
+    try download(&harness.stream, &act_fused, std.mem.sliceAsBytes(got_act));
+    try download(&harness.stream, &down_reference, std.mem.sliceAsBytes(want_down));
+    try download(&harness.stream, &down_grouped, std.mem.sliceAsBytes(got_down));
+    const sides = [_]struct {
+        name: []const u8,
+        width: u32,
+        want: []const f32,
+        got: []const f32,
+    }{
+        .{ .name = "gate_up", .width = gate_up.n, .want = want_act, .got = got_act },
+        .{ .name = "down", .width = down.n, .want = want_down, .got = got_down },
+    };
+    for (sides) |side| {
+        var magnitude: f32 = 0.0;
+        for (side.got) |value| magnitude = @max(magnitude, @abs(value));
+        try std.testing.expect(magnitude > 0.0);
+        if (!std.mem.eql(
+            u8,
+            std.mem.sliceAsBytes(side.want),
+            std.mem.sliceAsBytes(side.got),
+        )) {
+            var first_bad: usize = 0;
+            while (first_bad < side.want.len and
+                @as(u32, @bitCast(side.want[first_bad])) ==
+                    @as(u32, @bitCast(side.got[first_bad]))) : (first_bad += 1)
+            {}
+            std.debug.print(
+                "  FAIL grouped rows {s} {d}x{d}: word {d} (row {d} col {d}) " ++
+                    "differs, {d} rows over {d} groups\n",
+                .{
+                    side.name,
+                    side.width,
+                    side.want.len / side.width,
+                    first_bad,
+                    first_bad / side.width,
+                    first_bad % side.width,
+                    total_rows,
+                    group_count,
+                },
+            );
+            return error.Nvfp4F32GroupedRowsMismatch;
+        }
+    }
+    std.debug.print(
+        "  nvfp4_f32 grouped rows gate_up {d}x{d} down {d}x{d}: {d} rows over " ++
+            "{d} groups byte-identical to the row-batched launches\n",
+        .{
+            gate_up.n,
+            gate_up.k,
+            down.n,
+            down.k,
+            total_rows,
+            group_count,
+        },
+    );
+}
+
+/// First pair index group `group` owns when the groups own `1 + g % rows_max`
+/// rows each - the same running count the records above use.
+fn rowOffset(group: usize, rows_max: u32) u64 {
+    assert(rows_max > 0);
+
+    var sum: u64 = 0;
+    for (0..group) |before| sum += 1 + before % rows_max;
+    return sum;
 }
 
 /// Byte-for-byte comparison of `gemv_nvfp4_f32_split_grouped` against one
