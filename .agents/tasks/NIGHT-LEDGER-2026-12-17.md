@@ -1023,3 +1023,25 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
 - What would make MTP pay on normal text: cheaper rejects (avoid the re-append: snapshot/restore
   the rows instead of re-running `verify(kept)`), a cheaper (k+1)-row verify (the marginal row is
   5.45 ms in the gate), and adaptive k (k=1 when α̂ is low; k=2–3 when high).
+
+## 13:00 (12-18) — wave W9 dispatched (main `33d33bd`, after the beat-basalt plan `33d33bd`)
+
+- **MTP-3** (slot-20, resumed MTP-2 lane `bd0555e9`): (1) reject-free rollback — snapshot the
+  per-row GDN/PLE/IdStream/State state during the verify (reuse SRV-3's checkpoint Reserve), on a
+  rejection restore row m in place + truncate the KV cursor instead of `verify(kept)` (20–29 ms);
+  (2) adaptive k from a rolling α̂ (pure Rust); (3) amortise the k drafts' band rendezvous
+  (0.64 ms/draft). Target: −8…−15 ms/round on B → ~13–15 ms/token at k=2.
+- **W9-SUFFIX** (slot-15, `f78210ba`): suffix/n-gram drafter in Rust (the struct lever — basalt
+  192 t/s from 98 % accept, 7.78 tok/window, `--suffix-draft 8`): suffix automaton over the token
+  history, drafter selection in the round loop, identity gate, measured on a structured prompt +
+  A/B.
+- **W9-ROW** (slot-19, `514e8533`): the remaining 5.45 ms marginal verify row → ≤ ~3.5 ms
+  (basalt 2.80): re-audit in situ, attack the routed extra-slab fetch overlap (2.2 ms floor),
+  hyper rows occupancy, GDN sequential.
+- **SRV-5** (slot-16, `f163e0f1`): P1 prefix-cache Rust half — block-hash radix, session
+  pinning, content-hash sharing, device/host parking store + LRU, exact accounting from the
+  core's block-bytes answer, checkpoint ladder, D3 identity contract (tail chunk pinned), server
+  `session_id`/`cache_key`/`cached_tokens`/metrics, `host/tests/prefix_cache_identity.rs`.
+- Cleaned slot-18's caches before dispatch (disk 67 GB free / 93 %). Not dispatched yet: SRV-6
+  (MTP in the server) — after MTP-3's adaptive-k API lands; W4-A long-context default still
+  awaits the operator's call.
