@@ -715,3 +715,26 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   rows_f32x/head = 9.46 ms (45 %) at ~86 % of the 474.3 GB/s ceiling while the head shape hits
   96.9 %; per-shape breakdown in situ, wave quantization, staging, L2 hints; target ≥ 0.3–0.5
   ms/token, bit-identical.
+
+## 04:25 (12-18) — operator principle + server lanes dispatched (SRV-1 slot-16, SRV-2 slot-18) beside the W7 perf lanes
+
+- **Operator principle (binding):** Zig is the engine; **Rust is the business logic** — server
+  front end, decode loop, scheduling, sampling, stop/template/tool-call handling, MTP rounds,
+  caching stay in Rust (`host/` + `server/`); the Zig core is device work behind the existing
+  `host/src/load` FFI (`load_with`, `LoadedModel`, `Sequence::{step, step_logits, verify,
+  snapshot, restore}`, `forward_ids`, `openSequence`/stream). New Zig ABI only if a device
+  capability is truly missing.
+- **SRV-1** (slot-16, `197265e1`): the real engine backend for `inferno-server` in Rust —
+  `LocalEngine` implementing the `Engine` trait over the 4-rank layer-split `LoadedModel` pipeline
+  with four in-process rank worker threads (like `mtp_verify`/perfbench `forward_four_ranks`),
+  streaming `/v1/chat/completions` + `/v1/completions`, template/stop/tool-calls/reasoning,
+  sampling, cancellation, metrics TTFT/TPOT; v1 = one resident sequence + FIFO queue; seams for
+  MTP round and prefix cache left open. Gates: existing server/host tests, lane-gate fast,
+  guarded real-checkpoint smoke (greedy ids == `inferno-generate --raw`).
+- **SRV-2** (slot-18, `6855de1e`): the production plan — `.agents/tasks/PLAN-production-server-
+  2026-12-18.md` (phases P0 local engine backend → P1 prefix/conversation cache → P2 concurrency
+  slots → P3 MTP in the server → P4 CPU vision → P5 observability/soak/trace replay; scope,
+  gates, dependencies, sizing, risks) + SPEC v0.2 resolving §12 open questions with defaults
+  (operator questions kept visible). Doc-only lane, no GPU.
+- Running perf lanes: MTP-2 (slot-20, `5f52b5d6`), W7-ROW (slot-15, `50381661`), W7-Q8 (slot-19,
+  `265d3790`). Five lanes total on the box.
