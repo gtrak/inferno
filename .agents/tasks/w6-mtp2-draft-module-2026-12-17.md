@@ -338,3 +338,22 @@ own miss and not a chaining defect.
 **Not done**: a paired/interleaved arm ordering to cancel the box drift, and
 the `k` sweep on a third prompt. The `C_step` → `C_draft` accounting is measured
 but the break-even α̂ formula is not fitted into a report yet.
+
+### Paired re-run (the box drifts; the first sweep's absolute walls are not stable)
+
+Interleaved `k=0, k=2, k=0, k=2`, warm 32 + burst 64, rank 3:
+
+| prompt | k=0 (tok/s) | k=2 (tok/s) | 1-row step | 3-row verify | ids/round | refills (of rounds) |
+|---|---|---|---|---|---|---|
+| B | 21.79, 23.94 | 19.25, 21.27 | 41.8, 37.5 ms | 84.9, 77.5 ms | 2.17 | 18 / 30 |
+| A | 21.08, 34.84 | 44.89, 47.48 | 44.0, 27.1 ms | 63.0, 61.6 ms | 2.95 | 0 / 21 |
+
+So on this box, in this layout: **prompt A's warm burst (the degenerate
+`198, 248045, 248046` cycle, α̂ = 1.000 on drafts 0 and 1) is 1.3-2.1x faster
+with k=2** (63 ms a round for 3 ids = 21 ms/id against 27-44 ms/id unassisted),
+and **prompt B (normal text, α̂ 0.77 / 0.50) is ~11 % slower with k=2** (19.3 /
+21.3 against 21.8 / 23.9 tok/s). The separator is the round's cost structure: a
+`k + 1`-row verify costs ~1.9x a 1-row step (the extra rows route extra experts,
+which the pool fetches), and a rejected round re-appends the accepted rows
+(20-29 ms). Break-even needs α̂ high enough that the round emits ≥ ~2 ids and
+rejections are rare.
