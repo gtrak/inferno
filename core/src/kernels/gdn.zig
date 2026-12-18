@@ -825,7 +825,8 @@ pub fn launchDecode(
 /// recurrent rule instead of the chunked UT-scan the prefill form takes
 /// (I-058 scope item 4). Row widths are the layouts `model_gdn_prepare` and
 /// `projectBf16Rows` write: `query`/`key` are `num_k_heads * k_head` wide a
-/// token, `value` and the bf16 `gate`/`out` rows are `num_v_heads * v_head`,
+/// token, `value` and the bf16 `gate`/`out` rows are `num_v_heads * v_head`
+/// elements (`value` in f32, `gate`/`out` in bf16),
 /// and the two gates are `num_v_heads`.
 pub fn launchDecodeRows(
     kernels: *const Kernels,
@@ -842,6 +843,9 @@ pub fn launchDecodeRows(
 
     const key_row: u64 = @as(u64, shape.num_k_heads) * shape.k_head * @sizeOf(f32);
     const value_row: u64 = @as(u64, shape.num_v_heads) * shape.v_head * @sizeOf(f32);
+    // `gate` and `out` are the kernel's only bf16 rows: the same width as
+    // `value`, in two-byte elements.
+    const bf16_row: u64 = @as(u64, shape.num_v_heads) * shape.v_head * @sizeOf(u16);
     const gate_row: u64 = @as(u64, shape.num_v_heads) * @sizeOf(f32);
     var row: u32 = 0;
     while (row < shape.tokens) : (row += 1) {
@@ -858,9 +862,9 @@ pub fn launchDecodeRows(
                 .beta = tensors.beta + at * gate_row,
                 .decay = tensors.decay + at * gate_row,
                 .state = tensors.state,
-                .gate = tensors.gate + at * value_row,
+                .gate = tensors.gate + at * bf16_row,
                 .norm_weight = tensors.norm_weight,
-                .out = tensors.out + at * value_row,
+                .out = tensors.out + at * bf16_row,
             },
             single,
             epsilon,
