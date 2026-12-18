@@ -2473,14 +2473,16 @@ pub fn launchGemvQ8RowsTiled(
 /// The most activation rows `gemv_q8_rows_shared_f32` accumulates at once: the
 /// decode form's row bound, `INFERNO_MTP_K + 1` (`gemv.cu`'s
 /// `gemv_shared_tokens_max`, mirrored here so a caller's row count is a checked
-/// assertion and not a register array overflow).
-pub const shared_tokens_max: u32 = 5;
+/// assertion and not a register array overflow). **9** since W9-ROWBOUND
+/// (2026-12-17): `INFERNO_MTP_K` reaches 8, so a round verifies 9 rows. One
+/// pass over the weight, 61-62 registers a thread, no shared memory.
+pub const shared_tokens_max: u32 = 9;
 
 /// Launches `gemv_q8_rows_shared_f32`: the head's f32 product over `rows`
 /// BF16 activation rows with the band shared across them, one accumulator a
 /// row - the `k + 1`-row verify form of `launchGemvQ8RowsF32`.
 ///
-/// `rows` is the decode form's 2..5; a single row and a prefill window keep the
+/// `rows` is the decode form's 2..9; a single row and a prefill window keep the
 /// row-batched and token-tiled launches beside it. A written row is the
 /// row-batched kernel's word (`the shared-band head gemv is bit-identical to
 /// one launch a row`).
@@ -2536,7 +2538,7 @@ pub fn launchGemvQ8RowsSharedF32(
 /// BF16 activation rows with the weight read once, one accumulator a row -
 /// the `k + 1`-row verify form of `launchGemvQ8Rows`.
 ///
-/// `rows` is the decode form's 2..5; one row (the decode step) and a prefill
+/// `rows` is the decode form's 2..9; one row (the decode step) and a prefill
 /// window keep the row-batched and token-tiled launches beside it. A written
 /// row is the row-batched kernel's word (`the shared-band bf16 rows gemv is
 /// bit-identical to one launch per row`).
@@ -10573,9 +10575,12 @@ test "the shared-band bf16 rows gemv is bit-identical to one launch per row" {
     try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = 1536, .k = 640 }, 2);
     try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = 1536, .k = 640 }, 4);
     try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = 1536, .k = 640 }, 5);
+    try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = 1536, .k = 640 }, 6);
+    try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = 1536, .k = 640 }, 9);
     // A width that does not fill the last grid block, so the padding path is
     // compared as well.
     try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = 200, .k = 128 }, 3);
+    try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = 200, .k = 128 }, 9);
 }
 
 /// Byte-for-byte comparison of `gemv_q8_qsplit_f32x_shared` against the
@@ -10698,7 +10703,10 @@ test "the shared-band qsplit gemv is bit-identical to the row-batched launch" {
     try checkQ8QSplitF32xSharedAgrees(&harness, 24, 256, 2560, 2);
     try checkQ8QSplitF32xSharedAgrees(&harness, 24, 256, 2560, 4);
     try checkQ8QSplitF32xSharedAgrees(&harness, 24, 256, 2560, 5);
+    try checkQ8QSplitF32xSharedAgrees(&harness, 24, 256, 2560, 6);
+    try checkQ8QSplitF32xSharedAgrees(&harness, 24, 256, 2560, 9);
     try checkQ8QSplitF32xSharedAgrees(&harness, 3, 24, 640, 3);
+    try checkQ8QSplitF32xSharedAgrees(&harness, 3, 24, 640, 9);
 }
 
 test "the shared-band head gemv is bit-identical to one launch a row" {
@@ -10715,7 +10723,10 @@ test "the shared-band head gemv is bit-identical to one launch a row" {
     try checkQ8RowsSharedAgrees(&harness, .{ .n = 512, .k = 2560 }, 3);
     try checkQ8RowsSharedAgrees(&harness, .{ .n = 512, .k = 2560 }, 4);
     try checkQ8RowsSharedAgrees(&harness, .{ .n = 512, .k = 2560 }, 5);
+    try checkQ8RowsSharedAgrees(&harness, .{ .n = 512, .k = 2560 }, 6);
+    try checkQ8RowsSharedAgrees(&harness, .{ .n = 512, .k = 2560 }, 9);
     try checkQ8RowsSharedAgrees(&harness, .{ .n = 200, .k = 128 }, 3);
+    try checkQ8RowsSharedAgrees(&harness, .{ .n = 200, .k = 128 }, 9);
 }
 
 /// Byte-for-byte comparison of `gemv_q8_qsplit_f32x_rows` against one

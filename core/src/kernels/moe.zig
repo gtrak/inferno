@@ -2908,19 +2908,23 @@ pub fn launchDenseF32Row(
     );
 }
 
-/// The most activation rows `moe_dense_f32_gemm_row_rows` accumulates at once:
-/// the decode form's row bound, `INFERNO_MTP_K + 1` (`moe.cu`'s
-/// `staged_rows_max`, mirrored here so a caller's row count is a checked
-/// assertion rather than a shared-memory overrun).
-pub const dense_row_rows_max: u32 = 5;
+/// The most activation rows `moe_dense_f32_gemm_row_rows` takes: the decode
+/// form's row bound, `INFERNO_MTP_K + 1` (`moe.cu`'s `staged_rows_max`,
+/// mirrored here so a caller's row count is a checked assertion rather than a
+/// shared-memory overrun). **9** since W9-ROWBOUND (2026-12-17); the kernel
+/// walks them in shared-memory batches of `staged_row_batch` (5) rows, so the
+/// tile stays at 37,280 B and rule 37's `smem x 2 <= 102,400 B` holds.
+pub const dense_row_rows_max: u32 = 9;
 
 /// Launches the one-row exact GEMM over `rows` activation rows in one launch
 /// (`moe_dense_f32_gemm_row_rows`): the `k + 1`-row verify form of
 /// `launchDenseF32Row`.
 ///
-/// The weight is staged once and `rows` accumulators walk the same chain the
-/// one-row kernel's single accumulator walks, so a product is bit-identical to
-/// the one-row launch's for that row. `c` is `[rows][n_cols]`.
+/// The weight is staged once per 5-row batch and `rows` accumulators walk the
+/// same chain the one-row kernel's single accumulator walks, so a product is
+/// bit-identical to the one-row launch's for that row. `c` is `[rows][n_cols]`;
+/// beyond five rows the kernel walks a second batch (a second pass over the
+/// weight) rather than enlarging the shared tile.
 pub fn launchDenseF32RowRows(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -7248,12 +7252,17 @@ test "the row-batched one-row GEMM is bit-identical to one launch a row" {
         std.mem.span(harness.kernels.dense_f32_row_rows.name),
     );
     // The router's shape at the verify's row counts, the shared expert's down,
-    // and a width that is not a whole warp of staged columns.
+    // and a width that is not a whole warp of staged columns. Six and nine rows
+    // are the second batch of `staged_row_batch` (5).
     try checkDenseF32RowRowsAgrees(&harness, 2, 512, hidden_size);
     try checkDenseF32RowRowsAgrees(&harness, 4, 512, hidden_size);
     try checkDenseF32RowRowsAgrees(&harness, 5, 512, hidden_size);
+    try checkDenseF32RowRowsAgrees(&harness, 6, 512, hidden_size);
+    try checkDenseF32RowRowsAgrees(&harness, 9, 512, hidden_size);
     try checkDenseF32RowRowsAgrees(&harness, 3, 160, hidden_size);
+    try checkDenseF32RowRowsAgrees(&harness, 9, 160, hidden_size);
     try checkDenseF32RowRowsAgrees(&harness, 2, hidden_size, 640);
+    try checkDenseF32RowRowsAgrees(&harness, 9, hidden_size, 640);
 }
 
 test "the one-row exact GEMM is bit-identical to the fused tile" {

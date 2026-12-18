@@ -3142,9 +3142,9 @@ gemv_q8_rows_tiled_f32(const int8_t *__restrict__ w,
 // has.
 //
 // The two row-batched forms either side of this one each pay for the wrong
-// thing at 2..5 rows. `gemv_q8_rows` / `gemv_q8_rows_f32` put the row on
-// `blockIdx.y`, so each row reads the whole weight again: the head's 155 MB
-// band reads 0.43 ms at one row, 0.82 at two, 1.62 at four, and the GDN
+// thing at the decode form's rows. `gemv_q8_rows` / `gemv_q8_rows_f32` put the
+// row on `blockIdx.y`, so each row reads the whole weight again: the head's
+// 155 MB band reads 0.43 ms at one row, 0.82 at two, 1.62 at four, and the GDN
 // projections' 154 MB a layer the same way. `gemv_q8_rows_tiled` /
 // `gemv_q8_rows_tiled_f32` read the weights once but accumulate a
 // `gemv_tile_tokens` (16) slot tile whatever the row count, so their floor is
@@ -3165,7 +3165,17 @@ gemv_q8_rows_tiled_f32(const int8_t *__restrict__ w,
 // is `[m][y_row_stride]` written at column `y_first`. `Out` is `float` for the
 // head's logits (`store_bf16_row`'s f32 spelling: the bf16 word widened) and
 // `__nv_bfloat16` for a projection's activation row.
-constexpr int gemv_shared_tokens_max = 5;
+//
+// **Nine rows, one pass over the weight (W9-ROWBOUND).** The decode form's row
+// bound is `mtp_k_max + 1` = 9 so a `k = 8` draft window verifies in one
+// forward, and the accumulator array is sized to it rather than looped in
+// batches: a second pass would re-read the 155 MB band and the 154 MB of GDN
+// projections at 9 rows, which is the one thing this kernel exists to avoid.
+// The price is registers and no shared memory: `acc[9]` instead of `acc[5]`,
+// 61-62 registers a thread (`ptxas -v`, 0 spills) against the rule-37
+// two-block budget `regs x threads x 2 <= 65,536` (256 threads, so 128 a
+// thread) and `smem x 2 <= 102,400 B` met at 0 B of shared memory.
+constexpr int gemv_shared_tokens_max = 9;
 
 // One unit of 16 codes against 16 activation values, in `dot_q8_16_bf16`'s
 // four-group order for BF16 rows and `dot_e4m3_16_f32x`'s for f32 ones.

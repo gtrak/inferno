@@ -3865,11 +3865,13 @@ ew_hyper_up_bf16(const float *__restrict__ lowrank_values,
 // one-token launch's word for that row (`the row-batched hyper mix is
 // bit-identical to the one-token split, row for row`).
 static constexpr int ew_hyper_rows_tile = 2;
-// The largest decode-form row count (`INFERNO_MTP_K + 1` = 5): one tile of
-// that many rows, so a five-row verify does not spill into a second pass over
-// the 6.55 MB mix matrix. `rows <= ew_hyper_rows_tile` takes the two-row tile
-// and `rows <= 2 * ew_hyper_rows_tile` the four-row one, so the three tiles
-// cover 3..5 in one pass each and a wider walk keeps the four-row tile's loop.
+// The five-row tile: one tile of that many rows, so a five-row verify does not
+// spill into a second pass over the 6.55 MB mix matrix. `rows <=
+// ew_hyper_rows_tile` takes the two-row tile and `rows <= 2 *
+// ew_hyper_rows_tile` the four-row one, so the three tiles cover 3..5 in one
+// pass each, and **rows beyond five - the decode form now reaches 9
+// (`INFERNO_MTP_K` = 8, W9-ROWBOUND) - keep the four-row tile's row-batch
+// loop**: ceil(rows / 4) passes, each the same per-row arithmetic.
 static constexpr int ew_hyper_rows_tile_max = 2 * ew_hyper_rows_tile + 1;
 
 extern "C" __global__ void __launch_bounds__(ew_threads)
