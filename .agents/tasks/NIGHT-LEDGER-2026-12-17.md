@@ -831,3 +831,38 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
 - In flight: MTP-2 step 2 committed (`8c4028a` — draft state as its own plan term); W7-ROW
   second commit `8899bc0` (qsplit rows form + one-launch hyper mix over the k+ rows) and running
   its layer-cost arms.
+
+## 06:25 (12-18) — MTP-2 steps 1–2 merged (`033f1ae`, `ecce1a2`+`8c4028a`): draft module bound + placed (whole on rank 3), draft state its own plan term; decisions answered and lane resumed for the draft pass
+
+- Step 1 (`ecce1a2`): `manifest.Role.mtp` is its own role (3,101 tensors, 2,698,026,496 B);
+  deferred = vision tower alone (333 / 897,862,112 B); `validateCompleteness` counts the module
+  beside the 48 text layers (48/12/36 untouched); `shard.walkMtp` emits the module **whole on
+  the last stage** (rank 3) and only at `INFERNO_MTP_K > 0` — the sharded option (TP=4 dense +
+  EP=4 experts, 713,848,704 B/rank) is not runnable in a layer split (no dense all-reduce / no
+  expert exchange, I-105). Rank 3: arena 3.32 → 6.014 GB, pool **4,582 → 3,771 slabs**, ranks
+  0–2 untouched, 0 cold fetches/token. Fixed a latent defect: `Accounting.fixed_bytes` did not
+  count the 16-byte alignment padding the extent sink writes (the module's 1,536 × 200-byte
+  FP8 inverse scales pushed the cursor 9,472 B past the sized arena); `Accounting` now carries
+  `fixed_padding_bytes`/`fixed_cursor`.
+- Step 2 (`8c4028a`): `mtpKvBytes` (8,388,608 B @4,096; 536,870,912 @262,144) beside
+  `kvBytesPerRank`; `mtpIndexerBytes` (1,310,720 / 83,886,080) inside `stateBytesPerRank`;
+  `State.draft: ?AttentionCache` carved by `allocateDraft`; `placement.rankHoldsDraft`;
+  `INFERNO_MTP_K` parsed once; state-grid test over 17 contexts × 3 modes × mtp off/on.
+- Gates: manifest reconciles (299,545 = 296,111 text + 3,101 mtp + 333 deferred); test-cpu,
+  test-gpu-support, full zig test green; lane-gate fast; `mtp_verify` k=3 green; digest
+  `0fbd2d6b82aea526` ×2 (k=0). Merged into main and rebuilt clean.
+- **Decisions given to the lane (it asked two):**
+  1. band interaction — approved: the draft's sampling is a four-rank rendezvous via
+     `forwardHeadBandSplit(loaded, 1, 1, false)`; only the id crosses to the host; one draft
+     step is a collective command (rank 3 does the draft layer, all four do the band argmax).
+  2. loop ordering — **option (b)**: keep the (k+1)-row verify `[pending, drafts..]` unchanged;
+     the draft chain runs one position behind from `state.hyper` (= h_m, hidden of the last
+     accepted row) + last accepted token: step 1 predicts the (already known) pending token and
+     yields the module hidden; steps 2..k+1 give the k drafts. Rejected (a) (pending row first)
+     because it adds a full 1-row forward per round (~20.6 ms ≈ +3–4 ms/token at k=3).
+     Tradeoff to measure: first useful draft is a chained (module-hidden) draft → report
+     acceptance per draft index. Draft KV rewind (state.draft cursor) included in the brief.
+- Lane resumed (`697b365e`) to build items 3–4–6: draft views + pass gated teacher-forced
+  against the oracle's prompt-A draft ids (`1439, 2614, 11, 11, 321, 381, 680, 1518`), the loop,
+  and the MTP on/off measurement driver (tok/s, accepted-length, α̂ per index, C_draft, warm
+  Δ_row, MTP-on greedy ids == MTP-off).
