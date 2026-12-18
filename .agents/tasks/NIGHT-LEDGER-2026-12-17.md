@@ -1126,3 +1126,17 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
 - Merged into main (one conflict in host/tests/mtp_measure.rs resolved to MTP-3's conditional
   per-index loop), build clean; re-gated: digest ×2, `mtp_verify` k=3 pass (refill 0.104 ms,
   56.5 s).
+
+## 17:35 (12-18) — wave W10 dispatched (main `308fbcd`): MTP-4 (re-fit adaptive depth), W9-SUFFIX2 (suffix at k=8 on the merged tree), SRV-6 (MTP in the server)
+
+- **MTP-4** (slot-20, resumed MTP-3 lane `f1ae2cfa`): re-fit `RoundCost` from a bracketed
+  k=0..3 window (per-row cost growing with row count — adaptive picks k=3 on B where the measured
+  optimum is k=2, because the constant 5.45 ms vs measured Δ_row 10–17 ms), re-run the bracket;
+  drop the now-unused `snapshot.Snapshot` reservation (36 MB).
+- **W9-SUFFIX2** (slot-15, resumed W9-SUFFIX lane `4a48474f`): re-measure the suffix drafter at
+  **k=8** on the merged tree (W9-ROWBOUND k=8 bound + MTP-3 reject-free rollback + W9-ROW 4.92 ms
+  row) on the structured prompt, A and B, plus the `auto` portfolio; check the offline k=8
+  prediction (64.7 % accept / 5.05 ids/round).
+- **SRV-6** (slot-16, `e98b68fd`): MTP in the server — speculative round in LocalEngine behind
+  config (drafter mtp|suffix|auto, adaptive k, per-token SSE emission), metrics (acceptance,
+  tokens/round, depth, refill), HTTP identity gate (spec on == off id-for-id), end-to-end tok/s.
