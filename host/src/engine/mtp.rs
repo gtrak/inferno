@@ -108,25 +108,18 @@ pub fn run_round(
         sequence.restore()?;
         let kept = &rows[..stood + 1];
         let started = Instant::now();
-        if kept.len() == 1 {
-            // One row is a single-token step, which is the whole of the
-            // unassisted work for that position.
-            let replayed = sequence.step(kept[0])?.next_token;
-            if replayed != outcome.emitted[0] {
+        // One path for every standing length: `verify` takes one row too, and
+        // at one row its ids are what a single-token step produces. It is also
+        // the only call whose ids every rank has — a `step` report carries the
+        // argmax on the tail rank alone — so the two forwards can be compared
+        // here on all four.
+        let (replayed, _) = sequence.verify(kept)?;
+        for (index, id) in replayed.iter().enumerate() {
+            if *id != outcome.emitted[index] {
                 return Err(RoundError::ReplayDisagreement {
-                    replayed,
-                    verified: outcome.emitted[0],
+                    replayed: *id,
+                    verified: outcome.emitted[index],
                 });
-            }
-        } else {
-            let (replayed, _) = sequence.verify(kept)?;
-            for (index, id) in replayed.iter().enumerate() {
-                if *id != outcome.emitted[index] {
-                    return Err(RoundError::ReplayDisagreement {
-                        replayed: *id,
-                        verified: outcome.emitted[index],
-                    });
-                }
             }
         }
         outcome.refill_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);

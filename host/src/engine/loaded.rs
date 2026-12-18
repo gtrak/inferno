@@ -123,9 +123,10 @@ pub struct StepReport {
     pub fetch_overlapped_ns: u64,
 }
 
-/// What one **verify** forward did: `rows` ids (`k + 1` of them, 2..5) were
-/// appended at `position`, and the target's own greedy id for each of those
-/// rows is the `out_tokens` array the call fills. The mirror of
+/// What one **verify** forward did: `rows` ids (1..=`k + 1`: 2..5 in a round,
+/// 1 for the re-append of a rejected round) were appended at `position`, and
+/// the target's own greedy id for each of those rows is the `out_tokens` array
+/// the call fills. The mirror of
 /// `SequenceVerifyReport` in `core/src/model/loaded.zig`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -318,8 +319,9 @@ impl Sequence<'_> {
         Ok(report)
     }
 
-    /// Verifies `ids` (`k + 1` of them, 2..5) in **one** forward and returns
-    /// the target's own greedy id for each row.
+    /// Verifies `ids` (`1`..=`k + 1`: 2..5 in a round, 1 for the re-append of
+    /// a rejected round) in **one** forward and returns the target's own greedy
+    /// id for each row.
     ///
     /// The verify half of a speculative round. The accept rule that turns the
     /// ids and the drafts into the round's output is

@@ -599,8 +599,9 @@ pub const SequenceStepReport = extern struct {
     fetch_overlapped_ns: u64,
 };
 
-/// What one **verify** forward did: `rows` ids (`k + 1` of them, 2..5) were
-/// appended at `position` .. `position + rows`, and `next_token` is the
+/// What one **verify** forward did: `rows` ids (1..=`k + 1` — 2..5 in a round,
+/// 1 for the re-append of a rejected round) were appended at
+/// `position` .. `position + rows`, and `next_token` is the
 /// device's argmax of each of those rows — the ids the accept rule in
 /// `host/src/engine/speculate.rs` compares the drafts against. The rows' ids are
 /// written into the caller's own array, so this record carries the first of
@@ -8246,19 +8247,25 @@ pub const Model = struct {
         };
     }
 
-    /// Verifies `ids` (`k + 1` of them, 2..5) in **one** forward and writes the
-    /// device's argmax of each row into `out_tokens`.
+    /// Verifies `ids` (`1`..=`mtp_rows_max`, so `k + 1` rows of 2..5 a round,
+    /// or one row for the re-append of a rejected round) in **one** forward and
+    /// writes the device's argmax of each row into `out_tokens`.
     ///
     /// This is the verify half of a speculative round and nothing else: it
     /// appends the rows at `slot.position`, runs the one forward (the decode
     /// form, because `INFERNO_MTP_K` raised the row bound), and reports the
     /// target's own greedy id for each row. The accept rule lives in Rust
     /// (`host/src/engine/speculate.rs`); a rejection is undone by the
-    /// snapshot/restore pair below, and the accepted rows are re-appended.
+    /// snapshot/restore pair below, and the accepted rows are re-appended —
+    /// through this same call, one row included, so the re-append's id is the
+    /// one a single-token step produces (`head_row_argmax` is `window == 1`
+    /// there: `argmax_first` 0, one row, the reduction the step already runs).
     ///
     /// **Every rank learns every id.** The banded head reduces the four bands'
     /// pairs per row inside the forward, so all four ranks hold the same
-    /// `head_rows` and none of them has to be told the answer.
+    /// `head_rows` and none of them has to be told the answer — which is what
+    /// the re-append's comparison of the two forwards needs, the `step` report
+    /// carrying the argmax on the tail rank alone.
     pub fn verifySequence(
         self: *Model,
         slot: *SequenceSlot,
@@ -8268,10 +8275,10 @@ pub const Model = struct {
         assert(slot.model == self);
         assert(self.sequence_open);
 
-        if (ids.len < 2) {
+        if (ids.len < 1) {
             return BindError.OutOfRange;
         } else {
-            assert(ids.len >= 2);
+            assert(ids.len >= 1);
         }
         // The row bound is the decode form's: above it the forward would take
         // the prefill form and the ids would no longer be the single-token
@@ -13427,8 +13434,9 @@ pub export fn inferno_model_sequence_step_loaded(
     return code_ok;
 }
 
-/// Verifies `count` ids (`k + 1` of them, 2..5) in **one** forward of the open
-/// sequence and writes the device's argmax of each row into `out_tokens`.
+/// Verifies `count` ids (`1`..=`k + 1`: the `k + 1` rows of 2..5 a round, or
+/// one row for the re-append of a rejected round) in **one** forward of the
+/// open sequence and writes the device's argmax of each row into `out_tokens`.
 ///
 /// The verify half of a speculative round, and nothing else: the ids are
 /// appended at the sequence's position, the one forward runs (the decode form,
