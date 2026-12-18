@@ -166,6 +166,13 @@ fn the_local_engine_serves_the_recorded_greedy_chain_frees_its_slot_and_samples_
         eprintln!("SKIP: set INFERNO_SHARD_LOAD=1 to copy the ~52 GB the four ranks read");
         return;
     }
+    // The engine logs a refused request through `tracing`; without a subscriber
+    // the failure's message would be dropped and the test would see only the
+    // error token's code.
+    let _subscriber = tracing_subscriber::fmt()
+        .with_env_filter("inferno_host=info")
+        .with_writer(std::io::stderr)
+        .try_init();
     let Some(directory) = checkpoint() else {
         return;
     };
@@ -359,8 +366,24 @@ fn the_local_engine_serves_the_recorded_greedy_chain_frees_its_slot_and_samples_
             .is_some_and(|steps| steps > 0),
         "the decode counter did not move: {stats}"
     );
-    assert_eq!(stats["inferno_gpu_local_slot_busy"].as_u64(), Some(0));
     assert_eq!(stats["inferno_gpu_local_ready"].as_u64(), Some(1));
+    // The slot is freed after the last token is emitted, not with it: the
+    // engine closes the four ranks' sequences first. Poll rather than race it.
+    let freed = Instant::now();
+    loop {
+        let stats: serde_json::Value =
+            serde_json::from_str(&engine.metrics_json()).expect("the metrics document is JSON");
+        if stats["inferno_gpu_local_slot_busy"].as_u64() == Some(0)
+            && stats["inferno_gpu_local_queue_depth"].as_u64() == Some(0)
+        {
+            break;
+        }
+        assert!(
+            freed.elapsed() < Duration::from_secs(60),
+            "the slot was not freed after the last request: {stats}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     engine.shutdown();
     assert!(!engine.ready(), "a shut-down engine is not ready");

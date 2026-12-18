@@ -568,6 +568,8 @@ pub const SequenceOpenReport = extern struct {
     chunks: u32,
     position: u32,
     next_token: u32,
+    /// 1 when every layer this rank walked stayed finite in every chunk — the
+    /// rank's own scope mask, as `ForwardReport.all_finite` is.
     all_finite: u32,
     next_value: f32,
 };
@@ -8161,8 +8163,14 @@ pub const Model = struct {
             .chunks = chunks,
             .position = slot.position,
             .next_token = last.next_token,
+            // **This rank's own scope**, as `ForwardReport.all_finite` is (the
+            // `runForwardIds` report this number is copied from). The whole
+            // 48-layer mask was wrong for a layer split: a stage owns 14/12/10/12
+            // layers, so its `layer_finite` never held every bit and the open
+            // report answered 0 for a healthy prefill on all four ranks (found
+            // by SRV-1's `LocalEngine`, which checks the prefill's finiteness).
             .all_finite = @intFromBool(
-                layer_finite == (@as(u64, 1) << @intCast(placement.layer_count)) - 1,
+                layer_finite == scopeMask(self.exec_model.state.scope),
             ),
             .next_value = last.next_value,
         };
