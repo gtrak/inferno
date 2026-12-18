@@ -3865,6 +3865,12 @@ ew_hyper_up_bf16(const float *__restrict__ lowrank_values,
 // one-token launch's word for that row (`the row-batched hyper mix is
 // bit-identical to the one-token split, row for row`).
 static constexpr int ew_hyper_rows_tile = 2;
+// The largest decode-form row count (`INFERNO_MTP_K + 1` = 5): one tile of
+// that many rows, so a five-row verify does not spill into a second pass over
+// the 6.55 MB mix matrix. `rows <= ew_hyper_rows_tile` takes the two-row tile
+// and `rows <= 2 * ew_hyper_rows_tile` the four-row one, so the three tiles
+// cover 3..5 in one pass each and a wider walk keeps the four-row tile's loop.
+static constexpr int ew_hyper_rows_tile_max = 2 * ew_hyper_rows_tile + 1;
 
 extern "C" __global__ void __launch_bounds__(ew_threads)
 ew_hyper_norm_bf16_rows(const float *__restrict__ hyper_input,
@@ -4028,6 +4034,14 @@ ew_hyper_down_bf16_rows(const float *__restrict__ normed,
         ew_hyper_down_rows_body<ew_hyper_rows_tile>(
             normed, mix_down, inject_weight, lowrank_values, injection, hyper,
             lowrank, streams, rows, shared);
+    } else if (rows <= 2 * ew_hyper_rows_tile) {
+        ew_hyper_down_rows_body<2 * ew_hyper_rows_tile>(
+            normed, mix_down, inject_weight, lowrank_values, injection, hyper,
+            lowrank, streams, rows, shared);
+    } else if (rows <= ew_hyper_rows_tile_max) {
+        ew_hyper_down_rows_body<ew_hyper_rows_tile_max>(
+            normed, mix_down, inject_weight, lowrank_values, injection, hyper,
+            lowrank, streams, rows, shared);
     } else {
         ew_hyper_down_rows_body<2 * ew_hyper_rows_tile>(
             normed, mix_down, inject_weight, lowrank_values, injection, hyper,
@@ -4145,6 +4159,14 @@ __device__ __forceinline__ void ew_hyper_up_bf16_rows_dispatch(
     int rows) {
     if (rows <= ew_hyper_rows_tile) {
         ew_hyper_up_column_rows<Streams, ew_hyper_rows_tile>(
+            lowrank_values, mix_up, normed, mixed, mixed_bf16, lowrank, hidden,
+            rows);
+    } else if (rows <= 2 * ew_hyper_rows_tile) {
+        ew_hyper_up_column_rows<Streams, 2 * ew_hyper_rows_tile>(
+            lowrank_values, mix_up, normed, mixed, mixed_bf16, lowrank, hidden,
+            rows);
+    } else if (rows <= ew_hyper_rows_tile_max) {
+        ew_hyper_up_column_rows<Streams, ew_hyper_rows_tile_max>(
             lowrank_values, mix_up, normed, mixed, mixed_bf16, lowrank, hidden,
             rows);
     } else {
