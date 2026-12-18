@@ -13707,6 +13707,46 @@ pub const Model = struct {
                 q_scale,
                 config.rms_norm_eps,
             );
+        } else if (recurrent_form and combined != null) {
+            // **The same prologue over every row of a verify.** The one-token
+            // form above is the decode step's; at `k + 1` rows the block took
+            // the five launches the fused form replaced - two widens of the
+            // gate projections, the conv, the prepare and the decay - 55
+            // launches for rank 0's eleven GDN layers a forward. The rows form
+            // keeps the fused launch's grid and arithmetic, looping the rows
+            // inside each block because the conv's history ring is sequential
+            // in the token. `hidden` is the gate rows' stride: the two gate
+            // projections' accumulator row is `hidden` wide, as
+            // `projectBf16Rows` wrote it.
+            assert(tokens > 1);
+            assert(recurrent_form);
+            try glue.launchGdnDecodePrologueRows(
+                &self.glue_kernels,
+                self.ple.stream.handle,
+                .{
+                    .conv_in = self.state.gdn_conv_in.pointer,
+                    .conv_weight = conv_weight.pointer,
+                    .conv_state = cache.conv.pointer,
+                    .conv_out = self.state.gdn_conv_out.pointer,
+                    .query = self.state.gdn_query.pointer,
+                    .key = self.state.gdn_key.pointer,
+                    .value = self.state.gdn_value.pointer,
+                    .gate_a = self.state.gdn_stage_bf16.pointer,
+                    .gate_b = self.state.gdn_stage_bf16.pointer + heads * bf16_bytes,
+                    .a_log = a_log.pointer,
+                    .dt_bias = dt_bias.pointer,
+                    .beta = self.state.gdn_beta.pointer,
+                    .decay = self.state.gdn_decay.pointer,
+                },
+                tokens,
+                hidden,
+                k_heads,
+                heads,
+                k_head,
+                v_head,
+                q_scale,
+                config.rms_norm_eps,
+            );
         } else {
             if (combined) |_| {
                 // The widen the fused form does not need: the three separate

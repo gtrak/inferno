@@ -597,6 +597,202 @@ model_gdn_decode_prologue(const __nv_bfloat16 *__restrict__ conv_in,
     }
 }
 
+
+// The **row-batched** form of `model_gdn_decode_prologue`: the same three
+// stages - the causal conv, the q/k/v split with the l2 norms, and the
+// beta/decay gates - over `tokens` activation rows in one launch.
+//
+// Rows are a loop inside each of `model_gdn_decode_prologue`'s blocks, because
+// both stages the rows share are sequential in the token: the conv's history
+// ring slides one token at a time, and a `k + 1`-row verify must be the
+// recurrence of `k + 1` single-token steps rather than anything else. The grid
+// is the one-token launch's own (`2 * k_heads + v_heads` conv/prepare blocks and
+// one gates block), so the arithmetic per row is that kernel's unchanged: the
+// four taps summed in ascending order from zero, the SiLU, the bf16 rounding,
+// the same four-warp squares tree, and `item * row_norm * scale`.
+//
+// Why it exists: at a `k + 1`-row verify the fused one-token launch is
+// unreachable (`prologue_fused` asks for `tokens == 1`), so the block issued the
+// five launches the fused form replaced - two `moe_convert_f32_rows` widens of
+// the gate projections and then `gdn_conv`, `model_gdn_prepare` and
+// `model_gdn_decay` - 55 launches for rank 0's eleven GDN layers a forward.
+//
+// Row layouts are those launches' own: `conv_in` and `conv_out` are
+// `[tokens][conv_dim]`, `query` and `key` are `[tokens][k_heads][k_head]`,
+// `value` is `[tokens][v_heads][v_head]`, and `gate_a`/`gate_b`, `beta` and
+// `decay` are `[tokens][v_heads]`. `glue.cu`'s one-token form is untouched and
+// stays the decode step's launch.
+extern "C" __global__ void __launch_bounds__(prepare_threads_per_row)
+model_gdn_decode_prologue_rows(const __nv_bfloat16 *__restrict__ conv_in,
+                               const float *__restrict__ conv_weight,
+                               float *__restrict__ conv_state,
+                               __nv_bfloat16 *__restrict__ conv_out,
+                               float *__restrict__ query,
+                               float *__restrict__ key,
+                               float *__restrict__ value,
+                               const __nv_bfloat16 *__restrict__ gate_a,
+                               const __nv_bfloat16 *__restrict__ gate_b,
+                               const float *__restrict__ a_log,
+                               const float *__restrict__ dt_bias,
+                               float *__restrict__ beta,
+                               float *__restrict__ decay,
+                               int tokens,
+                               int gate_stride,
+                               int k_heads,
+                               int v_heads,
+                               int k_head,
+                               int v_head,
+                               float q_scale,
+                               float eps) {
+    __shared__ float partial[prepare_threads_per_row / glue_warp];
+    __shared__ float row_norm;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int row = static_cast<int>(blockIdx.x);
+    const int k_rows = k_heads;
+    const int total_rows = 2 * k_rows + v_heads;
+    const int key_dim = k_heads * k_head;
+    const int value_dim = v_heads * v_head;
+    const int conv_dim = 2 * key_dim + value_dim;
+
+    if (row == total_rows) {
+        // The gates block: `beta = sigmoid(b)` and
+        // `g = -exp(A_log) * softplus(a + dt_bias)`, one head a thread a row.
+        // `gate_a`/`gate_b` are rows of the gate projection's own accumulator,
+        // `gate_stride` wide (the two gates sit in the first `2 * v_heads`
+        // columns of a `hidden`-wide row), while `beta`/`decay` are
+        // `v_heads`-wide rows.
+        if (tid < v_heads) {
+            for (int token = 0; token < tokens; ++token) {
+                const long long gate_index =
+                    static_cast<long long>(token) * gate_stride + tid;
+                const long long index =
+                    static_cast<long long>(token) * v_heads + tid;
+                beta[index] = glue_sigmoid(__bfloat162float(gate_b[gate_index]));
+                decay[index] =
+                    -expf(a_log[tid]) *
+                    glue_softplus(__bfloat162float(gate_a[gate_index]) + dt_bias[tid]);
+            }
+        }
+        return;
+    }
+
+    int first = 0;
+    float *destination = nullptr;
+    int width = 0;
+    bool normalise = false;
+    float scale = 1.0f;
+    if (row < k_rows) {
+        first = row * k_head;
+        destination = query + static_cast<long long>(row) * k_head;
+        width = k_head;
+        normalise = true;
+        scale = q_scale;
+    } else if (row < 2 * k_rows) {
+        const int local = row - k_rows;
+        first = key_dim + local * k_head;
+        destination = key + static_cast<long long>(local) * k_head;
+        width = k_head;
+        normalise = true;
+    } else {
+        const int local = row - 2 * k_rows;
+        first = 2 * key_dim + local * v_head;
+        destination = value + static_cast<long long>(local) * v_head;
+        width = v_head;
+    }
+    // A query or key row is one `key_dim`-wide token row of the destination;
+    // a value row is one `value_dim`-wide one.
+    const int destination_stride = row < 2 * k_rows ? key_dim : value_dim;
+
+    const int channel = first + tid;
+    const bool live = tid < width;
+    float taps[glue_conv_kernel];
+    float window[glue_conv_kernel];
+    #pragma unroll
+    for (int j = 0; j < glue_conv_kernel; ++j) {
+        taps[j] = 0.0f;
+        window[j] = 0.0f;
+    }
+    if (live) {
+        const float *source = conv_weight + channel * glue_conv_kernel;
+        #pragma unroll
+        for (int j = 0; j < glue_conv_kernel; ++j) {
+            taps[j] = source[j];
+        }
+        const long long state_base =
+            static_cast<long long>(channel) * glue_conv_history;
+        #pragma unroll
+        for (int j = 0; j < glue_conv_history; ++j) {
+            window[j] = conv_state[state_base + j];
+        }
+    }
+
+    for (int token = 0; token < tokens; ++token) {
+        // The conv over this thread's channel: the three retained values and
+        // this token's input form the four-tap window, the taps are accumulated
+        // in ascending order from zero, and the output is SiLU'd and rounded to
+        // bf16 - `model_gdn_decode_prologue`'s own body.
+        float item = 0.0f;
+        if (live) {
+            window[glue_conv_history] =
+                __bfloat162float(conv_in[static_cast<long long>(token) * conv_dim +
+                                        channel]);
+            float total = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < glue_conv_kernel; ++j) {
+                total += taps[j] * window[j];
+            }
+            const __nv_bfloat16 rounded = __float2bfloat16_rn(glue_silu(total));
+            conv_out[static_cast<long long>(token) * conv_dim + channel] = rounded;
+            // The history slides by one token: the window's last three values.
+            #pragma unroll
+            for (int j = 0; j < glue_conv_history; ++j) {
+                window[j] = window[j + 1];
+            }
+            item = __bfloat162float(rounded);
+        }
+
+        if (!normalise) {
+            if (live) {
+                destination[static_cast<long long>(token) * destination_stride + tid] = item;
+            }
+            continue;
+        }
+
+        float squares = 0.0f;
+        if (live) {
+            squares += item * item;
+        }
+        for (int offset = glue_warp / 2; offset > 0; offset /= 2) {
+            squares += __shfl_down_sync(0xffffffffu, squares, offset);
+        }
+        if (tid % glue_warp == 0) {
+            partial[tid / glue_warp] = squares;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float total = 0.0f;
+            for (int warp = 0; warp < prepare_threads_per_row / glue_warp; ++warp) {
+                total += partial[warp];
+            }
+            row_norm = rsqrtf(total + eps);
+        }
+        __syncthreads();
+        if (live) {
+            destination[static_cast<long long>(token) * destination_stride + tid] =
+                item * row_norm * scale;
+        }
+    }
+
+    if (live) {
+        const long long state_base =
+            static_cast<long long>(channel) * glue_conv_history;
+        #pragma unroll
+        for (int j = 0; j < glue_conv_history; ++j) {
+            conv_state[state_base + j] = window[j];
+        }
+    }
+}
+
 // Routed experts plus the gated shared expert: the whole MoE combine.
 //
 // `expert_out` is `[experts][tokens][hidden]`; the routed sum is taken in the
