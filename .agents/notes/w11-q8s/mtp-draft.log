@@ -1,0 +1,1090 @@
+   Compiling inferno-host v0.1.0 (/home/gary/dev/inferno/.agents/worktrees/slot-18/host)
+warning: inferno-host@0.1.0: libinferno_core.a does not export the engine C ABI yet (issue I-15); building with the not-implemented fallbacks, so only `--engine mock` will serve
+    Finished `release` profile [optimized] target(s) in 6.10s
+     Running tests/mtp_draft.rs (target/release/build/inferno-host/8a4d434796225e64/out/mtp_draft-8a4d434796225e64)
+
+running 1 test
+dense fp8: 301 tensors, 7090995200 B bf16 -> 3545497600 B e4m3 + 5220352 B scales (0.5007 of the source), peak 636692480 B, convert 14981.4 ms, hash 1797.2 ms, nothing written
+dense fp8:   self_attn.q_proj x12: 754974720 B bf16 -> 377487360 B e4m3 + 589824 B scales
+dense fp8:   self_attn.k_proj x12: 31457280 B bf16 -> 15728640 B e4m3 + 24576 B scales
+dense fp8:   self_attn.v_proj x12: 31457280 B bf16 -> 15728640 B e4m3 + 24576 B scales
+dense fp8:   self_attn.o_proj x12: 377487360 B bf16 -> 188743680 B e4m3 + 122880 B scales
+dense fp8:   linear_attn.in_proj_qkv x36: 1887436800 B bf16 -> 943718400 B e4m3 + 1474560 B scales
+dense fp8:   linear_attn.in_proj_z x36: 1132462080 B bf16 -> 566231040 B e4m3 + 884736 B scales
+dense fp8:   linear_attn.out_proj x36: 1132462080 B bf16 -> 566231040 B e4m3 + 368640 B scales
+dense fp8:   mlp.shared_expert.gate_proj x48: 157286400 B bf16 -> 78643200 B e4m3 + 122880 B scales
+dense fp8:   mlp.shared_expert.up_proj x48: 157286400 B bf16 -> 78643200 B e4m3 + 122880 B scales
+dense fp8:   mlp.shared_expert.down_proj x48: 157286400 B bf16 -> 78643200 B e4m3 + 491520 B scales
+dense fp8:   lm_head x1: 1271398400 B bf16 -> 635699200 B e4m3 + 993280 B scales
+dense fp8: hash 30a434fcbf59556fde6afba7807624f1f4c848a65130312fa68e1c1dfde9f23d
+shard plan: layer ranges balanced: 14/12/10/12 layers by rank (INFERNO_SPLIT_RANGES=balanced|even, or a,b,c boundaries of which basalt's 9,21,35 is 9/12/14/13)
+shard plan: VRAM reserve 0 B a rank (0 MiB from INFERNO_VRAM_RESERVE_MIB, 320 by default, the peer engine's figure); no rank plans past free - reserve
+shard plan: the chunk is derived from each rank's room, capped at the 1024-token measured optimum (ceiling 16384); INFERNO_CHUNK_TOKENS=N pins it
+shard plan: INFERNO_MICRO_BATCH=2048 sizes the forward arena to a 2048-token walk
+shard plan: INFERNO_HOP_DEPTH=2 - the layer split's producer may fill 2 slice(s) before waiting for a copy, at 1 extra residual buffer(s) per rank taken from the state reservation before the expert pool is sized (the per-rank line states the bytes)
+shard plan: the split reserves one token's route (480 slabs) for the fetch pool first and then up to one route (480) hot; a card that holds less than both keeps a 4th hot and the pool the rest
+shard plan: rank 0 vram 16514613248 B, modules 25165824 B
+shard plan: rank 1 vram 16514613248 B, modules 25165824 B
+shard plan: rank 2 vram 16514613248 B, modules 25165824 B
+shard plan: rank 3 vram 16514613248 B, modules 25165824 B
+shard plan: rank 0 hop ring 2 slot(s) = 41943040 B of the state reservation at the 1024-token walk, i.e. 15 slabs of the fetch pool not spent on experts
+shard plan: rank 1 hop ring 2 slot(s) = 41943040 B of the state reservation at the 1024-token walk, i.e. 15 slabs of the fetch pool not spent on experts
+shard plan: rank 2 hop ring 2 slot(s) = 41943040 B of the state reservation at the 1024-token walk, i.e. 15 slabs of the fetch pool not spent on experts
+shard plan: rank 3 hop ring 2 slot(s) = 41943040 B of the state reservation at the 1024-token walk, i.e. 15 slabs of the fetch pool not spent on experts
+loaded: rank 0 owns layers [0, 14) of 48, interior stage; residual handoff over P2P
+loaded: bound, arena 3574951936 B, state offset 2955530240 B, reserved 619421696 B
+loaded: plan context 4096; arena carries kv 25165824 + state 594255872 = 619421696 B, 12939661312 B of plannable room free beside it (0 B reserved from the driver)
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 619421696 B state carve
+loaded: forward open: 619421696 of 619421696 B carved, 12899123200 B free on the card against a 0 B VRAM reserve, 1024 token bound, 14 layer cache(s)
+loaded: PLE layer 1 open: 16 heads, 2500012 rows per shard, 128 shards, table scale 1.993179e-4, 1024 tokens per call
+loaded: rank 1 owns layers [14, 26) of 48, interior stage; residual handoff over P2P
+loaded: bound, arena 3302678528 B, state offset 2689794048 B, reserved 612884480 B
+loaded: plan context 4096; arena carries kv 25165824 + state 587718656 = 612884480 B, 13211934720 B of plannable room free beside it (0 B reserved from the driver)
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 612884480 B state carve
+loaded: forward open: 612884480 of 612884480 B carved, 13171752960 B free on the card against a 0 B VRAM reserve, 1024 token bound, 12 layer cache(s)
+loaded: rank 2 owns layers [26, 36) of 48, interior stage; residual handoff over P2P
+loaded: bound, arena 3096080384 B, state offset 2489733120 B, reserved 606347264 B
+loaded: plan context 4096; arena carries kv 25165824 + state 581181440 = 606347264 B, 13418532864 B of plannable room free beside it (0 B reserved from the driver)
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 606347264 B state carve
+loaded: forward open: 606347264 of 606347264 B carved, 13379371008 B free on the card against a 0 B VRAM reserve, 1024 token bound, 10 layer cache(s)
+loaded: rank 3 owns layers [36, 48) of 48, last stage; residual handoff over P2P
+loaded: bound, arena 6023540736 B, state offset 5400956928 B, reserved 622583808 B
+loaded: plan context 4096; arena carries kv 33554432 + state 589029376 = 622583808 B, 10491072512 B of plannable room free beside it (0 B reserved from the driver)
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 622583808 B state carve
+loaded: forward open: 622583808 of 622583808 B carved, 10449649664 B free on the card against a 0 B VRAM reserve, 1024 token bound, 12 layer cache(s)
+loaded: rank 0 joined the layer-split stage: layers [0, 14), 41943040 B of residual per boundary at 1024 tokens, 4 ranks, hop ring 2 slot(s) = 41943040 B
+loaded: rank 1 joined the layer-split stage: layers [14, 26), 41943040 B of residual per boundary at 1024 tokens, 4 ranks, hop ring 2 slot(s) = 41943040 B
+loaded: rank 2 joined the layer-split stage: layers [26, 36), 41943040 B of residual per boundary at 1024 tokens, 4 ranks, hop ring 2 slot(s) = 41943040 B
+loaded: rank 3 joined the layer-split stage: layers [36, 48), 41943040 B of residual per boundary at 1024 tokens, 4 ranks, hop ring 2 slot(s) = 41943040 B
+loaded: fetch pool sees 13320650752 B plannable beside the arena (13320650752 B free less the 0 B VRAM reserve), 9830400 B of it one expert's staging
+loaded: split: 13320650752 B plannable beside the arena, 8388608 B kept for the tier's page mapping, 0 B reserved from the driver; the pool asks for 4807 slabs
+loaded: fetch pool sees 13098352640 B plannable beside the arena (13098352640 B free less the 0 B VRAM reserve), 9830400 B of it one expert's staging
+loaded: split: 13098352640 B plannable beside the arena, 8388608 B kept for the tier's page mapping, 0 B reserved from the driver; the pool asks for 4727 slabs
+loaded: fetch pool sees 10376249344 B plannable beside the arena (10376249344 B free less the 0 B VRAM reserve), 9830400 B of it one expert's staging
+loaded: split: 10376249344 B plannable beside the arena, 8388608 B kept for the tier's page mapping, 0 B reserved from the driver; the pool asks for 3744 slabs
+loaded: fetch pool sees 12620201984 B plannable beside the arena (12620201984 B free less the 0 B VRAM reserve), 9830400 B of it one expert's staging
+loaded: split: 12620201984 B plannable beside the arena, 8388608 B kept for the tier's page mapping, 0 B reserved from the driver; the pool asks for 4554 slabs
+loaded: eviction mass from the live route counter (installed once the provider exists)
+loaded: slab index 6144 slabs x 400 B = 2457600 B in 1 ms (twelve extents and three scales per slab, read once)
+loaded: eviction mass from the live route counter (installed once the provider exists)
+loaded: slab index 5120 slabs x 400 B = 2048000 B in 1 ms (twelve extents and three scales per slab, read once)
+loaded: eviction mass from the live route counter (installed once the provider exists)
+loaded: slab index 6144 slabs x 400 B = 2457600 B in 1 ms (twelve extents and three scales per slab, read once)
+loaded: eviction mass from the live route counter (installed once the provider exists)
+loaded: slab index 7168 slabs x 400 B = 2867200 B in 2 ms (twelve extents and three scales per slab, read once)
+loaded: eviction mass installed from the live counter (24576 slabs)
+loaded: tier addresses 6144 = 12 layers x 512 experts (layers [14, 26)), hot 480 in the arena, cold 5664 from the mapping, pool 4727 slots, pinned 22151168 B, cold cache 0 slots (0 B)
+loaded: eviction mass installed from the live counter (24576 slabs)
+loaded: tier addresses 5120 = 10 layers x 512 experts (layers [26, 36)), hot 480 in the arena, cold 4640 from the mapping, pool 4807 slots, pinned 22151168 B, cold cache 0 slots (0 B)
+loaded: eviction mass installed from the live counter (24576 slabs)
+loaded: tier addresses 6144 = 12 layers x 512 experts (layers [36, 48)), hot 480 in the arena, cold 5664 from the mapping, pool 3744 slots, pinned 22151168 B, cold cache 0 slots (0 B)
+loaded: eviction mass installed from the live counter (24576 slabs)
+loaded: tier addresses 7168 = 14 layers x 512 experts (layers [0, 14)), hot 480 in the arena, cold 6688 from the mapping, pool 4554 slots, pinned 22151168 B, cold cache 0 slots (0 B)
+tier rank=3: hit=7.8 % (76 of 975 selections) pcie=899 slabs moved, 2.49 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 24.0 % of the pool
+host thread: route readback 207345 us per forward over 12 copies (17278 us each, 17278 us/layer over this rank's 12 layers x 1 slices: 3 copy + 17275 wait), moe lap 564690 us, 41 host copy barriers (2562 per 1000 tokens)
+tier rank=0: hit=9.9 % (113 of 1145 selections) pcie=1032 slabs moved, 2.85 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 22.7 % of the pool
+host thread: route readback 241267 us per forward over 14 copies (17233 us each, 17233 us/layer over this rank's 14 layers x 1 slices: 3 copy + 17229 wait), moe lap 650528 us, 48 host copy barriers (3000 per 1000 tokens)
+tier rank=1: hit=7.2 % (64 of 894 selections) pcie=830 slabs moved, 2.29 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 17.6 % of the pool
+host thread: route readback 197387 us per forward over 12 copies (16448 us each, 16448 us/layer over this rank's 12 layers x 1 slices: 3 copy + 16445 wait), moe lap 652018 us, 41 host copy barriers (2562 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 96 us a copy (5 copy + 90 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 312 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 940 us a copy (2 copy + 937 wait), 58750 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 7 KiB, 750 per 1000 tokens, 12 barriers, 17278 us a copy (3 copy + 17275 wait), 12958687 us blocked per 1000 tokens
+    copy site route_pairs: 12 copies, 15 KiB, 750 per 1000 tokens, 12 barriers, 5 us a copy (2 copy + 3 wait), 4312 us blocked per 1000 tokens
+    copy site grouped_schedule: 12 copies, 278 KiB, 750 per 1000 tokens, 12 barriers, 9 us a copy (2 copy + 6 wait), 6812 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 375 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 4 us a copy (1 copy + 3 wait), 250 us blocked per 1000 tokens
+    copy sites total 41 copies, 41 barriers, host blocked 208571 us (118 us in the copies, 208453 us waiting) for 16 tokens
+    copy site embedding_rows: 1 copies, 80 KiB, 62 per 1000 tokens, 1 barriers, 35 us a copy (15 copy + 20 wait), 2187 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 8 us a copy (3 copy + 4 wait), 500 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 375 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 546 us a copy (3 copy + 543 wait), 34125 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 8 KiB, 875 per 1000 tokens, 14 barriers, 17232 us a copy (3 copy + 17229 wait), 15078812 us blocked per 1000 tokens
+    copy site route_pairs: 14 copies, 17 KiB, 875 per 1000 tokens, 14 barriers, 5 us a copy (2 copy + 3 wait), 4750 us blocked per 1000 tokens
+    copy site grouped_schedule: 14 copies, 325 KiB, 875 per 1000 tokens, 14 barriers, 9 us a copy (3 copy + 6 wait), 8000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 11 us a copy (6 copy + 5 wait), 687 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 312 us blocked per 1000 tokens
+    copy sites total 48 copies, 48 barriers, host blocked 242080 us (152 us in the copies, 241928 us waiting) for 16 tokens
+tier rank=2: hit=9.5 % (65 of 683 selections) pcie=618 slabs moved, 1.71 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 12.9 % of the pool
+host thread: route readback 174101 us per forward over 10 copies (17410 us each, 17410 us/layer over this rank's 10 layers x 1 slices: 2 copy + 17406 wait), moe lap 423768 us, 35 host copy barriers (2187 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 95 us a copy (5 copy + 89 wait), 5937 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 375 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 1283 us a copy (3 copy + 1280 wait), 80187 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 7 KiB, 750 per 1000 tokens, 12 barriers, 16448 us a copy (3 copy + 16445 wait), 12336312 us blocked per 1000 tokens
+    copy site route_pairs: 12 copies, 15 KiB, 750 per 1000 tokens, 12 barriers, 5 us a copy (2 copy + 3 wait), 4250 us blocked per 1000 tokens
+    copy site grouped_schedule: 12 copies, 278 KiB, 750 per 1000 tokens, 12 barriers, 9 us a copy (2 copy + 6 wait), 6812 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 11 us a copy (6 copy + 4 wait), 687 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 312 us blocked per 1000 tokens
+    copy sites total 41 copies, 41 barriers, host blocked 198961 us (125 us in the copies, 198836 us waiting) for 16 tokens
+    copy site positions: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 95 us a copy (5 copy + 89 wait), 5937 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 375 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 1000 us a copy (2 copy + 997 wait), 62500 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 6 KiB, 625 per 1000 tokens, 10 barriers, 17409 us a copy (2 copy + 17406 wait), 10881062 us blocked per 1000 tokens
+    copy site route_pairs: 10 copies, 12 KiB, 625 per 1000 tokens, 10 barriers, 6 us a copy (3 copy + 3 wait), 4125 us blocked per 1000 tokens
+    copy site grouped_schedule: 10 copies, 232 KiB, 625 per 1000 tokens, 10 barriers, 9 us a copy (3 copy + 6 wait), 5812 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 7 us a copy (3 copy + 4 wait), 437 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 62 per 1000 tokens, 1 barriers, 4 us a copy (1 copy + 3 wait), 250 us blocked per 1000 tokens
+    copy sites total 35 copies, 35 barriers, host blocked 175372 us (113 us in the copies, 175259 us waiting) for 16 tokens
+tier rank=2: hit=8.0 % (8 of 100 selections) pcie=30 slabs moved, 0.08 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.6 % of the pool
+host thread: route readback 5306 us per forward over 10 copies (530 us each, 530 us/layer over this rank's 10 layers x 1 slices: 2 copy + 528 wait), moe lap 14303 us, 18 host copy barriers (18000 per 1000 tokens)
+tier rank=0: hit=7.1 % (10 of 140 selections) pcie=58 slabs moved, 0.16 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 1.3 % of the pool
+host thread: route readback 7807 us per forward over 14 copies (557 us each, 557 us/layer over this rank's 14 layers x 1 slices: 1 copy + 555 wait), moe lap 28495 us, 23 host copy barriers (23000 per 1000 tokens)
+tier rank=3: hit=7.5 % (9 of 120 selections) pcie=52 slabs moved, 0.14 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 1.4 % of the pool
+host thread: route readback 6917 us per forward over 12 copies (576 us each, 576 us/layer over this rank's 12 layers x 1 slices: 2 copy + 574 wait), moe lap 23207 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 9 us a copy (4 copy + 5 wait), 9000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 706 us a copy (1 copy + 704 wait), 706000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 530 us a copy (2 copy + 528 wait), 5305000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 715 us a copy (2 copy + 713 wait), 2147000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 396 us a copy (4 copy + 391 wait), 396000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 9 us a copy (6 copy + 3 wait), 9000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 8580 us (46 us in the copies, 8533 us waiting) for 1 tokens
+tier rank=1: hit=7.5 % (9 of 120 selections) pcie=40 slabs moved, 0.11 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.8 % of the pool
+host thread: route readback 6445 us per forward over 12 copies (537 us each, 537 us/layer over this rank's 12 layers x 1 slices: 2 copy + 534 wait), moe lap 23261 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (4 copy + 3 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 741 us a copy (1 copy + 739 wait), 741000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 576 us a copy (2 copy + 574 wait), 6914000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 938 us a copy (2 copy + 935 wait), 2814000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 397 us a copy (1 copy + 395 wait), 397000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 4 us a copy (1 copy + 3 wait), 4000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 10885 us (43 us in the copies, 10842 us waiting) for 1 tokens
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 7 us a copy (3 copy + 3 wait), 7000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 556 us a copy (1 copy + 554 wait), 556000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 557 us a copy (1 copy + 555 wait), 7804000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 617 us a copy (2 copy + 614 wait), 1851000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 402 us a copy (3 copy + 398 wait), 402000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 10639 us (50 us in the copies, 10588 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 9 us a copy (5 copy + 4 wait), 9000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 610 us a copy (2 copy + 608 wait), 610000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 536 us a copy (2 copy + 534 wait), 6443000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 736 us a copy (2 copy + 734 wait), 2209000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 395 us a copy (4 copy + 391 wait), 395000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 9680 us (47 us in the copies, 9632 us waiting) for 1 tokens
+tier rank=2: hit=9.0 % (9 of 100 selections) pcie=33 slabs moved, 0.09 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.7 % of the pool
+host thread: route readback 5366 us per forward over 10 copies (536 us each, 536 us/layer over this rank's 10 layers x 1 slices: 2 copy + 534 wait), moe lap 15658 us, 18 host copy barriers (18000 per 1000 tokens)
+tier rank=0: hit=7.1 % (10 of 140 selections) pcie=47 slabs moved, 0.13 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 1.0 % of the pool
+host thread: route readback 9101 us per forward over 14 copies (650 us each, 650 us/layer over this rank's 14 layers x 1 slices: 2 copy + 647 wait), moe lap 23076 us, 23 host copy barriers (23000 per 1000 tokens)
+tier rank=1: hit=7.5 % (9 of 120 selections) pcie=33 slabs moved, 0.09 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.7 % of the pool
+host thread: route readback 5555 us per forward over 12 copies (462 us each, 462 us/layer over this rank's 12 layers x 1 slices: 2 copy + 460 wait), moe lap 21654 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (4 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 422 us a copy (2 copy + 419 wait), 422000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 462 us a copy (2 copy + 460 wait), 5552000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 531 us a copy (2 copy + 529 wait), 1594000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 393 us a copy (5 copy + 387 wait), 393000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 9 us a copy (6 copy + 3 wait), 9000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 7987 us (52 us in the copies, 7934 us waiting) for 1 tokens
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 7 us a copy (3 copy + 3 wait), 7000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 900 us a copy (1 copy + 899 wait), 900000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 649 us a copy (2 copy + 647 wait), 9099000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 655 us a copy (2 copy + 653 wait), 1965000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 402 us a copy (3 copy + 399 wait), 402000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 12392 us (52 us in the copies, 12340 us waiting) for 1 tokens
+tier rank=3: hit=8.3 % (10 of 120 selections) pcie=32 slabs moved, 0.09 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.9 % of the pool
+host thread: route readback 5668 us per forward over 12 copies (472 us each, 472 us/layer over this rank's 12 layers x 1 slices: 2 copy + 469 wait), moe lap 15664 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 680 us a copy (2 copy + 678 wait), 680000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 536 us a copy (2 copy + 534 wait), 5364000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 666 us a copy (1 copy + 664 wait), 1999000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 394 us a copy (4 copy + 390 wait), 394000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 8460 us (43 us in the copies, 8417 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 9 us a copy (4 copy + 5 wait), 9000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 814 us a copy (1 copy + 812 wait), 814000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 472 us a copy (2 copy + 469 wait), 5665000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 767 us a copy (2 copy + 765 wait), 2303000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 398 us a copy (2 copy + 395 wait), 398000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 9201 us (47 us in the copies, 9153 us waiting) for 1 tokens
+tier rank=3: hit=8.3 % (10 of 120 selections) pcie=18 slabs moved, 0.05 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.5 % of the pool
+host thread: route readback 5175 us per forward over 12 copies (431 us each, 431 us/layer over this rank's 12 layers x 1 slices: 1 copy + 429 wait), moe lap 12238 us, 20 host copy barriers (20000 per 1000 tokens)
+tier rank=1: hit=8.3 % (10 of 120 selections) pcie=23 slabs moved, 0.06 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.5 % of the pool
+host thread: route readback 5574 us per forward over 12 copies (464 us each, 464 us/layer over this rank's 12 layers x 1 slices: 2 copy + 462 wait), moe lap 13909 us, 20 host copy barriers (20000 per 1000 tokens)
+tier rank=0: hit=6.4 % (9 of 140 selections) pcie=41 slabs moved, 0.11 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.9 % of the pool
+host thread: route readback 8268 us per forward over 14 copies (590 us each, 590 us/layer over this rank's 14 layers x 1 slices: 2 copy + 588 wait), moe lap 19988 us, 23 host copy barriers (23000 per 1000 tokens)
+tier rank=2: hit=9.0 % (9 of 100 selections) pcie=29 slabs moved, 0.08 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.6 % of the pool
+host thread: route readback 5439 us per forward over 10 copies (543 us each, 543 us/layer over this rank's 10 layers x 1 slices: 2 copy + 541 wait), moe lap 13650 us, 18 host copy barriers (18000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (3 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 68 us a copy (1 copy + 66 wait), 68000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 431 us a copy (1 copy + 429 wait), 5173000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 525 us a copy (2 copy + 523 wait), 1575000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 398 us a copy (2 copy + 396 wait), 398000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 7235 us (41 us in the copies, 7194 us waiting) for 1 tokens
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (3 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 918 us a copy (2 copy + 915 wait), 918000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 590 us a copy (2 copy + 588 wait), 8265000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 788 us a copy (2 copy + 786 wait), 2366000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 397 us a copy (4 copy + 392 wait), 397000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 11972 us (52 us in the copies, 11919 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (3 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 560 us a copy (2 copy + 557 wait), 560000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 464 us a copy (2 copy + 462 wait), 5571000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 482 us a copy (2 copy + 480 wait), 1448000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 395 us a copy (4 copy + 391 wait), 395000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 7997 us (49 us in the copies, 7948 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 11 us a copy (5 copy + 5 wait), 11000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 557 us a copy (2 copy + 555 wait), 557000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 543 us a copy (2 copy + 541 wait), 5438000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 732 us a copy (2 copy + 730 wait), 2198000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 394 us a copy (5 copy + 389 wait), 394000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 8612 us (45 us in the copies, 8566 us waiting) for 1 tokens
+tier rank=3: hit=8.3 % (10 of 120 selections) pcie=26 slabs moved, 0.07 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.7 % of the pool
+host thread: route readback 3857 us per forward over 12 copies (321 us each, 321 us/layer over this rank's 12 layers x 1 slices: 1 copy + 319 wait), moe lap 13822 us, 20 host copy barriers (20000 per 1000 tokens)
+tier rank=0: hit=7.1 % (10 of 140 selections) pcie=42 slabs moved, 0.12 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.9 % of the pool
+host thread: route readback 7388 us per forward over 14 copies (527 us each, 527 us/layer over this rank's 14 layers x 1 slices: 2 copy + 525 wait), moe lap 21117 us, 23 host copy barriers (23000 per 1000 tokens)
+tier rank=2: hit=10.0 % (10 of 100 selections) pcie=29 slabs moved, 0.08 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.6 % of the pool
+host thread: route readback 4763 us per forward over 10 copies (476 us each, 476 us/layer over this rank's 10 layers x 1 slices: 1 copy + 474 wait), moe lap 13618 us, 18 host copy barriers (18000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (6 copy + 4 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 679 us a copy (2 copy + 677 wait), 679000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 476 us a copy (1 copy + 474 wait), 4761000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 688 us a copy (2 copy + 686 wait), 2064000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 393 us a copy (4 copy + 388 wait), 393000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 7921 us (43 us in the copies, 7877 us waiting) for 1 tokens
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 7 us a copy (3 copy + 3 wait), 7000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (3 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 692 us a copy (2 copy + 690 wait), 692000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 527 us a copy (2 copy + 525 wait), 7385000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 609 us a copy (2 copy + 607 wait), 1828000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 404 us a copy (4 copy + 399 wait), 404000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 10336 us (55 us in the copies, 10280 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (4 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 817 us a copy (2 copy + 814 wait), 817000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 321 us a copy (1 copy + 319 wait), 3854000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 500 us a copy (2 copy + 498 wait), 1501000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 397 us a copy (2 copy + 395 wait), 397000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 4 us a copy (1 copy + 3 wait), 4000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 6591 us (42 us in the copies, 6548 us waiting) for 1 tokens
+tier rank=1: hit=8.3 % (10 of 120 selections) pcie=30 slabs moved, 0.08 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.6 % of the pool
+host thread: route readback 5054 us per forward over 12 copies (421 us each, 421 us/layer over this rank's 12 layers x 1 slices: 2 copy + 418 wait), moe lap 26177 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 4 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (3 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 399 us a copy (3 copy + 396 wait), 399000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 420 us a copy (2 copy + 418 wait), 5050000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 441 us a copy (2 copy + 438 wait), 1323000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 403 us a copy (3 copy + 399 wait), 403000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 7198 us (55 us in the copies, 7143 us waiting) for 1 tokens
+tier rank=2: hit=10.0 % (10 of 100 selections) pcie=8 slabs moved, 0.02 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.2 % of the pool
+host thread: route readback 3527 us per forward over 10 copies (352 us each, 352 us/layer over this rank's 10 layers x 1 slices: 2 copy + 349 wait), moe lap 6685 us, 18 host copy barriers (18000 per 1000 tokens)
+tier rank=0: hit=6.4 % (9 of 140 selections) pcie=55 slabs moved, 0.15 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 1.2 % of the pool
+host thread: route readback 9377 us per forward over 14 copies (669 us each, 669 us/layer over this rank's 14 layers x 1 slices: 2 copy + 667 wait), moe lap 25553 us, 23 host copy barriers (23000 per 1000 tokens)
+tier rank=3: hit=8.3 % (10 of 120 selections) pcie=7 slabs moved, 0.02 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.2 % of the pool
+host thread: route readback 3322 us per forward over 12 copies (276 us each, 276 us/layer over this rank's 12 layers x 1 slices: 2 copy + 274 wait), moe lap 6247 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 421 us a copy (1 copy + 419 wait), 421000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 352 us a copy (2 copy + 349 wait), 3525000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 163 us a copy (2 copy + 161 wait), 491000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 401 us a copy (3 copy + 398 wait), 401000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 4862 us (49 us in the copies, 4813 us waiting) for 1 tokens
+tier rank=1: hit=8.3 % (10 of 120 selections) pcie=23 slabs moved, 0.06 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.5 % of the pool
+host thread: route readback 4708 us per forward over 12 copies (392 us each, 392 us/layer over this rank's 12 layers x 1 slices: 2 copy + 389 wait), moe lap 19538 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 7 us a copy (3 copy + 3 wait), 7000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (3 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 719 us a copy (2 copy + 717 wait), 719000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 669 us a copy (2 copy + 667 wait), 9374000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 924 us a copy (2 copy + 922 wait), 2773000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 394 us a copy (5 copy + 389 wait), 394000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 13288 us (53 us in the copies, 13235 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (4 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 422 us a copy (1 copy + 420 wait), 422000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 276 us a copy (2 copy + 274 wait), 3320000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 410 us a copy (1 copy + 408 wait), 1231000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 397 us a copy (2 copy + 395 wait), 397000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 5391 us (42 us in the copies, 5348 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 4 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (3 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 412 us a copy (2 copy + 410 wait), 412000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 392 us a copy (2 copy + 389 wait), 4706000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 552 us a copy (2 copy + 550 wait), 1656000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 394 us a copy (3 copy + 390 wait), 394000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 7192 us (54 us in the copies, 7137 us waiting) for 1 tokens
+tier rank=2: hit=9.0 % (9 of 100 selections) pcie=9 slabs moved, 0.02 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.2 % of the pool
+host thread: route readback 3257 us per forward over 10 copies (325 us each, 325 us/layer over this rank's 10 layers x 1 slices: 2 copy + 323 wait), moe lap 6339 us, 18 host copy barriers (18000 per 1000 tokens)
+tier rank=0: hit=7.1 % (10 of 140 selections) pcie=22 slabs moved, 0.06 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.5 % of the pool
+host thread: route readback 5602 us per forward over 14 copies (400 us each, 400 us/layer over this rank's 14 layers x 1 slices: 1 copy + 398 wait), moe lap 12554 us, 23 host copy barriers (23000 per 1000 tokens)
+tier rank=3: hit=7.5 % (9 of 120 selections) pcie=11 slabs moved, 0.03 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.3 % of the pool
+host thread: route readback 4836 us per forward over 12 copies (403 us each, 403 us/layer over this rank's 12 layers x 1 slices: 2 copy + 400 wait), moe lap 8862 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 559 us a copy (2 copy + 556 wait), 559000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 325 us a copy (2 copy + 323 wait), 3255000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 339 us a copy (2 copy + 336 wait), 1017000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 401 us a copy (3 copy + 398 wait), 401000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 5256 us (42 us in the copies, 5213 us waiting) for 1 tokens
+tier rank=1: hit=8.3 % (10 of 120 selections) pcie=16 slabs moved, 0.04 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.3 % of the pool
+host thread: route readback 5126 us per forward over 12 copies (427 us each, 427 us/layer over this rank's 12 layers x 1 slices: 2 copy + 424 wait), moe lap 14000 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 9 us a copy (4 copy + 4 wait), 9000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 78 us a copy (1 copy + 76 wait), 78000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 402 us a copy (2 copy + 400 wait), 4834000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 415 us a copy (2 copy + 413 wait), 1247000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 400 us a copy (2 copy + 398 wait), 400000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 6580 us (43 us in the copies, 6537 us waiting) for 1 tokens
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 832 us a copy (2 copy + 830 wait), 832000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 400 us a copy (1 copy + 398 wait), 5600000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 642 us a copy (2 copy + 639 wait), 1927000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 402 us a copy (3 copy + 399 wait), 402000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 8786 us (50 us in the copies, 8735 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 4 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (3 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 414 us a copy (2 copy + 411 wait), 414000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 427 us a copy (2 copy + 424 wait), 5124000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 446 us a copy (2 copy + 444 wait), 1340000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 395 us a copy (4 copy + 390 wait), 395000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 7296 us (49 us in the copies, 7246 us waiting) for 1 tokens
+tier rank=3: hit=8.3 % (10 of 120 selections) pcie=9 slabs moved, 0.02 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.2 % of the pool
+host thread: route readback 3849 us per forward over 12 copies (320 us each, 320 us/layer over this rank's 12 layers x 1 slices: 2 copy + 318 wait), moe lap 7065 us, 20 host copy barriers (20000 per 1000 tokens)
+tier rank=0: hit=7.1 % (10 of 140 selections) pcie=18 slabs moved, 0.05 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.4 % of the pool
+host thread: route readback 6265 us per forward over 14 copies (447 us each, 447 us/layer over this rank's 14 layers x 1 slices: 1 copy + 445 wait), moe lap 12407 us, 23 host copy barriers (23000 per 1000 tokens)
+tier rank=2: hit=9.0 % (9 of 100 selections) pcie=11 slabs moved, 0.03 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.2 % of the pool
+host thread: route readback 3460 us per forward over 10 copies (346 us each, 346 us/layer over this rank's 10 layers x 1 slices: 2 copy + 343 wait), moe lap 7250 us, 18 host copy barriers (18000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 4 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 608 us a copy (2 copy + 606 wait), 608000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 345 us a copy (2 copy + 343 wait), 3458000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 404 us a copy (2 copy + 402 wait), 1212000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 400 us a copy (2 copy + 398 wait), 400000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 5701 us (42 us in the copies, 5658 us waiting) for 1 tokens
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 7 us a copy (3 copy + 4 wait), 7000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 573 us a copy (2 copy + 571 wait), 573000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 447 us a copy (1 copy + 445 wait), 6263000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 440 us a copy (2 copy + 438 wait), 1322000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 395 us a copy (5 copy + 390 wait), 395000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 8579 us (52 us in the copies, 8526 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (3 copy + 5 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 70 us a copy (1 copy + 68 wait), 70000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 320 us a copy (2 copy + 318 wait), 3847000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 561 us a copy (1 copy + 559 wait), 1685000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 398 us a copy (2 copy + 396 wait), 398000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 6021 us (43 us in the copies, 5977 us waiting) for 1 tokens
+tier rank=1: hit=8.3 % (10 of 120 selections) pcie=8 slabs moved, 0.02 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.2 % of the pool
+host thread: route readback 4113 us per forward over 12 copies (342 us each, 342 us/layer over this rank's 12 layers x 1 slices: 2 copy + 340 wait), moe lap 7256 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 4 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 70 us a copy (4 copy + 65 wait), 70000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 342 us a copy (2 copy + 340 wait), 4111000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 286 us a copy (2 copy + 284 wait), 859000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 394 us a copy (4 copy + 390 wait), 394000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 5457 us (49 us in the copies, 5407 us waiting) for 1 tokens
+tier rank=3: hit=8.3 % (10 of 120 selections) pcie=17 slabs moved, 0.05 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.5 % of the pool
+host thread: route readback 4316 us per forward over 12 copies (359 us each, 359 us/layer over this rank's 12 layers x 1 slices: 1 copy + 357 wait), moe lap 9766 us, 20 host copy barriers (20000 per 1000 tokens)
+tier rank=0: hit=7.1 % (10 of 140 selections) pcie=31 slabs moved, 0.09 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.7 % of the pool
+host thread: route readback 7458 us per forward over 14 copies (532 us each, 532 us/layer over this rank's 14 layers x 1 slices: 2 copy + 530 wait), moe lap 17203 us, 23 host copy barriers (23000 per 1000 tokens)
+tier rank=2: hit=9.0 % (9 of 100 selections) pcie=27 slabs moved, 0.07 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.6 % of the pool
+host thread: route readback 4582 us per forward over 10 copies (458 us each, 458 us/layer over this rank's 10 layers x 1 slices: 2 copy + 455 wait), moe lap 12855 us, 18 host copy barriers (18000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 4 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 423 us a copy (1 copy + 421 wait), 423000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 458 us a copy (2 copy + 455 wait), 4580000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 720 us a copy (2 copy + 718 wait), 2160000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 400 us a copy (2 copy + 397 wait), 400000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 7585 us (41 us in the copies, 7544 us waiting) for 1 tokens
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 7 us a copy (3 copy + 3 wait), 7000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 425 us a copy (1 copy + 423 wait), 425000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 532 us a copy (2 copy + 530 wait), 7456000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 600 us a copy (2 copy + 598 wait), 1802000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 394 us a copy (4 copy + 389 wait), 394000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 10104 us (59 us in the copies, 10045 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (3 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 583 us a copy (1 copy + 581 wait), 583000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 359 us a copy (1 copy + 357 wait), 4314000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 667 us a copy (1 copy + 665 wait), 2003000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 396 us a copy (1 copy + 394 wait), 396000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 4 us a copy (1 copy + 3 wait), 4000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 7316 us (41 us in the copies, 7274 us waiting) for 1 tokens
+tier rank=1: hit=7.5 % (9 of 120 selections) pcie=32 slabs moved, 0.09 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.7 % of the pool
+host thread: route readback 6173 us per forward over 12 copies (514 us each, 514 us/layer over this rank's 12 layers x 1 slices: 2 copy + 512 wait), moe lap 17523 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (3 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 559 us a copy (2 copy + 557 wait), 559000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 514 us a copy (2 copy + 512 wait), 6170000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 781 us a copy (2 copy + 779 wait), 2345000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 393 us a copy (4 copy + 388 wait), 393000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 9490 us (47 us in the copies, 9443 us waiting) for 1 tokens
+tier rank=2: hit=9.0 % (9 of 100 selections) pcie=10 slabs moved, 0.03 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.2 % of the pool
+host thread: route readback 4345 us per forward over 10 copies (434 us each, 434 us/layer over this rank's 10 layers x 1 slices: 2 copy + 432 wait), moe lap 7696 us, 18 host copy barriers (18000 per 1000 tokens)
+tier rank=1: hit=8.3 % (10 of 120 selections) pcie=19 slabs moved, 0.05 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.4 % of the pool
+host thread: route readback 5354 us per forward over 12 copies (446 us each, 446 us/layer over this rank's 12 layers x 1 slices: 2 copy + 443 wait), moe lap 14118 us, 20 host copy barriers (20000 per 1000 tokens)
+tier rank=3: hit=7.5 % (9 of 120 selections) pcie=12 slabs moved, 0.03 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.3 % of the pool
+host thread: route readback 4324 us per forward over 12 copies (360 us each, 360 us/layer over this rank's 12 layers x 1 slices: 1 copy + 358 wait), moe lap 8273 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 9 us a copy (4 copy + 4 wait), 9000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 70 us a copy (1 copy + 68 wait), 70000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 434 us a copy (2 copy + 432 wait), 4343000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 404 us a copy (2 copy + 402 wait), 1213000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 392 us a copy (5 copy + 386 wait), 392000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 6040 us (42 us in the copies, 5997 us waiting) for 1 tokens
+tier rank=0: hit=6.4 % (9 of 140 selections) pcie=30 slabs moved, 0.08 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.7 % of the pool
+host thread: route readback 6475 us per forward over 14 copies (462 us each, 462 us/layer over this rank's 14 layers x 1 slices: 2 copy + 460 wait), moe lap 16953 us, 23 host copy barriers (23000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (3 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 569 us a copy (1 copy + 567 wait), 569000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 360 us a copy (1 copy + 358 wait), 4322000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 444 us a copy (1 copy + 442 wait), 1333000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 398 us a copy (2 copy + 396 wait), 398000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 4 us a copy (1 copy + 3 wait), 4000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 6642 us (41 us in the copies, 6600 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 423 us a copy (1 copy + 421 wait), 423000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 445 us a copy (2 copy + 443 wait), 5351000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 411 us a copy (2 copy + 409 wait), 1235000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 394 us a copy (4 copy + 390 wait), 394000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 7427 us (51 us in the copies, 7375 us waiting) for 1 tokens
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 7 us a copy (3 copy + 4 wait), 7000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (3 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 547 us a copy (2 copy + 545 wait), 547000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 462 us a copy (2 copy + 460 wait), 6472000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 743 us a copy (1 copy + 741 wait), 2231000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 402 us a copy (3 copy + 398 wait), 402000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 9678 us (51 us in the copies, 9626 us waiting) for 1 tokens
+tier rank=2: hit=9.0 % (9 of 100 selections) pcie=19 slabs moved, 0.05 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.4 % of the pool
+host thread: route readback 3815 us per forward over 10 copies (381 us each, 381 us/layer over this rank's 10 layers x 1 slices: 2 copy + 379 wait), moe lap 9989 us, 18 host copy barriers (18000 per 1000 tokens)
+tier rank=0: hit=7.1 % (10 of 140 selections) pcie=33 slabs moved, 0.09 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.7 % of the pool
+host thread: route readback 8312 us per forward over 14 copies (593 us each, 593 us/layer over this rank's 14 layers x 1 slices: 2 copy + 591 wait), moe lap 18218 us, 23 host copy barriers (23000 per 1000 tokens)
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (5 copy + 3 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 425 us a copy (1 copy + 424 wait), 425000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 593 us a copy (2 copy + 591 wait), 8310000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 584 us a copy (2 copy + 582 wait), 1753000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 402 us a copy (3 copy + 398 wait), 402000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 10917 us (56 us in the copies, 10861 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (3 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 692 us a copy (1 copy + 690 wait), 692000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 381 us a copy (2 copy + 379 wait), 3814000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 530 us a copy (2 copy + 528 wait), 1592000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 394 us a copy (4 copy + 390 wait), 394000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (6 copy + 3 wait), 10000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 6521 us (50 us in the copies, 6471 us waiting) for 1 tokens
+tier rank=3: hit=7.5 % (9 of 120 selections) pcie=25 slabs moved, 0.07 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.7 % of the pool
+host thread: route readback 4660 us per forward over 12 copies (388 us each, 388 us/layer over this rank's 12 layers x 1 slices: 2 copy + 386 wait), moe lap 12890 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (3 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 716 us a copy (1 copy + 714 wait), 716000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 388 us a copy (2 copy + 386 wait), 4658000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 693 us a copy (1 copy + 691 wait), 2079000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 399 us a copy (2 copy + 397 wait), 399000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 4 us a copy (1 copy + 3 wait), 4000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 7872 us (41 us in the copies, 7830 us waiting) for 1 tokens
+tier rank=1: hit=7.5 % (9 of 120 selections) pcie=31 slabs moved, 0.09 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.7 % of the pool
+host thread: route readback 6333 us per forward over 12 copies (527 us each, 527 us/layer over this rank's 12 layers x 1 slices: 2 copy + 525 wait), moe lap 21334 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 12 us a copy (4 copy + 7 wait), 12000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 411 us a copy (2 copy + 409 wait), 411000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 527 us a copy (2 copy + 525 wait), 6331000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 585 us a copy (2 copy + 583 wait), 1756000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 393 us a copy (5 copy + 388 wait), 393000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 8917 us (52 us in the copies, 8864 us waiting) for 1 tokens
+tier rank=2: hit=9.0 % (9 of 100 selections) pcie=20 slabs moved, 0.06 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.4 % of the pool
+host thread: route readback 4746 us per forward over 10 copies (474 us each, 474 us/layer over this rank's 10 layers x 1 slices: 2 copy + 472 wait), moe lap 10927 us, 18 host copy barriers (18000 per 1000 tokens)
+tier rank=0: hit=7.1 % (10 of 140 selections) pcie=31 slabs moved, 0.09 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.7 % of the pool
+host thread: route readback 7319 us per forward over 14 copies (522 us each, 522 us/layer over this rank's 14 layers x 1 slices: 2 copy + 520 wait), moe lap 17877 us, 23 host copy barriers (23000 per 1000 tokens)
+tier rank=1: hit=8.3 % (10 of 120 selections) pcie=23 slabs moved, 0.06 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.5 % of the pool
+host thread: route readback 5712 us per forward over 12 copies (476 us each, 476 us/layer over this rank's 12 layers x 1 slices: 2 copy + 473 wait), moe lap 19653 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 12 us a copy (4 copy + 8 wait), 12000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 410 us a copy (2 copy + 408 wait), 410000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 475 us a copy (2 copy + 473 wait), 5710000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 514 us a copy (2 copy + 511 wait), 1542000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 393 us a copy (4 copy + 388 wait), 393000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 8081 us (49 us in the copies, 8031 us waiting) for 1 tokens
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 7 us a copy (3 copy + 3 wait), 7000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 7 us a copy (3 copy + 3 wait), 7000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 71 us a copy (2 copy + 69 wait), 71000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 522 us a copy (2 copy + 520 wait), 7316000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 679 us a copy (2 copy + 677 wait), 2038000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 403 us a copy (3 copy + 400 wait), 403000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 9857 us (55 us in the copies, 9801 us waiting) for 1 tokens
+tier rank=3: hit=8.3 % (10 of 120 selections) pcie=10 slabs moved, 0.03 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.3 % of the pool
+host thread: route readback 4151 us per forward over 12 copies (345 us each, 345 us/layer over this rank's 12 layers x 1 slices: 1 copy + 343 wait), moe lap 7738 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 4 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 423 us a copy (1 copy + 421 wait), 423000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 474 us a copy (2 copy + 472 wait), 4744000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 557 us a copy (1 copy + 555 wait), 1673000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 401 us a copy (3 copy + 397 wait), 401000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 7264 us (42 us in the copies, 7222 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 9 us a copy (4 copy + 4 wait), 9000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 70 us a copy (1 copy + 68 wait), 70000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 345 us a copy (1 copy + 343 wait), 4148000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 524 us a copy (1 copy + 522 wait), 1574000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 399 us a copy (2 copy + 397 wait), 399000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 4 us a copy (1 copy + 3 wait), 4000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 6212 us (41 us in the copies, 6170 us waiting) for 1 tokens
+tier rank=2: hit=9.0 % (9 of 100 selections) pcie=23 slabs moved, 0.06 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.5 % of the pool
+host thread: route readback 3984 us per forward over 10 copies (398 us each, 398 us/layer over this rank's 10 layers x 1 slices: 2 copy + 396 wait), moe lap 11372 us, 18 host copy barriers (18000 per 1000 tokens)
+tier rank=3: hit=8.3 % (10 of 120 selections) pcie=14 slabs moved, 0.04 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.4 % of the pool
+host thread: route readback 4200 us per forward over 12 copies (350 us each, 350 us/layer over this rank's 12 layers x 1 slices: 1 copy + 347 wait), moe lap 8994 us, 20 host copy barriers (20000 per 1000 tokens)
+tier rank=0: hit=6.4 % (9 of 140 selections) pcie=31 slabs moved, 0.09 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.7 % of the pool
+host thread: route readback 6923 us per forward over 14 copies (494 us each, 494 us/layer over this rank's 14 layers x 1 slices: 1 copy + 492 wait), moe lap 16908 us, 23 host copy barriers (23000 per 1000 tokens)
+tier rank=1: hit=8.3 % (10 of 120 selections) pcie=33 slabs moved, 0.09 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.7 % of the pool
+host thread: route readback 5479 us per forward over 12 copies (456 us each, 456 us/layer over this rank's 12 layers x 1 slices: 2 copy + 453 wait), moe lap 28240 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (3 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 655 us a copy (2 copy + 653 wait), 655000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 456 us a copy (2 copy + 453 wait), 5477000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 424 us a copy (2 copy + 422 wait), 1274000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 394 us a copy (6 copy + 388 wait), 394000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 7825 us (56 us in the copies, 7768 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 425 us a copy (1 copy + 423 wait), 425000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 398 us a copy (2 copy + 396 wait), 3982000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 726 us a copy (2 copy + 724 wait), 2179000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 400 us a copy (3 copy + 397 wait), 400000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 7010 us (44 us in the copies, 6966 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 9 us a copy (4 copy + 4 wait), 9000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 597 us a copy (2 copy + 595 wait), 597000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 349 us a copy (1 copy + 347 wait), 4197000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 461 us a copy (1 copy + 459 wait), 1383000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 399 us a copy (1 copy + 397 wait), 399000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 6597 us (42 us in the copies, 6555 us waiting) for 1 tokens
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 7 us a copy (3 copy + 3 wait), 7000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (3 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 643 us a copy (2 copy + 641 wait), 643000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 494 us a copy (1 copy + 492 wait), 6921000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 657 us a copy (2 copy + 655 wait), 1972000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 398 us a copy (7 copy + 390 wait), 398000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 9959 us (54 us in the copies, 9904 us waiting) for 1 tokens
+tier rank=3: hit=7.5 % (9 of 120 selections) pcie=38 slabs moved, 0.11 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 1.0 % of the pool
+host thread: route readback 6550 us per forward over 12 copies (545 us each, 545 us/layer over this rank's 12 layers x 1 slices: 2 copy + 543 wait), moe lap 17371 us, 20 host copy barriers (20000 per 1000 tokens)
+tier rank=0: hit=5.7 % (8 of 140 selections) pcie=37 slabs moved, 0.10 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.8 % of the pool
+host thread: route readback 8295 us per forward over 14 copies (592 us each, 592 us/layer over this rank's 14 layers x 1 slices: 1 copy + 590 wait), moe lap 18988 us, 23 host copy barriers (23000 per 1000 tokens)
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 426 us a copy (1 copy + 424 wait), 426000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 592 us a copy (1 copy + 590 wait), 8293000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 658 us a copy (2 copy + 655 wait), 1974000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 402 us a copy (4 copy + 398 wait), 402000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 11119 us (48 us in the copies, 11071 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 9 us a copy (4 copy + 5 wait), 9000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 704 us a copy (1 copy + 702 wait), 704000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 545 us a copy (2 copy + 543 wait), 6548000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 927 us a copy (1 copy + 926 wait), 2783000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 404 us a copy (2 copy + 401 wait), 404000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 4 us a copy (1 copy + 3 wait), 4000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 10460 us (43 us in the copies, 10417 us waiting) for 1 tokens
+tier rank=2: hit=9.0 % (9 of 100 selections) pcie=14 slabs moved, 0.04 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.3 % of the pool
+host thread: route readback 4555 us per forward over 10 copies (455 us each, 455 us/layer over this rank's 10 layers x 1 slices: 2 copy + 452 wait), moe lap 9004 us, 18 host copy barriers (18000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 423 us a copy (2 copy + 421 wait), 423000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 455 us a copy (2 copy + 452 wait), 4553000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 349 us a copy (2 copy + 347 wait), 1049000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 393 us a copy (4 copy + 389 wait), 393000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 6443 us (47 us in the copies, 6395 us waiting) for 1 tokens
+tier rank=1: hit=7.5 % (9 of 120 selections) pcie=26 slabs moved, 0.07 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.6 % of the pool
+host thread: route readback 4975 us per forward over 12 copies (414 us each, 414 us/layer over this rank's 12 layers x 1 slices: 2 copy + 412 wait), moe lap 17332 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 11 us a copy (5 copy + 5 wait), 11000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 413 us a copy (2 copy + 411 wait), 413000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 414 us a copy (2 copy + 412 wait), 4973000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 449 us a copy (2 copy + 446 wait), 1347000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 393 us a copy (5 copy + 388 wait), 393000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 7149 us (52 us in the copies, 7097 us waiting) for 1 tokens
+tier rank=2: hit=9.0 % (9 of 100 selections) pcie=8 slabs moved, 0.02 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.2 % of the pool
+host thread: route readback 4180 us per forward over 10 copies (418 us each, 418 us/layer over this rank's 10 layers x 1 slices: 2 copy + 415 wait), moe lap 7046 us, 18 host copy barriers (18000 per 1000 tokens)
+tier rank=3: hit=7.5 % (9 of 120 selections) pcie=17 slabs moved, 0.05 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.5 % of the pool
+host thread: route readback 4310 us per forward over 12 copies (359 us each, 359 us/layer over this rank's 12 layers x 1 slices: 2 copy + 356 wait), moe lap 9798 us, 20 host copy barriers (20000 per 1000 tokens)
+tier rank=1: hit=7.5 % (9 of 120 selections) pcie=8 slabs moved, 0.02 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.2 % of the pool
+host thread: route readback 3710 us per forward over 12 copies (309 us each, 309 us/layer over this rank's 12 layers x 1 slices: 1 copy + 307 wait), moe lap 7952 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 70 us a copy (1 copy + 68 wait), 70000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 309 us a copy (1 copy + 307 wait), 3708000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 308 us a copy (2 copy + 306 wait), 925000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 394 us a copy (5 copy + 389 wait), 394000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (6 copy + 3 wait), 10000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 5126 us (52 us in the copies, 5073 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 721 us a copy (2 copy + 719 wait), 721000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 359 us a copy (2 copy + 356 wait), 4308000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 581 us a copy (2 copy + 579 wait), 1744000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 403 us a copy (5 copy + 398 wait), 403000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 9 us a copy (6 copy + 3 wait), 9000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 7202 us (56 us in the copies, 7146 us waiting) for 1 tokens
+tier rank=0: hit=7.1 % (10 of 140 selections) pcie=19 slabs moved, 0.05 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.4 % of the pool
+host thread: route readback 6296 us per forward over 14 copies (449 us each, 449 us/layer over this rank's 14 layers x 1 slices: 2 copy + 446 wait), moe lap 12605 us, 23 host copy barriers (23000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 423 us a copy (1 copy + 421 wait), 423000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 417 us a copy (2 copy + 415 wait), 4179000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 281 us a copy (2 copy + 279 wait), 843000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 395 us a copy (4 copy + 391 wait), 395000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 5865 us (45 us in the copies, 5819 us waiting) for 1 tokens
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 70 us a copy (1 copy + 68 wait), 70000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 449 us a copy (2 copy + 446 wait), 6293000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 511 us a copy (2 copy + 509 wait), 1533000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 396 us a copy (3 copy + 392 wait), 396000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 8318 us (60 us in the copies, 8257 us waiting) for 1 tokens
+tier rank=2: hit=8.0 % (8 of 100 selections) pcie=30 slabs moved, 0.08 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.6 % of the pool
+host thread: route readback 5623 us per forward over 10 copies (562 us each, 562 us/layer over this rank's 10 layers x 1 slices: 2 copy + 559 wait), moe lap 14385 us, 18 host copy barriers (18000 per 1000 tokens)
+tier rank=0: hit=7.1 % (10 of 140 selections) pcie=14 slabs moved, 0.04 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.3 % of the pool
+host thread: route readback 4742 us per forward over 14 copies (338 us each, 338 us/layer over this rank's 14 layers x 1 slices: 1 copy + 336 wait), moe lap 9719 us, 23 host copy barriers (23000 per 1000 tokens)
+tier rank=1: hit=7.5 % (9 of 120 selections) pcie=7 slabs moved, 0.02 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.1 % of the pool
+host thread: route readback 3920 us per forward over 12 copies (326 us each, 326 us/layer over this rank's 12 layers x 1 slices: 2 copy + 324 wait), moe lap 8623 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (4 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (3 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 423 us a copy (1 copy + 421 wait), 423000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 326 us a copy (2 copy + 324 wait), 3918000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 292 us a copy (2 copy + 290 wait), 878000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 394 us a copy (5 copy + 389 wait), 394000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 5636 us (52 us in the copies, 5584 us waiting) for 1 tokens
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 708 us a copy (1 copy + 706 wait), 708000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 338 us a copy (1 copy + 336 wait), 4740000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 320 us a copy (2 copy + 318 wait), 962000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 402 us a copy (3 copy + 398 wait), 402000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 6837 us (49 us in the copies, 6788 us waiting) for 1 tokens
+tier rank=3: hit=7.5 % (9 of 120 selections) pcie=43 slabs moved, 0.12 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 1.1 % of the pool
+host thread: route readback 7358 us per forward over 12 copies (613 us each, 613 us/layer over this rank's 12 layers x 1 slices: 2 copy + 610 wait), moe lap 20669 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (4 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 569 us a copy (1 copy + 567 wait), 569000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 562 us a copy (2 copy + 559 wait), 5621000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 673 us a copy (2 copy + 671 wait), 2020000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 393 us a copy (4 copy + 388 wait), 393000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 8624 us (45 us in the copies, 8579 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 4 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 423 us a copy (1 copy + 421 wait), 423000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 613 us a copy (2 copy + 610 wait), 7356000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 668 us a copy (1 copy + 666 wait), 2006000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 402 us a copy (2 copy + 400 wait), 402000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 4 us a copy (1 copy + 3 wait), 4000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 10208 us (43 us in the copies, 10165 us waiting) for 1 tokens
+tier rank=3: hit=8.3 % (10 of 120 selections) pcie=17 slabs moved, 0.05 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.5 % of the pool
+host thread: route readback 4615 us per forward over 12 copies (384 us each, 384 us/layer over this rank's 12 layers x 1 slices: 2 copy + 382 wait), moe lap 10444 us, 20 host copy barriers (20000 per 1000 tokens)
+tier rank=0: hit=7.1 % (10 of 140 selections) pcie=35 slabs moved, 0.10 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.8 % of the pool
+host thread: route readback 7720 us per forward over 14 copies (551 us each, 551 us/layer over this rank's 14 layers x 1 slices: 1 copy + 549 wait), moe lap 18290 us, 23 host copy barriers (23000 per 1000 tokens)
+tier rank=1: hit=8.3 % (10 of 120 selections) pcie=24 slabs moved, 0.07 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.5 % of the pool
+host thread: route readback 5095 us per forward over 12 copies (424 us each, 424 us/layer over this rank's 12 layers x 1 slices: 2 copy + 422 wait), moe lap 30211 us, 20 host copy barriers (20000 per 1000 tokens)
+tier rank=2: hit=9.0 % (9 of 100 selections) pcie=16 slabs moved, 0.04 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.3 % of the pool
+host thread: route readback 4628 us per forward over 10 copies (462 us each, 462 us/layer over this rank's 10 layers x 1 slices: 2 copy + 460 wait), moe lap 9826 us, 18 host copy barriers (18000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 412 us a copy (2 copy + 410 wait), 412000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 384 us a copy (2 copy + 382 wait), 4613000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 612 us a copy (2 copy + 609 wait), 1836000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 403 us a copy (2 copy + 401 wait), 403000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 7287 us (47 us in the copies, 7240 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 411 us a copy (2 copy + 408 wait), 411000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 424 us a copy (2 copy + 422 wait), 5092000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 392 us a copy (2 copy + 390 wait), 1178000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 393 us a copy (4 copy + 388 wait), 393000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 7098 us (52 us in the copies, 7045 us waiting) for 1 tokens
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (3 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (5 copy + 2 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 704 us a copy (1 copy + 702 wait), 704000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 551 us a copy (1 copy + 549 wait), 7718000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 674 us a copy (2 copy + 672 wait), 2024000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 403 us a copy (4 copy + 398 wait), 403000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 10878 us (54 us in the copies, 10823 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 9 us a copy (4 copy + 4 wait), 9000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 423 us a copy (1 copy + 421 wait), 423000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 462 us a copy (2 copy + 460 wait), 4627000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 365 us a copy (2 copy + 363 wait), 1095000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 394 us a copy (3 copy + 391 wait), 394000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 6561 us (41 us in the copies, 6520 us waiting) for 1 tokens
+tier rank=0: hit=5.7 % (8 of 140 selections) pcie=7 slabs moved, 0.02 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.2 % of the pool
+host thread: route readback 4352 us per forward over 14 copies (310 us each, 310 us/layer over this rank's 14 layers x 1 slices: 2 copy + 308 wait), moe lap 10115 us, 23 host copy barriers (23000 per 1000 tokens)
+tier rank=3: hit=7.5 % (9 of 120 selections) pcie=10 slabs moved, 0.03 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.3 % of the pool
+host thread: route readback 3332 us per forward over 12 copies (277 us each, 277 us/layer over this rank's 12 layers x 1 slices: 2 copy + 275 wait), moe lap 20888 us, 20 host copy barriers (20000 per 1000 tokens)
+tier rank=2: hit=9.0 % (9 of 100 selections) pcie=16 slabs moved, 0.04 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.3 % of the pool
+host thread: route readback 3899 us per forward over 10 copies (389 us each, 389 us/layer over this rank's 10 layers x 1 slices: 2 copy + 387 wait), moe lap 19197 us, 18 host copy barriers (18000 per 1000 tokens)
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 7 us a copy (3 copy + 3 wait), 7000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (3 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 71 us a copy (1 copy + 69 wait), 71000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 310 us a copy (2 copy + 308 wait), 4350000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 510 us a copy (2 copy + 507 wait), 1530000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 403 us a copy (4 copy + 398 wait), 403000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 6380 us (55 us in the copies, 6324 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (3 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 390 us a copy (2 copy + 387 wait), 390000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 277 us a copy (2 copy + 275 wait), 3330000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 555 us a copy (2 copy + 553 wait), 1666000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 401 us a copy (4 copy + 397 wait), 401000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 5809 us (47 us in the copies, 5762 us waiting) for 1 tokens
+tier rank=1: hit=7.5 % (9 of 120 selections) pcie=4 slabs moved, 0.01 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.1 % of the pool
+host thread: route readback 3669 us per forward over 12 copies (305 us each, 305 us/layer over this rank's 12 layers x 1 slices: 2 copy + 303 wait), moe lap 7227 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (4 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 439 us a copy (3 copy + 436 wait), 439000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 389 us a copy (2 copy + 387 wait), 3897000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 447 us a copy (2 copy + 445 wait), 1342000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 402 us a copy (3 copy + 398 wait), 402000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 6101 us (43 us in the copies, 6058 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (4 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 70 us a copy (1 copy + 68 wait), 70000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 305 us a copy (2 copy + 303 wait), 3667000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 262 us a copy (2 copy + 260 wait), 787000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 394 us a copy (4 copy + 390 wait), 394000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 4941 us (49 us in the copies, 4891 us waiting) for 1 tokens
+tier rank=0: hit=7.1 % (10 of 140 selections) pcie=4 slabs moved, 0.01 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.1 % of the pool
+host thread: route readback 3685 us per forward over 14 copies (263 us each, 263 us/layer over this rank's 14 layers x 1 slices: 2 copy + 260 wait), moe lap 10169 us, 23 host copy barriers (23000 per 1000 tokens)
+tier rank=3: hit=7.5 % (9 of 120 selections) pcie=7 slabs moved, 0.02 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.2 % of the pool
+host thread: route readback 3333 us per forward over 12 copies (277 us each, 277 us/layer over this rank's 12 layers x 1 slices: 2 copy + 275 wait), moe lap 8418 us, 20 host copy barriers (20000 per 1000 tokens)
+tier rank=1: hit=7.5 % (9 of 120 selections) pcie=4 slabs moved, 0.01 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.1 % of the pool
+host thread: route readback 4000 us per forward over 12 copies (333 us each, 333 us/layer over this rank's 12 layers x 1 slices: 2 copy + 331 wait), moe lap 7071 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (3 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 67 us a copy (2 copy + 65 wait), 67000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 333 us a copy (2 copy + 331 wait), 3998000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 163 us a copy (2 copy + 161 wait), 491000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 394 us a copy (5 copy + 388 wait), 394000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 7 us a copy (3 copy + 3 wait), 7000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 4972 us (49 us in the copies, 4923 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (4 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 409 us a copy (2 copy + 407 wait), 409000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 277 us a copy (2 copy + 275 wait), 3330000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 389 us a copy (2 copy + 387 wait), 1168000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 395 us a copy (2 copy + 393 wait), 395000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 5324 us (46 us in the copies, 5278 us waiting) for 1 tokens
+tier rank=2: hit=7.0 % (7 of 100 selections) pcie=4 slabs moved, 0.01 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.1 % of the pool
+host thread: route readback 3024 us per forward over 10 copies (302 us each, 302 us/layer over this rank's 10 layers x 1 slices: 2 copy + 299 wait), moe lap 8545 us, 18 host copy barriers (18000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (3 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 47 us a copy (7 copy + 40 wait), 47000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 302 us a copy (2 copy + 299 wait), 3022000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 158 us a copy (2 copy + 156 wait), 475000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 401 us a copy (2 copy + 398 wait), 401000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 3966 us (49 us in the copies, 3917 us waiting) for 1 tokens
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (3 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 70 us a copy (1 copy + 68 wait), 70000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 263 us a copy (2 copy + 260 wait), 3682000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 522 us a copy (2 copy + 520 wait), 1568000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 393 us a copy (5 copy + 388 wait), 393000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 5739 us (53 us in the copies, 5686 us waiting) for 1 tokens
+tier rank=0: hit=7.1 % (10 of 140 selections) pcie=5 slabs moved, 0.01 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.1 % of the pool
+host thread: route readback 4273 us per forward over 14 copies (305 us each, 305 us/layer over this rank's 14 layers x 1 slices: 2 copy + 302 wait), moe lap 13220 us, 23 host copy barriers (23000 per 1000 tokens)
+tier rank=2: hit=7.0 % (7 of 100 selections) pcie=6 slabs moved, 0.02 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.1 % of the pool
+host thread: route readback 3636 us per forward over 10 copies (363 us each, 363 us/layer over this rank's 10 layers x 1 slices: 2 copy + 361 wait), moe lap 5765 us, 18 host copy barriers (18000 per 1000 tokens)
+tier rank=3: hit=7.5 % (9 of 120 selections) pcie=8 slabs moved, 0.02 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.2 % of the pool
+host thread: route readback 4034 us per forward over 12 copies (336 us each, 336 us/layer over this rank's 12 layers x 1 slices: 2 copy + 333 wait), moe lap 10266 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 7 us a copy (3 copy + 3 wait), 7000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (3 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 71 us a copy (1 copy + 69 wait), 71000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 305 us a copy (2 copy + 302 wait), 4270000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 154 us a copy (2 copy + 151 wait), 462000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 394 us a copy (4 copy + 390 wait), 394000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 5224 us (55 us in the copies, 5169 us waiting) for 1 tokens
+tier rank=1: hit=7.5 % (9 of 120 selections) pcie=5 slabs moved, 0.01 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.1 % of the pool
+host thread: route readback 3358 us per forward over 12 copies (279 us each, 279 us/layer over this rank's 12 layers x 1 slices: 2 copy + 277 wait), moe lap 8349 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (3 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 69 us a copy (2 copy + 67 wait), 69000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 336 us a copy (2 copy + 333 wait), 4032000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 527 us a copy (1 copy + 525 wait), 1583000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 396 us a copy (2 copy + 394 wait), 396000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 4 us a copy (1 copy + 3 wait), 4000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 6101 us (45 us in the copies, 6055 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (4 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 79 us a copy (1 copy + 77 wait), 79000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 363 us a copy (2 copy + 361 wait), 3634000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 300 us a copy (1 copy + 298 wait), 901000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 402 us a copy (3 copy + 398 wait), 402000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 5037 us (41 us in the copies, 4996 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 9 us a copy (5 copy + 4 wait), 9000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 423 us a copy (1 copy + 421 wait), 423000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 279 us a copy (2 copy + 277 wait), 3355000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 279 us a copy (2 copy + 277 wait), 839000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 402 us a copy (3 copy + 399 wait), 402000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 5042 us (48 us in the copies, 4993 us waiting) for 1 tokens
+tier rank=0: hit=7.1 % (10 of 140 selections) pcie=41 slabs moved, 0.11 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.9 % of the pool
+host thread: route readback 6643 us per forward over 14 copies (474 us each, 474 us/layer over this rank's 14 layers x 1 slices: 2 copy + 471 wait), moe lap 57916 us, 23 host copy barriers (23000 per 1000 tokens)
+tier rank=2: hit=10.0 % (10 of 100 selections) pcie=13 slabs moved, 0.04 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.3 % of the pool
+host thread: route readback 4246 us per forward over 10 copies (424 us each, 424 us/layer over this rank's 10 layers x 1 slices: 2 copy + 422 wait), moe lap 18210 us, 18 host copy barriers (18000 per 1000 tokens)
+tier rank=3: hit=7.5 % (9 of 120 selections) pcie=27 slabs moved, 0.07 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.7 % of the pool
+host thread: route readback 5078 us per forward over 12 copies (423 us each, 423 us/layer over this rank's 12 layers x 1 slices: 2 copy + 420 wait), moe lap 26461 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 434 us a copy (1 copy + 432 wait), 434000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 474 us a copy (2 copy + 471 wait), 6640000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 550 us a copy (2 copy + 547 wait), 1651000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 395 us a copy (4 copy + 390 wait), 395000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 9147 us (61 us in the copies, 9085 us waiting) for 1 tokens
+tier rank=1: hit=7.5 % (9 of 120 selections) pcie=18 slabs moved, 0.05 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.4 % of the pool
+host thread: route readback 4196 us per forward over 12 copies (349 us each, 349 us/layer over this rank's 12 layers x 1 slices: 2 copy + 347 wait), moe lap 25130 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 9 us a copy (4 copy + 5 wait), 9000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 569 us a copy (2 copy + 567 wait), 569000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 422 us a copy (2 copy + 420 wait), 5075000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 514 us a copy (2 copy + 512 wait), 1544000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 398 us a copy (2 copy + 396 wait), 398000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 4 us a copy (1 copy + 3 wait), 4000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 7608 us (46 us in the copies, 7561 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 402 us a copy (2 copy + 400 wait), 402000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 424 us a copy (2 copy + 422 wait), 4244000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 272 us a copy (2 copy + 270 wait), 817000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 395 us a copy (5 copy + 390 wait), 395000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 5882 us (48 us in the copies, 5833 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 9 us a copy (5 copy + 4 wait), 9000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 375 us a copy (4 copy + 370 wait), 375000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 349 us a copy (2 copy + 347 wait), 4194000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 304 us a copy (3 copy + 300 wait), 913000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 395 us a copy (3 copy + 391 wait), 395000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 5899 us (58 us in the copies, 5841 us waiting) for 1 tokens
+tier rank=1: hit=7.5 % (9 of 120 selections) pcie=3 slabs moved, 0.01 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.1 % of the pool
+host thread: route readback 3235 us per forward over 12 copies (269 us each, 269 us/layer over this rank's 12 layers x 1 slices: 2 copy + 267 wait), moe lap 6211 us, 20 host copy barriers (20000 per 1000 tokens)
+tier rank=3: hit=7.5 % (9 of 120 selections) pcie=3 slabs moved, 0.01 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.1 % of the pool
+host thread: route readback 2758 us per forward over 12 copies (229 us each, 229 us/layer over this rank's 12 layers x 1 slices: 2 copy + 226 wait), moe lap 7833 us, 20 host copy barriers (20000 per 1000 tokens)
+tier rank=0: hit=6.4 % (9 of 140 selections) pcie=10 slabs moved, 0.03 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.2 % of the pool
+host thread: route readback 5024 us per forward over 14 copies (358 us each, 358 us/layer over this rank's 14 layers x 1 slices: 2 copy + 356 wait), moe lap 21858 us, 23 host copy barriers (23000 per 1000 tokens)
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 410 us a copy (2 copy + 408 wait), 410000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 358 us a copy (2 copy + 356 wait), 5022000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 403 us a copy (2 copy + 400 wait), 1209000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 393 us a copy (4 copy + 388 wait), 393000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 7059 us (56 us in the copies, 7002 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (3 copy + 2 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 388 us a copy (4 copy + 384 wait), 388000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 229 us a copy (2 copy + 226 wait), 2754000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 273 us a copy (2 copy + 271 wait), 819000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 394 us a copy (4 copy + 389 wait), 394000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 4380 us (60 us in the copies, 4319 us waiting) for 1 tokens
+tier rank=2: hit=10.0 % (10 of 100 selections) pcie=11 slabs moved, 0.03 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.2 % of the pool
+host thread: route readback 2791 us per forward over 10 copies (279 us each, 279 us/layer over this rank's 10 layers x 1 slices: 3 copy + 275 wait), moe lap 19000 us, 18 host copy barriers (18000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 9 us a copy (4 copy + 5 wait), 9000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 69 us a copy (1 copy + 67 wait), 69000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 269 us a copy (2 copy + 267 wait), 3232000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 160 us a copy (2 copy + 158 wait), 481000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 393 us a copy (4 copy + 389 wait), 393000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 4199 us (50 us in the copies, 4148 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 10 us a copy (5 copy + 5 wait), 10000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 58 us a copy (2 copy + 55 wait), 58000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 278 us a copy (3 copy + 275 wait), 2787000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 332 us a copy (3 copy + 329 wait), 998000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 391 us a copy (5 copy + 386 wait), 391000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 4259 us (59 us in the copies, 4199 us waiting) for 1 tokens
+tier rank=1: hit=7.5 % (9 of 120 selections) pcie=3 slabs moved, 0.01 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.1 % of the pool
+host thread: route readback 2973 us per forward over 12 copies (247 us each, 247 us/layer over this rank's 12 layers x 1 slices: 2 copy + 245 wait), moe lap 4373 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (4 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 71 us a copy (1 copy + 69 wait), 71000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 247 us a copy (2 copy + 245 wait), 2971000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 402 us a copy (4 copy + 398 wait), 1208000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 394 us a copy (4 copy + 390 wait), 394000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 4666 us (54 us in the copies, 4611 us waiting) for 1 tokens
+tier rank=2: hit=8.0 % (8 of 100 selections) pcie=11 slabs moved, 0.03 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.2 % of the pool
+host thread: route readback 3145 us per forward over 10 copies (314 us each, 314 us/layer over this rank's 10 layers x 1 slices: 3 copy + 311 wait), moe lap 12315 us, 18 host copy barriers (18000 per 1000 tokens)
+tier rank=0: hit=7.1 % (10 of 140 selections) pcie=2 slabs moved, 0.01 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.0 % of the pool
+host thread: route readback 3980 us per forward over 14 copies (284 us each, 284 us/layer over this rank's 14 layers x 1 slices: 2 copy + 282 wait), moe lap 5351 us, 23 host copy barriers (23000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (3 copy + 5 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 422 us a copy (2 copy + 420 wait), 422000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 314 us a copy (3 copy + 311 wait), 3143000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 457 us a copy (2 copy + 455 wait), 1373000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 403 us a copy (4 copy + 398 wait), 403000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 5363 us (52 us in the copies, 5310 us waiting) for 1 tokens
+tier rank=3: hit=8.3 % (10 of 120 selections) pcie=37 slabs moved, 0.10 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 1.0 % of the pool
+host thread: route readback 5194 us per forward over 12 copies (432 us each, 432 us/layer over this rank's 12 layers x 1 slices: 2 copy + 430 wait), moe lap 50859 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 7 us a copy (3 copy + 4 wait), 7000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 70 us a copy (1 copy + 69 wait), 70000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 284 us a copy (2 copy + 282 wait), 3977000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 171 us a copy (2 copy + 169 wait), 514000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 397 us a copy (10 copy + 386 wait), 397000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (2 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 4986 us (59 us in the copies, 4927 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (3 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 2 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 557 us a copy (2 copy + 555 wait), 557000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 432 us a copy (2 copy + 430 wait), 5191000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 565 us a copy (2 copy + 562 wait), 1695000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 397 us a copy (2 copy + 395 wait), 397000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 7861 us (49 us in the copies, 7811 us waiting) for 1 tokens
+tier rank=0: hit=7.1 % (10 of 140 selections) pcie=6 slabs moved, 0.02 GB this forward; resident 480 hot + 4554 pool of 7168 tier slabs, miss rate 0.1 % of the pool
+host thread: route readback 5030 us per forward over 14 copies (359 us each, 359 us/layer over this rank's 14 layers x 1 slices: 2 copy + 357 wait), moe lap 18822 us, 23 host copy barriers (23000 per 1000 tokens)
+tier rank=1: hit=7.5 % (9 of 120 selections) pcie=7 slabs moved, 0.02 GB this forward; resident 480 hot + 4727 pool of 6144 tier slabs, miss rate 0.1 % of the pool
+host thread: route readback 3695 us per forward over 12 copies (307 us each, 307 us/layer over this rank's 12 layers x 1 slices: 2 copy + 305 wait), moe lap 12439 us, 20 host copy barriers (20000 per 1000 tokens)
+tier rank=2: hit=10.0 % (10 of 100 selections) pcie=28 slabs moved, 0.08 GB this forward; resident 480 hot + 4807 pool of 5120 tier slabs, miss rate 0.6 % of the pool
+host thread: route readback 4325 us per forward over 10 copies (432 us each, 432 us/layer over this rank's 10 layers x 1 slices: 2 copy + 430 wait), moe lap 31377 us, 18 host copy barriers (18000 per 1000 tokens)
+tier rank=3: hit=8.3 % (10 of 120 selections) pcie=8 slabs moved, 0.02 GB this forward; resident 480 hot + 3744 pool of 6144 tier slabs, miss rate 0.2 % of the pool
+host thread: route readback 3720 us per forward over 12 copies (310 us each, 310 us/layer over this rank's 12 layers x 1 slices: 2 copy + 307 wait), moe lap 10990 us, 20 host copy barriers (20000 per 1000 tokens)
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 11 us a copy (4 copy + 7 wait), 11000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 475 us a copy (2 copy + 472 wait), 475000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 307 us a copy (2 copy + 305 wait), 3693000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 169 us a copy (3 copy + 165 wait), 507000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 402 us a copy (2 copy + 399 wait), 402000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 5100 us (49 us in the copies, 5050 us waiting) for 1 tokens
+    copy site embedding_rows: 1 copies, 5 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (3 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 6 us a copy (3 copy + 3 wait), 6000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 68 us a copy (2 copy + 66 wait), 68000 us blocked per 1000 tokens
+    copy site route_ids: 14 copies, 0 KiB, 14000 per 1000 tokens, 14 barriers, 359 us a copy (2 copy + 357 wait), 5028000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 289 us a copy (2 copy + 287 wait), 868000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 403 us a copy (4 copy + 398 wait), 403000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 23 copies, 23 barriers, host blocked 6394 us (54 us in the copies, 6340 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 8 us a copy (3 copy + 4 wait), 8000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 398 us a copy (2 copy + 395 wait), 398000 us blocked per 1000 tokens
+    copy site route_ids: 10 copies, 0 KiB, 10000 per 1000 tokens, 10 barriers, 432 us a copy (2 copy + 430 wait), 4323000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 396 us a copy (2 copy + 394 wait), 1188000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 394 us a copy (3 copy + 390 wait), 394000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 18 copies, 18 barriers, host blocked 6326 us (44 us in the copies, 6281 us waiting) for 1 tokens
+    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 9 us a copy (4 copy + 5 wait), 9000 us blocked per 1000 tokens
+    copy site finite_mask_seed: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 70 us a copy (1 copy + 69 wait), 70000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 309 us a copy (2 copy + 307 wait), 3718000 us blocked per 1000 tokens
+    copy site selection_lists: 3 copies, 24 KiB, 3000 per 1000 tokens, 3 barriers, 396 us a copy (2 copy + 394 wait), 1189000 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 396 us a copy (2 copy + 393 wait), 396000 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 5000 us blocked per 1000 tokens
+    copy sites total 20 copies, 20 barriers, host blocked 5394 us (46 us in the copies, 5348 us waiting) for 1 tokens
+rank 0 prompt A: engine draft ids [1439, 2614, 11, 11, 321, 1236, 680, 1518, 4237, 1970, 1970, 25, 271, 198, 248045, 846, 248046, 198, 248045, 846, 248046, 198, 248045, 74455]
+rank 0 prompt A: target ids       [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237, 866, 1970, 25, 248046, 198, 248045, 846, 248046, 198, 248045, 248045, 248046, 198, 248045, 248045]
+rank 0 prompt A: oracle top-1    [1439, 2614, 11, 11, 321, 381, 680, 1518, 4237, 1970, 1970, 25, 248046, 198, 248045, 846, 248046, 198, 248045, 846, 248046, 198, 248045, 74455]
+rank 0 prompt A: sure (margin ≥ 2) 12/12 matched; mid ties (≥ 0.5) 8, runner-up 1; coin flips (< 0.5) 4, runner-up 1; teacher-forced α̂ engine 16/24 oracle 17/24; draft step median 1.41 ms (module 0.00 ms, band 1.41 ms)
+rank 1 prompt A: engine draft ids [1439, 2614, 11, 11, 321, 1236, 680, 1518, 4237, 1970, 1970, 25, 271, 198, 248045, 846, 248046, 198, 248045, 846, 248046, 198, 248045, 74455]
+rank 1 prompt A: target ids       [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237, 866, 1970, 25, 248046, 198, 248045, 846, 248046, 198, 248045, 248045, 248046, 198, 248045, 248045]
+rank 1 prompt A: oracle top-1    [1439, 2614, 11, 11, 321, 381, 680, 1518, 4237, 1970, 1970, 25, 248046, 198, 248045, 846, 248046, 198, 248045, 846, 248046, 198, 248045, 74455]
+rank 1 prompt A: sure (margin ≥ 2) 12/12 matched; mid ties (≥ 0.5) 8, runner-up 1; coin flips (< 0.5) 4, runner-up 1; teacher-forced α̂ engine 16/24 oracle 17/24; draft step median 1.40 ms (module 0.00 ms, band 1.40 ms)
+rank 2 prompt A: engine draft ids [1439, 2614, 11, 11, 321, 1236, 680, 1518, 4237, 1970, 1970, 25, 271, 198, 248045, 846, 248046, 198, 248045, 846, 248046, 198, 248045, 74455]
+rank 2 prompt A: target ids       [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237, 866, 1970, 25, 248046, 198, 248045, 846, 248046, 198, 248045, 248045, 248046, 198, 248045, 248045]
+rank 2 prompt A: oracle top-1    [1439, 2614, 11, 11, 321, 381, 680, 1518, 4237, 1970, 1970, 25, 248046, 198, 248045, 846, 248046, 198, 248045, 846, 248046, 198, 248045, 74455]
+rank 2 prompt A: sure (margin ≥ 2) 12/12 matched; mid ties (≥ 0.5) 8, runner-up 1; coin flips (< 0.5) 4, runner-up 1; teacher-forced α̂ engine 16/24 oracle 17/24; draft step median 1.40 ms (module 0.00 ms, band 1.40 ms)
+rank 3 prompt A: engine draft ids [1439, 2614, 11, 11, 321, 1236, 680, 1518, 4237, 1970, 1970, 25, 271, 198, 248045, 846, 248046, 198, 248045, 846, 248046, 198, 248045, 74455]
+rank 3 prompt A: target ids       [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237, 866, 1970, 25, 248046, 198, 248045, 846, 248046, 198, 248045, 248045, 248046, 198, 248045, 248045]
+rank 3 prompt A: oracle top-1    [1439, 2614, 11, 11, 321, 381, 680, 1518, 4237, 1970, 1970, 25, 248046, 198, 248045, 846, 248046, 198, 248045, 846, 248046, 198, 248045, 74455]
+rank 3 prompt A: sure (margin ≥ 2) 12/12 matched; mid ties (≥ 0.5) 8, runner-up 1; coin flips (< 0.5) 4, runner-up 1; teacher-forced α̂ engine 16/24 oracle 17/24; draft step median 1.41 ms (module 0.76 ms, band 0.65 ms)
+test the_draft_pass_reproduces_the_oracles_teacher_forced_ids ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 43.34s
+

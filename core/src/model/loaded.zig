@@ -3859,7 +3859,10 @@ pub const Model = struct {
             },
             .q8 => blk: {
                 const blocks = rows * dense_int8.blocksPerRow(tensor.cols);
-                const scales = blocks * @sizeOf(f32);
+                // `dense_int8.scaleBytes`: an f32 a block in the shipped layout,
+                // an f16 one under `INFERNO_Q8_SCALES_F16` - the same width the
+                // placement sized the slot and the copy filled it at.
+                const scales = blocks * dense_int8.scaleBytes();
                 if (tensor.view.bytes != codes + scales) {
                     return BindError.WrongShape;
                 } else {
@@ -13990,7 +13993,10 @@ fn q8ViewOf(
     }
     const blocks: u64 = dense_int8.blocksPerRow(cols);
     const codes = rows * cols;
-    const scales = rows * blocks * @sizeOf(f32);
+    // `dense_int8.scaleBytes`: an f32 scale a block in the shipped layout, an
+    // f16 one under `INFERNO_Q8_SCALES_F16` - the same answer the placement
+    // sized the slot from and the copy wrote.
+    const scales = rows * blocks * dense_int8.scaleBytes();
     if (extent.slot_bytes != codes + scales) {
         std.debug.print(
             "loaded: int8 extent at slot {d} holds {d} B; role {s} is {d} codes " ++
@@ -14087,11 +14093,12 @@ fn sliceHead(head: exec.Weight, first: u32, count: u32) exec.Weight {
             .q8 = .{
                 .codes = viewOf(matrix.codes, at * cols, words * cols),
                 // One scale per 32 contracted elements: a row slice's scale offset
-                // is its first row times the blocks per row, not its first row.
+                // is its first row times the blocks per row, not its first row -
+                // at the width the running layout stores a scale.
                 .scales = viewOf(
                     matrix.scales,
-                    at * matrix.blocks() * @sizeOf(f32),
-                    words * matrix.blocks() * @sizeOf(f32),
+                    at * matrix.blocks() * dense_int8.scaleBytes(),
+                    words * matrix.blocks() * dense_int8.scaleBytes(),
                 ),
                 .rows = count,
                 .cols = matrix.cols,

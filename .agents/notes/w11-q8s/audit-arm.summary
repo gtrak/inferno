@@ -1,0 +1,40 @@
+kernel audit: this forward is 16 tokens, not the 1 INFERNO_KERNEL_AUDIT_TOKENS names; no event dump yet
+kernel audit total: 1035 launches recorded of 1035 issued (100.0 % coverage), 0 dropped, 0 on the null stream (un-timeable), sampled 19.3037 ms, stride 1 => 19.3037 ms estimated, in a 21.9923 ms forward (87.8 %)
+kernel audit family: gemv_q8_rows_f16                  108 launches    5.3884 ms recorded   0.0499 ms each  27.91 %
+kernel audit family: gemv_nvfp4_f32_split_grouped_gate_up     48 launches    2.1892 ms recorded   0.0456 ms each  11.34 %
+kernel audit family: ew_hyper_up_bf16                   97 launches    2.0046 ms recorded   0.0207 ms each  10.38 %
+kernel audit family: ew_hyper_down_bf16                 97 launches    1.7966 ms recorded   0.0185 ms each   9.31 %
+kernel audit family: gemv_nvfp4_f32_split_grouped       48 launches    1.1224 ms recorded   0.0234 ms each   5.81 %
+kernel audit family: gemv_q8_qsplit_f32x_f16            12 launches    0.9669 ms recorded   0.0806 ms each   5.01 %
+kernel audit family: gemv_q8_rows_f32x_f16              60 launches    0.9221 ms recorded   0.0154 ms each   4.78 %
+kernel audit family: gemv_q8_pair_f32x_f16              60 launches    0.8235 ms recorded   0.0137 ms each   4.27 %
+kernel audit family: moe_router_row_topk                48 launches    0.6890 ms recorded   0.0144 ms each   3.57 %
+kernel audit family: gdn_decode_reg_state               36 launches    0.5700 ms recorded   0.0158 ms each   2.95 %
+kernel audit family: ew_hyper_norm_bf16                 97 launches    0.4763 ms recorded   0.0049 ms each   2.47 %
+kernel audit family: gemv_q8_rows_f32_f16                4 launches    0.3722 ms recorded   0.0930 ms each   1.93 %
+kernel audit family: gemv_bf16_rows                     36 launches    0.3521 ms recorded   0.0098 ms each   1.82 %
+kernel audit family: model_moe_combine                  48 launches    0.3161 ms recorded   0.0066 ms each   1.64 %
+kernel audit family: attn_prefill_row                   12 launches    0.1782 ms recorded   0.0149 ms each   0.92 %
+kernel audit family: ple_project_bf16                    2 launches    0.1513 ms recorded   0.0757 ms each   0.78 %
+kernel audit family: indexer_project_staged             12 launches    0.1473 ms recorded   0.0123 ms each   0.76 %
+kernel audit family: moe_silu_mul                       48 launches    0.1365 ms recorded   0.0028 ms each   0.71 %
+kernel audit family: model_gdn_decode_prologue          36 launches    0.1311 ms recorded   0.0036 ms each   0.68 %
+kernel audit family: indexer_group_topk                 12 launches    0.0928 ms recorded   0.0077 ms each   0.48 %
+kernel audit family: indexer_pool_blocks                12 launches    0.0684 ms recorded   0.0057 ms each   0.35 %
+kernel audit family: model_sigmoid_mul_bf16             12 launches    0.0538 ms recorded   0.0045 ms each   0.28 %
+kernel audit family: rope_apply_rotary_pair             12 launches    0.0504 ms recorded   0.0042 ms each   0.26 %
+kernel audit family: model_gather_key_value_bf16        12 launches    0.0460 ms recorded   0.0038 ms each   0.24 %
+kernel audit family: indexer_block_scores_tc            12 launches    0.0438 ms recorded   0.0037 ms each   0.23 %
+kernel audit family: indexer_expand                     12 launches    0.0438 ms recorded   0.0037 ms each   0.23 %
+kernel audit family: indexer_norm_rope_q_append_key     12 launches    0.0438 ms recorded   0.0037 ms each   0.23 %
+kernel audit family: ew_rmsnorm_grouped_pair            12 launches    0.0436 ms recorded   0.0036 ms each   0.23 %
+kernel audit family: ple_gate                            1 launches    0.0188 ms recorded   0.0188 ms each   0.10 %
+kernel audit family: moe_convert_f32_rows                4 launches    0.0178 ms recorded   0.0044 ms each   0.09 %
+kernel audit family: ple_norm_conv                       1 launches    0.0159 ms recorded   0.0159 ms each   0.08 %
+kernel audit family: ple_cast_rows                       1 launches    0.0136 ms recorded   0.0136 ms each   0.07 %
+kernel audit family: ple_conv_state                      1 launches    0.0057 ms recorded   0.0057 ms each   0.03 %
+kernel audit family: ew_argmax_pairs                     4 launches    0.0041 ms recorded   0.0010 ms each   0.02 %
+kernel audit family: ple_conv_apply                      1 launches    0.0036 ms recorded   0.0036 ms each   0.02 %
+kernel audit family: model_cast_f32_bf16                 1 launches    0.0036 ms recorded   0.0036 ms each   0.02 %
+kernel audit family: ew_argmax_partials                  4 launches    0.0000 ms recorded   0.0000 ms each   0.00 %
+kernel audit: 1035 launches recorded of 1035 issued, 0 dropped

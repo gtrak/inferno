@@ -624,7 +624,12 @@ pub const Fp8Matrix = struct {
 pub const Q8Matrix = struct {
     /// int8 codes, one per element, row-major: `rows * cols` bytes.
     codes: cuda_context.DeviceBuffer,
-    /// f32 scale of each 32-element block of each output row.
+    /// Block scale of each 32-element block of each output row, `cols / 32` a
+    /// row: an f32 each, or an f16 each under `INFERNO_Q8_SCALES_F16`
+    /// (`dense_int8.scaleBytes`). Which width the bytes are is the layout the
+    /// process is running, not a field, so a view and the kernel it is bound to
+    /// cannot disagree about it - `loaded.zig`'s binder and `gemv.zig`'s launch
+    /// both read the one switch.
     scales: cuda_context.DeviceBuffer,
     rows: u32,
     cols: u32,
@@ -637,7 +642,8 @@ pub const Q8Matrix = struct {
 
         const per_row: u64 = self.blocks();
         assert(self.codes.bytes == @as(u64, self.rows) * self.cols);
-        assert(self.scales.bytes == @as(u64, self.rows) * per_row * f32_bytes);
+        assert(self.scales.bytes ==
+            @as(u64, self.rows) * per_row * dense_int8.scaleBytes());
     }
 
     /// FP32 scales one output row carries: `dense_int8.blocksPerRow`'s answer for
@@ -689,7 +695,8 @@ pub const Weight = union(enum) {
             .bf16 => out_rows * width * bf16_bytes,
             .fp8 => out_rows * width + out_rows * f32_bytes,
             .q8 => out_rows * width +
-                out_rows * dense_int8.blocksPerRow(@intCast(width)) * f32_bytes,
+                out_rows * dense_int8.blocksPerRow(@intCast(width)) *
+                    dense_int8.scaleBytes(),
         };
     }
 
@@ -723,8 +730,10 @@ pub const Weight = union(enum) {
                 .cols = matrix.cols,
                 .first = matrix.codes.pointer + at * width,
                 // One scale per **32** contracted elements, so a row block's
-                // scale offset is its row index times the blocks per row.
-                .scales = matrix.scales.pointer + at * matrix.blocks() * f32_bytes,
+                // scale offset is its row index times the blocks per row, at
+                // the width the running layout stores them.
+                .scales = matrix.scales.pointer + at * matrix.blocks() *
+                    dense_int8.scaleBytes(),
                 .kind = .q8,
             },
         };
@@ -765,7 +774,8 @@ pub const Weight = union(enum) {
             },
             .q8 => |matrix| {
                 if (matrix.codes.bytes != out_rows * width or
-                    matrix.scales.bytes != out_rows * matrix.blocks() * f32_bytes)
+                    matrix.scales.bytes != out_rows * matrix.blocks() *
+                        dense_int8.scaleBytes())
                 {
                     std.debug.print(
                         "loaded: q8 view {d} x {d} in {d} B codes + {d} B " ++
@@ -828,7 +838,11 @@ const WeightBlock = struct {
         };
         return .{
             .pointer = self.scales,
-            .bytes = @as(u64, self.rows) * per_row * f32_bytes,
+            .bytes = @as(u64, self.rows) * per_row * switch (self.kind) {
+                .bf16 => 0,
+                .e4m3 => f32_bytes,
+                .q8 => dense_int8.scaleBytes(),
+            },
         };
     }
 };
