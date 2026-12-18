@@ -126,6 +126,7 @@ impl Engine for MockEngine {
                 let token = EngineToken {
                     id: config.tokens[index as usize % config.tokens.len()],
                     flags,
+                    cached_tokens: 0,
                 };
                 if sink.send(token).await.is_err() {
                     // The consumer is gone: the request is over.

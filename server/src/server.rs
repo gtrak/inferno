@@ -108,6 +108,7 @@ impl AppState {
                     prompt_tokens: config.warmup.prompt_tokens.clone(),
                     decode_steps: config.warmup.decode_steps,
                 }),
+                cache: cache_config(&config),
             })?,
             EngineKind::Mock => Arc::new(mock_engine(&tokenizer)),
             EngineKind::Zig => Arc::new(ZigEngine::initialise(&core_config_json(&config))?),
@@ -226,6 +227,21 @@ impl AppState {
         u32::try_from(remaining.max(1) / 2)
             .unwrap_or(u32::MAX)
             .max(1)
+    }
+}
+
+/// The prefix cache's configuration, from the server's own keys (`[cache]`'s
+/// flat spelling: `cache_host_bytes`, `block_tokens`, …).
+///
+/// A `cache_host_bytes` of zero is the cache switched off, which is the default
+/// deployment: the engine then keeps the pre-cache prompt path exactly.
+fn cache_config(config: &Config) -> inferno_host::cache::CacheConfig {
+    inferno_host::cache::CacheConfig {
+        block_tokens: config.block_tokens,
+        prefill_tail_tokens: config.prefill_tail_tokens,
+        prefix_checkpoint_tokens: config.prefix_checkpoint_tokens,
+        host_bytes: config.cache_host_bytes,
+        device_bytes: config.cache_device_bytes,
     }
 }
 

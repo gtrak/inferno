@@ -34,17 +34,21 @@
 //! stores no mRoPE rows, which is why the cache's rate is the smaller one.)
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::cache::block::BlockId;
 
 /// One block's parked bytes: one buffer per rank, in rank order.
 ///
 /// `ranks[r]` is exactly the `BlockBytes::block_bytes` the core answered for
-/// rank `r`, which is what makes the parked total exact.
+/// rank `r`, which is what makes the parked total exact. Each buffer is shared
+/// behind an `Arc` so an import hands the four rank workers the store's own
+/// bytes rather than a copy: a 64 k restore moves 1.8 GB, and a memcpy of it
+/// would be most of the restore's own wall.
 #[derive(Clone, Debug)]
 pub struct BlockPayload {
     /// The per-rank buffers.
-    pub ranks: Vec<Vec<u8>>,
+    pub ranks: Vec<Arc<Vec<u8>>>,
 }
 
 impl BlockPayload {
@@ -277,7 +281,7 @@ mod tests {
 
     fn payload() -> BlockPayload {
         BlockPayload {
-            ranks: vec![vec![0u8; 16]; 4],
+            ranks: (0..4).map(|_| Arc::new(vec![0u8; 16])).collect(),
         }
     }
 

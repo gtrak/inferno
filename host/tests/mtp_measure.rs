@@ -158,13 +158,7 @@ fn recv_id(inbox: &Receiver<u32>, rank: u32) -> Result<u32, String> {
 }
 
 impl RankThread<'_> {
-    fn run(
-        mut self,
-        prompt: &[u32],
-        k: u32,
-        burst: usize,
-        warm: usize,
-    ) -> (Run, Option<String>) {
+    fn run(mut self, prompt: &[u32], k: u32, burst: usize, warm: usize) -> (Run, Option<String>) {
         let mut run = Run {
             rank: self.rank,
             ids: Vec::new(),
@@ -294,7 +288,14 @@ impl RankThread<'_> {
             .map(|at| u64::try_from(at.elapsed().as_nanos()).unwrap_or(u64::MAX))
             .unwrap_or(0);
         if !tail {
-            assert_eq!(pending, pending, "the peers track the tail's stream");
+            // The peers were told every id; what they hold must be the last one
+            // the tail's stream emitted. (`pending, pending` was vacuous: the
+            // assert could not fail.)
+            assert_eq!(
+                Some(&pending),
+                run.stream.last(),
+                "the peers track the tail's stream"
+            );
         }
         sequence.close();
         Ok(())
@@ -320,7 +321,10 @@ fn the_mtp_driver_measures_a_burst_with_and_without_the_draft() {
         .map_err(|error| format!("cannot open the checkpoint plan: {error}"))
         .expect("the plan");
     let rank_count = plan.rank_count();
-    assert_eq!(4, rank_count, "the measurement runs the four-rank layer split");
+    assert_eq!(
+        4, rank_count,
+        "the measurement runs the four-rank layer split"
+    );
     let mut devices: Vec<DeviceSession> = (0..rank_count)
         .map(DeviceSession::open)
         .collect::<Result<_, _>>()
@@ -397,16 +401,18 @@ fn the_mtp_driver_measures_a_burst_with_and_without_the_draft() {
             }
         }
     }
-    if let Some(ids_path) = std::env::var("INFERNO_MTP_IDS").ok().filter(|p| !p.is_empty()) {
-        if let Some((run, _)) = results.first() {
-            let text: String = run
-                .stream
-                .iter()
-                .map(|id| format!("{id}\n"))
-                .collect::<Vec<_>>()
-                .join("");
-            std::fs::write(&ids_path, text).expect("writing the ids");
-        }
+    if let Some(ids_path) = std::env::var("INFERNO_MTP_IDS")
+        .ok()
+        .filter(|p| !p.is_empty())
+        && let Some((run, _)) = results.first()
+    {
+        let text: String = run
+            .stream
+            .iter()
+            .map(|id| format!("{id}\n"))
+            .collect::<Vec<_>>()
+            .join("");
+        std::fs::write(&ids_path, text).expect("writing the ids");
     }
     for (run, _) in &results {
         let decoded = (run.ids.len() - 1) as f64;
@@ -443,7 +449,11 @@ fn the_mtp_driver_measures_a_burst_with_and_without_the_draft() {
             );
             let mut hits = vec![0usize; k as usize];
             let mut opps = vec![0usize; k as usize];
-            for (drafts, verified) in run.drafts_per_round.iter().zip(run.verified_per_round.iter()) {
+            for (drafts, verified) in run
+                .drafts_per_round
+                .iter()
+                .zip(run.verified_per_round.iter())
+            {
                 for (index, draft) in drafts.iter().enumerate() {
                     opps[index] += 1;
                     if verified.get(index) == Some(draft) {

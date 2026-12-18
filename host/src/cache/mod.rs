@@ -62,7 +62,9 @@ pub mod store;
 use crate::cache::block::{BlockHasher, BlockId, ModelIdentity, Span};
 use crate::cache::radix::Radix;
 use crate::cache::session::Sessions;
-use crate::cache::store::{BlockPayload, BudgetRefusal, RowBytes, Store};
+use crate::cache::store::Store;
+
+pub use crate::cache::store::{BlockPayload, BudgetRefusal, RowBytes, aggregate_fits};
 
 /// The prefix cache's own configuration (`[cache]`, `PLAN` §4).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,6 +168,52 @@ struct LadderSlot {
     tick: u64,
     /// True once the four ranks hold a captured set for it.
     captured: bool,
+}
+
+/// The admission question in numbers: what a prompt's cache chain costs
+/// against the parked budget.
+///
+/// The engine keeps a copy where the transport can read it, so a session the
+/// cache cannot hold is refused **before** a permit is taken and with the
+/// budget in the detail (`PLAN` §4 gate 5) rather than as a 500 from inside a
+/// generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheBudget {
+    /// Tokens one block covers.
+    block_tokens: u32,
+    /// The pinned tail: what a hit is clamped outside of.
+    tail_tokens: u32,
+    /// Bytes a token costs across every rank (the core's answer, summed).
+    bytes_per_token: u64,
+    /// The `cache_host_bytes` budget.
+    host_bytes: u64,
+}
+
+impl CacheBudget {
+    /// The chain a prompt of `prompt_tokens` ids would park: whole blocks below
+    /// the pinned tail, the same clamp [`PrefixCache::bankable_tokens`] takes.
+    fn bankable(&self, prompt_tokens: u32) -> u32 {
+        let tail = self.tail_tokens.min(prompt_tokens);
+        let room = prompt_tokens - tail;
+        let width = self.block_tokens.max(1);
+        room / width * width
+    }
+
+    /// The refusal, or `None` when the chain fits.
+    pub fn refusal(&self, prompt_tokens: u32) -> Result<(), BudgetRefusal> {
+        let tokens = self.bankable(prompt_tokens);
+        let needed = u64::from(tokens) * self.bytes_per_token;
+        let blocks = tokens / self.block_tokens.max(1);
+        if needed > self.host_bytes {
+            Err(BudgetRefusal {
+                needed,
+                budget: self.host_bytes,
+                blocks,
+            })
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// The cache's own counters, for the engine's metrics document.
@@ -327,18 +375,19 @@ impl PrefixCache {
     /// device work: `PLAN` §4 gate 5's "refuse to admit a session whose blocks
     /// cannot fit, with the budget detail".
     pub fn admit_session(&self, prompt_tokens: u32) -> Result<(), BudgetRefusal> {
-        let tokens = self.bankable_tokens(prompt_tokens);
-        let needed = self.store.rows().total_for_tokens(tokens);
-        let budget = self.store.host_budget();
-        let blocks = tokens / self.config.block_tokens.max(1);
-        if needed > budget {
-            return Err(BudgetRefusal {
-                needed,
-                budget,
-                blocks,
-            });
+        self.budget().refusal(prompt_tokens)
+    }
+
+    /// The numbers the admission refusal is computed from, so a thread that
+    /// does not own the cache (the transport's) asks the same question the
+    /// cache answers.
+    pub fn budget(&self) -> CacheBudget {
+        CacheBudget {
+            block_tokens: self.config.block_tokens,
+            tail_tokens: self.config.prefill_tail_tokens,
+            bytes_per_token: self.store.rows().per_token.iter().sum(),
+            host_bytes: self.store.host_budget(),
         }
-        Ok(())
     }
 
     /// Banks one block: its bytes are the core's export, its id the chain's.
@@ -548,6 +597,11 @@ impl PrefixCache {
     pub fn rows(&self) -> &RowBytes {
         self.store.rows()
     }
+
+    /// One block's parked bytes, for the import that restores it.
+    pub fn payload(&self, id: &BlockId) -> Option<&BlockPayload> {
+        self.store.get(id)
+    }
 }
 
 #[cfg(test)]
@@ -587,7 +641,7 @@ mod tests {
 
     fn payload() -> BlockPayload {
         BlockPayload {
-            ranks: vec![vec![0u8; 64]; 4],
+            ranks: (0..4).map(|_| std::sync::Arc::new(vec![0u8; 64])).collect(),
         }
     }
 
@@ -856,7 +910,9 @@ mod tests {
         for span in &chain {
             let bytes = cache.rows().total_for_block();
             let payload = BlockPayload {
-                ranks: vec![vec![0u8; (bytes / 4) as usize]; 4],
+                ranks: (0..4)
+                    .map(|_| std::sync::Arc::new(vec![0u8; (bytes / 4) as usize]))
+                    .collect(),
             };
             parked += payload.total_bytes();
             cache.put_block(parent, span, payload).expect("room");

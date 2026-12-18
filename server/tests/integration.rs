@@ -38,6 +38,11 @@ fn fixture_config(max_concurrent_requests: u32) -> Config {
         model_id: "inferno-fixture".to_owned(),
         max_concurrent_requests,
         max_context: 4096,
+        cache_host_bytes: 0,
+        cache_device_bytes: 0,
+        block_tokens: 2048,
+        prefill_tail_tokens: 2048,
+        prefix_checkpoint_tokens: 8192,
         engine: EngineKind::Mock,
         log: LogConfig {
             level: "warn".to_owned(),
