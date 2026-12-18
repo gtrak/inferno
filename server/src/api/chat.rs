@@ -156,15 +156,18 @@ pub async fn chat_completions(
 ) -> Result<Response, ApiError> {
     let Json(request) =
         payload.map_err(|rejection| ApiError::invalid_request(rejection.body_text()))?;
-    let plan = build_plan(&state, &request)?;
+    // One id per request: the completion's `id`, the `x-inferno-request-id`
+    // header and the name `/v1/requests/{id}/cancel` takes are the same number.
+    let request_id = state.next_request_id();
     let ids = CompletionIds {
-        id: format!("chatcmpl-{}", state.next_request_id()),
+        id: format!("chatcmpl-{request_id}"),
         created: state.created,
         model: request
             .model
             .clone()
             .unwrap_or_else(|| state.config.model_id.clone()),
     };
+    let plan = build_plan(&state, request_id, &request)?;
     let include_usage = request
         .stream_options
         .map(|options| options.include_usage)
@@ -172,7 +175,8 @@ pub async fn chat_completions(
 
     let permit = generate::admit(&state)?;
     if request.stream.unwrap_or(false) {
-        return Ok(stream_response(state, plan, ids, include_usage, permit));
+        let response = stream_response(state, plan, ids, include_usage, permit);
+        return Ok(generate::with_request_id(response, request_id));
     }
 
     let collected =
@@ -220,12 +224,16 @@ pub async fn chat_completions(
         }],
         "usage": usage_json(plan.prompt_tokens.len(), collected.completion_tokens),
     });
-    Ok(Json(body).into_response())
+    Ok(generate::with_request_id(
+        Json(body).into_response(),
+        request_id,
+    ))
 }
 
 /// Builds the generation plan: validate, render, tokenize, budget.
 pub(crate) fn build_plan(
     state: &Arc<AppState>,
+    request_id: u64,
     request: &ChatCompletionRequest,
 ) -> Result<GenerationPlan, ApiError> {
     validate(request)?;
@@ -278,6 +286,7 @@ pub(crate) fn build_plan(
     }
 
     Ok(GenerationPlan {
+        request_id,
         prompt_tokens,
         max_tokens: max_tokens.min(remaining),
         sampling: SamplingParams {

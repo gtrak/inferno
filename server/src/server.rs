@@ -1,10 +1,10 @@
 //! Server assembly: model assets, engine, metrics, admission limit and the
 //! lifecycle (bind, serve, drain, shut the engine down).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -87,8 +87,9 @@ pub struct AppState {
     /// Unix time the process started, reported as `created` in responses.
     pub created: u64,
     next_request_id: AtomicU64,
-    /// Request ids the engine still knows; the shutdown cancels what is left.
-    active: Mutex<HashSet<u64>>,
+    /// Requests the engine still knows, each with the flag its own stream reads
+    /// to tell a cancel it was told about from an engine that died.
+    active: Mutex<HashMap<u64, Arc<AtomicBool>>>,
 }
 
 impl AppState {
@@ -144,7 +145,7 @@ impl AppState {
             admission,
             created: unix_now(),
             next_request_id: AtomicU64::new(1),
-            active: Mutex::new(HashSet::new()),
+            active: Mutex::new(HashMap::new()),
         })
     }
 
@@ -153,19 +154,47 @@ impl AppState {
         self.next_request_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Remembers a request the engine is working on.
-    pub(crate) fn register_request(&self, req_id: u64) {
+    /// Remembers a request the engine is working on and answers the flag its
+    /// stream watches: set by [`AppState::cancel_request`] or [`AppState::cancel_active`]
+    /// when this request is cancelled, so the stream can end as *cancelled*
+    /// rather than as an engine failure.
+    pub(crate) fn register_request(&self, req_id: u64) -> Arc<AtomicBool> {
+        let cancelled = Arc::new(AtomicBool::new(false));
         if let Ok(mut active) = self.active.lock() {
-            active.insert(req_id);
+            active.insert(req_id, Arc::clone(&cancelled));
         }
+        cancelled
     }
 
     /// Forgets a request that is over; true when it was still registered.
     pub(crate) fn forget_request(&self, req_id: u64) -> bool {
         self.active
             .lock()
-            .map(|mut active| active.remove(&req_id))
+            .map(|mut active| active.remove(&req_id).is_some())
             .unwrap_or(false)
+    }
+
+    /// Cancels one in-flight request by id — what `POST /v1/requests/{id}/cancel`
+    /// does.
+    ///
+    /// The registration is **taken** rather than shared: the cancel route owns
+    /// this cancel, so the stream's own guard must not cancel a second time when
+    /// it unwinds. `UnknownRequest` means the id is not in flight (never
+    /// submitted, already finished, or raced with its own end), which the route
+    /// answers 404.
+    pub fn cancel_request(&self, req_id: u64) -> Result<(), crate::engine::EngineError> {
+        let cancelled = self
+            .active
+            .lock()
+            .ok()
+            .and_then(|mut active| active.remove(&req_id));
+        let Some(cancelled) = cancelled else {
+            return Err(crate::engine::EngineError::UnknownRequest(req_id));
+        };
+        // Set before the engine is told, so a stream that sees its sink close
+        // while the engine is still unwinding already knows why.
+        cancelled.store(true, Ordering::Release);
+        self.engine.cancel(req_id)
     }
 
     /// Cancels every request still in flight and reports how many there were.
@@ -173,22 +202,19 @@ impl AppState {
     /// This is the last step of the drain: requests that outlived
     /// `drain_timeout_ms` are cancelled rather than left to a forced teardown.
     pub fn cancel_active(&self) -> usize {
-        let ids: Vec<u64> = self
+        let ids: Vec<(u64, Arc<AtomicBool>)> = self
             .active
             .lock()
-            .map(|active| active.iter().copied().collect())
+            .map(|mut active| active.drain().collect())
             .unwrap_or_default();
-        for req_id in &ids {
+        for (req_id, cancelled) in &ids {
+            cancelled.store(true, Ordering::Release);
             if let Err(error) = self.engine.cancel(*req_id) {
                 tracing::warn!(req_id, %error, "cancel during shutdown failed");
             }
         }
-        // The registrations go too: each request's own guard must not cancel twice.
-        if let Ok(mut active) = self.active.lock() {
-            for req_id in &ids {
-                active.remove(req_id);
-            }
-        }
+        // The registrations went with the drain: each request's own guard must
+        // not cancel twice.
         ids.len()
     }
 

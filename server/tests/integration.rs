@@ -246,6 +246,36 @@ fn decode_chunked(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Reads the response head of `stream`: the head text, and whatever body bytes
+/// arrived in the same read (they belong to the body, not to the next read).
+async fn read_head(stream: &mut TcpStream) -> (String, Vec<u8>) {
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    loop {
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .expect("the response head arrives")
+            .expect("the response is readable");
+        assert!(read > 0, "the connection closed before the response head");
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(separator) = find(&buffer, b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buffer[..separator]).into_owned();
+            return (head, buffer[separator + 4..].to_vec());
+        }
+    }
+}
+
+/// One header's value out of a response head, matched case-insensitively.
+fn header_of(head: &str, name: &str) -> Option<String> {
+    head.split("\r\n").skip(1).find_map(|line| {
+        let (field, value) = line.split_once(':')?;
+        field
+            .trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_owned())
+    })
+}
+
 /// Offset of `needle` in `haystack`.
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
@@ -276,7 +306,15 @@ async fn non_stream_chat_completion_returns_the_whole_answer_and_usage() {
     .await;
     assert_eq!(response.status, 200, "{}", response.text());
 
+    // The id the cancel route takes is on the response, and it is the same
+    // number as the completion's own id.
+    let request_id = response
+        .headers
+        .get("x-inferno-request-id")
+        .expect("a generation names its request id")
+        .clone();
     let body = response.json();
+    assert_eq!(body["id"], format!("chatcmpl-{request_id}"));
     assert_eq!(body["object"], "chat.completion");
     assert_eq!(body["model"], "inferno-fixture");
     assert_eq!(body["choices"][0]["finish_reason"], "length");
@@ -313,6 +351,11 @@ async fn stream_chat_completion_matches_the_buffered_answer() {
         streamed.headers.get("content-type").map(String::as_str),
         Some("text/event-stream"),
         "streaming must use SSE"
+    );
+    assert!(
+        streamed.headers.contains_key("x-inferno-request-id"),
+        "a stream must name its request id in the head: {:?}",
+        streamed.headers
     );
 
     let events = streamed.sse_events();
@@ -495,6 +538,138 @@ async fn exceeding_max_concurrent_requests_is_a_429() {
     )
     .await;
     assert_eq!(third.status, 200, "{}", third.text());
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn an_explicit_cancel_ends_the_stream_frees_the_slot_and_is_not_an_engine_error() {
+    // One permit on purpose: the request after the cancel can only be admitted
+    // if the cancelled stream really released its permit, and the slot is the
+    // engine's.
+    let engine = Arc::new(scripted_engine(
+        Duration::from_millis(5),
+        Duration::from_millis(50),
+    ));
+    let harness = Harness::start(engine.clone(), 1).await;
+
+    let mut stream = connect(
+        harness.address,
+        "POST",
+        "/v1/chat/completions",
+        Some(chat_body(11, true)),
+    )
+    .await;
+    // The response head carries the id the cancel route names, before any token.
+    let (head, mut raw) = read_head(&mut stream).await;
+    let request_id =
+        header_of(&head, "x-inferno-request-id").expect("the stream must name its request id");
+    let request_id: u64 = request_id.parse().expect("the id is a number");
+
+    // Mid-stream: the head is on the wire and tokens are arriving. Cancel from
+    // outside.
+    let mut chunk = [0_u8; 256];
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+        .await
+        .expect("the stream's first body bytes arrive")
+        .expect("the stream is readable");
+    assert!(read > 0, "the stream ended before the cancel");
+    raw.extend_from_slice(&chunk[..read]);
+    let cancel = request(
+        harness.address,
+        "POST",
+        &format!("/v1/requests/{request_id}/cancel"),
+        None,
+    )
+    .await;
+    assert_eq!(cancel.status, 200, "{}", cancel.text());
+    let body = cancel.json();
+    assert_eq!(body["request_id"], request_id);
+    assert_eq!(body["status"], "cancelled");
+
+    // The stream ends by itself: the engine breaks out of its loop, so the
+    // client never waits out `request_timeout_ms`.
+    let rest = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw))
+        .await
+        .expect("the cancelled stream ends promptly")
+        .expect("the stream is readable");
+    assert!(rest > 0, "the stream ended without a terminator");
+
+    let mut complete = head.into_bytes();
+    complete.extend_from_slice(b"\r\n\r\n");
+    complete.extend_from_slice(&raw);
+    let events = parse_response(&complete).sse_events();
+    assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+    let cancelled_document = events
+        .iter()
+        .filter_map(|event| serde_json::from_str::<serde_json::Value>(event).ok())
+        .find(|document| document["error"]["code"] == "cancelled")
+        .unwrap_or_else(|| panic!("no cancelled error document in {events:?}"));
+    assert_eq!(cancelled_document["error"]["type"], "cancelled");
+    let deltas = events
+        .iter()
+        .filter_map(|event| serde_json::from_str::<serde_json::Value>(event).ok())
+        .filter(|document| {
+            document["choices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|choice| {
+                    choice["delta"]["content"]
+                        .as_str()
+                        .is_some_and(|text| !text.is_empty())
+                })
+        })
+        .count();
+    assert!(
+        deltas < 11,
+        "the cancelled stream ran to the budget: {deltas} deltas"
+    );
+
+    // Exactly one cancel reached the engine: the route cancelled it and the
+    // stream's own guard did not cancel a second time.
+    assert_eq!(engine.cancels(), 1, "the route owns the one cancel");
+
+    // The permit and the slot are both back: with one permit allowed, the next
+    // request would be a 429 if the cancelled stream still held it.
+    let after = request(
+        harness.address,
+        "POST",
+        "/v1/chat/completions",
+        Some(chat_body(1, false)),
+    )
+    .await;
+    assert_eq!(after.status, 200, "{}", after.text());
+    assert_eq!(after.json()["choices"][0]["message"]["content"], "H");
+
+    // And the outcome is recorded as a cancel, not as an engine failure.
+    let stats = request(harness.address, "GET", "/v1/stats", None)
+        .await
+        .json();
+    assert_eq!(stats["requests"]["cancelled"], 1, "{stats}");
+    assert_eq!(stats["engine_errors"], 0, "{stats}");
+    assert_eq!(stats["in_flight"], 0, "{stats}");
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_request_that_is_not_in_flight_is_a_404() {
+    let harness = Harness::quick().await;
+    // Nothing is in flight on a fresh server.
+    let response = request(harness.address, "POST", "/v1/requests/999/cancel", None).await;
+    assert_eq!(response.status, 404, "{}", response.text());
+    let body = response.json();
+    assert_eq!(body["error"]["code"], "not_found");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("999"),
+        "the 404 must name the id: {body}"
+    );
+    // An id that is not a number is a bad request, not a 404.
+    let response = request(harness.address, "POST", "/v1/requests/abc/cancel", None).await;
+    assert_eq!(response.status, 400, "{}", response.text());
+    assert_eq!(response.json()["error"]["type"], "invalid_request_error");
     harness.stop().await;
 }
 
@@ -773,7 +948,13 @@ async fn legacy_completions_serve_the_same_generator() {
     )
     .await;
     assert_eq!(response.status, 200, "{}", response.text());
+    let request_id = response
+        .headers
+        .get("x-inferno-request-id")
+        .expect("a completion names its request id")
+        .clone();
     let body = response.json();
+    assert_eq!(body["id"], format!("cmpl-{request_id}"));
     assert_eq!(body["object"], "text_completion");
     assert_eq!(body["choices"][0]["text"], MOCK_TEXT);
     assert_eq!(body["usage"]["completion_tokens"], 11);

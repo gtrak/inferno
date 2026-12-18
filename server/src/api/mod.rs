@@ -1,10 +1,12 @@
 //! The HTTP surface.
 //!
-//! `/v1/chat/completions` and `/v1/completions` generate, `/v1/models` describes
-//! the model, `/health` and `/readyz`/`/healthz` are probes, `/metrics` exports
-//! Prometheus text and `/v1/stats` the same counters as JSON. Errors use the
-//! OpenAI envelope with the status the situation deserves.
+//! `/v1/chat/completions` and `/v1/completions` generate, `/v1/requests/{id}/cancel`
+//! cancels one in-flight generation, `/v1/models` describes the model, `/health`
+//! and `/readyz`/`/healthz` are probes, `/metrics` exports Prometheus text and
+//! `/v1/stats` the same counters as JSON. Errors use the OpenAI envelope with the
+//! status the situation deserves.
 
+pub mod cancel;
 pub mod chat;
 pub mod completions;
 pub mod errors;
@@ -31,6 +33,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(chat::chat_completions))
         .route("/v1/completions", post(completions::completions))
+        .route("/v1/requests/{id}/cancel", post(cancel::cancel))
         .route("/v1/models", get(models::list_models))
         .route("/v1/stats", get(stats::stats))
         .route("/health", get(health::health))

@@ -148,6 +148,7 @@ fn fixture_config() -> Config {
 /// The shortest plan that generates: one token, no sampling.
 fn fixture_plan() -> GenerationPlan {
     GenerationPlan {
+        request_id: 1,
         prompt_tokens: vec![1, 2, 3],
         max_tokens: 1,
         sampling: SamplingParams {
