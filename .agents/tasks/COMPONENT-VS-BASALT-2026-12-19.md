@@ -8,6 +8,22 @@ same-pack bill.
 
 ## 0. Headline (raw decode, T=1, no speculation)
 
+**Measured basalt raw (12-19, this box, basalt-bench --spec 0, seed 42, r2 settled):**
+- expert tier (auto default): **16.32–16.57 ms/token** (prose 16.44–16.55; 60.4–60.9 t/s)
+- forced layer split 8,20,34: **16.51–16.84 ms/token** (prose 16.51–16.74)
+- **served layer split 9,21,35 + split-device 2,3,1 + resident-budget-gib 37 (production)**:
+  **16.78–17.03 ms/token** (conv 16.93 / struct 16.78 / prose 17.03; **58.7–59.6 t/s**).
+  At 37 GiB it spills **4.3 GiB to SSD** (46.2 VRAM / 12.8 RAM / 4.3 SSD, 1,664 experts on SSD,
+  93.3 GB read during decode); PACK-COMPARISON's "0 bytes read" is not reproduced at 37 GiB.
+  Their decode timing (prose, spec 0): 17.03 ms/window = verify 16.28 (GPU-reach wait 0.00 +
+  per-layer host 0.00 [CPU 0.83] + stage 0.66) + draft 0.50; per layer: CPU experts 0.25,
+  VRAM hits 7.88, PCIe 0.00.
+- ours, same-session control 12-18/19: **20.17–20.30 ms/token** (49.3–49.6 t/s) → **gap
+  3.14–3.39 ms (1.18–1.20×) against the served config**; 3.5–3.9 ms against the resident configs.
+
+(The table below is the older inferred version — the measured headline above supersedes
+the "15.3–16.1" row.)
+
 | | ours (`cf9c86a` / 977dac8) | basalt raw (0.3.0 no-spec) |
 |---|---:|---:|
 | ms/token | **19.94** (50.2 t/s) | **15.3–16.1** (62.2–65.2 t/s) |
