@@ -598,11 +598,11 @@ async fn the_drafted_arms_serve_the_control_text_and_the_window_reports_their_wa
                     &before_samples,
                     "inferno_gpu_local_spec_emitted",
                 );
-                let depth = metric_delta(
-                    &after_samples,
-                    &before_samples,
-                    "inferno_gpu_local_spec_depth",
-                );
+                // The published depth is already a mean over all rounds, not a
+                // sum: differencing it cannot give the timed samples' mean, so
+                // the mean drafts a round is the drafts total over the round
+                // count (the same ratio the engine publishes arm-wide).
+                let depth = drafts / rounds;
                 let refills = metric_delta(
                     &after_samples,
                     &before_samples,
@@ -662,7 +662,7 @@ async fn the_drafted_arms_serve_the_control_text_and_the_window_reports_their_wa
                      refills {refills:.0} ({:.3} ms), draft prefill {prefill_ms:.1} ms; positions{positions}",
                     prompt.name,
                     if drafts > 0.0 { accepted / drafts } else { 0.0 },
-                    depth / rounds,
+                    depth,
                     1.0 + chain,
                     draft_ms / rounds,
                     verify_ms / rounds,
