@@ -1,0 +1,147 @@
+# W13-OMEAS raw extract (from /tmp/w13-omeas/logs; full logs there)
+
+
+## event_bracket.log
+event bracket long: spin 200000 cycles, 256 launches, median of 3
+  plain cadence   66.486 us/launch
+  bracketed       69.679 us/launch  (span 69.129 + gap 0.553)
+  bracket cost    3.193 us/launch  (2.643 in the span, 0.553 in the gap)
+event bracket short: spin 12000 cycles, 256 launches, median of 3
+  plain cadence   4.455 us/launch
+  bracketed       7.978 us/launch  (span 7.391 + gap 0.590)
+  bracket cost    3.524 us/launch  (2.936 in the span, 0.590 in the gap)
+
+
+## event_probe.log
+event probe long plain                 : 66.488 us/iter (delta +0.000)
+event probe long pair(start+kernel+end): 69.684 us/iter (delta +3.196)
+event probe long before(ev+kernel)     : 69.526 us/iter (delta +3.038)
+event probe long after(kernel+ev)      : 69.527 us/iter (delta +3.039)
+event probe long nine_after(kernel+9ev): 72.951 us/iter (delta +6.463)
+event probe long nine_before(9ev+kernel): 72.971 us/iter (delta +6.482)
+event probe short plain                 : 4.459 us/iter (delta +0.000)
+event probe short pair(start+kernel+end): 7.984 us/iter (delta +3.525)
+event probe short before(ev+kernel)     : 6.278 us/iter (delta +1.819)
+event probe short after(kernel+ev)      : 6.238 us/iter (delta +1.779)
+event probe short nine_after(kernel+9ev): 11.637 us/iter (delta +7.178)
+event probe short nine_before(9ev+kernel): 11.650 us/iter (delta +7.191)
+
+## graph.log (full: S0c fork, S0a grid sweep, copy control)
+1/9 c_api.test_0...OK
+2/9 hw.api.test_0...OK
+3/9 kernels.gemv.test_0...OK
+4/9 weights.pack_nvfp4.test_0...OK
+5/9 hw.graph.test.the graph surface resolves on a machine with a driver...OK
+6/9 hw.graph.test.a capture can span two streams through an event fork, and refuses one through an outside event...graph two-stream capture: FORK OK, 2 nodes captured and both kernels' bytes landed (primary 1, secondary 2 at offset 32) - a persistent decode graph can hold the attention module's stream
+graph two-stream capture: control refused with capture_isolation (the probe can fail)
+OK
+7/9 hw.graph.test.a capture records the launches it is given, and a replay costs what a launch costs...graph kernel 1x1 (host-bound control) repeat 0: 1661 nodes, eager issue 2894 us (1742 ns/node), eager drain 2 us, eager total 2897 us (1744 ns/node); capture 2237 us, instantiate 7118 us, launch 468 us, first drain 748 us, replay 4 us, replay drain 763 us, graph total 767 us (462 ns/node); capture+instantiate+launch = 9824 us against 2894 us eager; SAVED 1282 ns/node (drain-only diff -457 ns/node)
+graph kernel 1x1 (host-bound control) repeat 1: 1661 nodes, eager issue 3758 us (2262 ns/node), eager drain 6 us, eager total 3764 us (2266 ns/node); capture 1182 us, instantiate 2540 us, launch 311 us, first drain 702 us, replay 5 us, replay drain 762 us, graph total 767 us (462 ns/node); capture+instantiate+launch = 4034 us against 3758 us eager; SAVED 1804 ns/node (drain-only diff -455 ns/node)
+graph kernel 1x1 (host-bound control) repeat 2: 1661 nodes, eager issue 2480 us (1493 ns/node), eager drain 2 us, eager total 2483 us (1494 ns/node); capture 440 us, instantiate 1227 us, launch 154 us, first drain 839 us, replay 3 us, replay drain 762 us, graph total 766 us (461 ns/node); capture+instantiate+launch = 1822 us against 2480 us eager; SAVED 1033 ns/node (drain-only diff -457 ns/node)
+graph kernel 1x1 (host-bound control): 1661 nodes, one capture + one replay 4034 us against eager issue, and 5040 ns for a later replay of the same exec; SIGNED per-node saved (eager issue+drain vs replay launch+drain): 1804 ns (three repeats: 1282, 1804, 1033; median 1282)
+graph kernel 1024x1 repeat 0: 1024 nodes, eager issue 1529 us (1493 ns/node), eager drain 3 us, eager total 1533 us (1497 ns/node); capture 267 us, instantiate 652 us, launch 92 us, first drain 1252 us, replay 2 us, replay drain 1313 us, graph total 1315 us (1285 ns/node); capture+instantiate+launch = 1012 us against 1529 us eager; SAVED 212 ns/node (drain-only diff -1279 ns/node)
+graph kernel 1024x1 repeat 1: 1024 nodes, eager issue 1527 us (1492 ns/node), eager drain 3 us, eager total 1531 us (1495 ns/node); capture 268 us, instantiate 652 us, launch 93 us, first drain 1315 us, replay 2 us, replay drain 1313 us, graph total 1316 us (1285 ns/node); capture+instantiate+launch = 1014 us against 1527 us eager; SAVED 210 ns/node (drain-only diff -1279 ns/node)
+graph kernel 1024x1 repeat 2: 1024 nodes, eager issue 1521 us (1485 ns/node), eager drain 3 us, eager total 1525 us (1489 ns/node); capture 269 us, instantiate 685 us, launch 93 us, first drain 1329 us, replay 2 us, replay drain 1312 us, graph total 1315 us (1284 ns/node); capture+instantiate+launch = 1048 us against 1521 us eager; SAVED 204 ns/node (drain-only diff -1278 ns/node)
+graph kernel 1024x1: 1024 nodes, one capture + one replay 1014 us against eager issue, and 2615 ns for a later replay of the same exec; SIGNED per-node saved (eager issue+drain vs replay launch+drain): 210 ns (three repeats: 212, 210, 204; median 210)
+graph kernel 4096x1 repeat 0: 1024 nodes, eager issue 1510 us (1475 ns/node), eager drain 4509 us, eager total 6019 us (5878 ns/node); capture 275 us, instantiate 690 us, launch 96 us, first drain 5856 us, replay 8 us, replay drain 5836 us, graph total 5844 us (5707 ns/node); capture+instantiate+launch = 1062 us against 1510 us eager; SAVED 171 ns/node (drain-only diff -1295 ns/node)
+graph kernel 4096x1 repeat 1: 1024 nodes, eager issue 1799 us (1757 ns/node), eager drain 4231 us, eager total 6030 us (5889 ns/node); capture 353 us, instantiate 916 us, launch 99 us, first drain 5799 us, replay 3 us, replay drain 5835 us, graph total 5838 us (5702 ns/node); capture+instantiate+launch = 1369 us against 1799 us eager; SAVED 187 ns/node (drain-only diff -1565 ns/node)
+graph kernel 4096x1 repeat 2: 1024 nodes, eager issue 1738 us (1697 ns/node), eager drain 4296 us, eager total 6034 us (5892 ns/node); capture 292 us, instantiate 735 us, launch 97 us, first drain 5856 us, replay 2 us, replay drain 5834 us, graph total 5836 us (5700 ns/node); capture+instantiate+launch = 1125 us against 1738 us eager; SAVED 192 ns/node (drain-only diff -1502 ns/node)
+graph kernel 4096x1: 1024 nodes, one capture + one replay 1369 us against eager issue, and 3908 ns for a later replay of the same exec; SIGNED per-node saved (eager issue+drain vs replay launch+drain): 187 ns (three repeats: 171, 187, 192; median 187)
+graph kernel 16384x1 repeat 0: 1024 nodes, eager issue 1747 us (1706 ns/node), eager drain 16321 us, eager total 18069 us (17645 ns/node); capture 544 us, instantiate 1762 us, launch 130 us, first drain 18045 us, replay 14 us, replay drain 18032 us, graph total 18046 us (17623 ns/node); capture+instantiate+launch = 2437 us against 1747 us eager; SAVED 22 ns/node (drain-only diff -1670 ns/node)
+graph kernel 16384x1 repeat 1: 1024 nodes, eager issue 1747 us (1706 ns/node), eager drain 16328 us, eager total 18076 us (17652 ns/node); capture 431 us, instantiate 1280 us, launch 190 us, first drain 18035 us, replay 15 us, replay drain 18031 us, graph total 18046 us (17623 ns/node); capture+instantiate+launch = 1902 us against 1747 us eager; SAVED 28 ns/node (drain-only diff -1662 ns/node)
+graph kernel 16384x1 repeat 2: 1024 nodes, eager issue 1758 us (1717 ns/node), eager drain 16319 us, eager total 18077 us (17653 ns/node); capture 431 us, instantiate 1287 us, launch 195 us, first drain 17968 us, replay 17 us, replay drain 18028 us, graph total 18046 us (17623 ns/node); capture+instantiate+launch = 1913 us against 1758 us eager; SAVED 30 ns/node (drain-only diff -1669 ns/node)
+graph kernel 16384x1: 1024 nodes, one capture + one replay 1902 us against eager issue, and 15570 ns for a later replay of the same exec; SIGNED per-node saved (eager issue+drain vs replay launch+drain): 28 ns (three repeats: 22, 28, 30; median 28)
+graph kernel 512x256 repeat 0: 256 nodes, eager issue 443 us (1733 ns/node), eager drain 30801 us, eager total 31245 us (122053 ns/node); capture 199 us, instantiate 449 us, launch 51 us, first drain 31228 us, replay 7 us, replay drain 31224 us, graph total 31232 us (122000 ns/node); capture+instantiate+launch = 700 us against 443 us eager; SAVED 52 ns/node (drain-only diff -1652 ns/node)
+graph kernel 512x256 repeat 1: 256 nodes, eager issue 443 us (1733 ns/node), eager drain 30800 us, eager total 31244 us (122047 ns/node); capture 112 us, instantiate 273 us, launch 33 us, first drain 31226 us, replay 7 us, replay drain 31227 us, graph total 31235 us (122011 ns/node); capture+instantiate+launch = 419 us against 443 us eager; SAVED 36 ns/node (drain-only diff -1666 ns/node)
+graph kernel 512x256 repeat 2: 256 nodes, eager issue 439 us (1716 ns/node), eager drain 30803 us, eager total 31243 us (122043 ns/node); capture 105 us, instantiate 270 us, launch 30 us, first drain 31227 us, replay 8 us, replay drain 31224 us, graph total 31233 us (122004 ns/node); capture+instantiate+launch = 407 us against 439 us eager; SAVED 38 ns/node (drain-only diff -1644 ns/node)
+graph kernel 512x256: 256 nodes, one capture + one replay 419 us against eager issue, and 7915 ns for a later replay of the same exec; SIGNED per-node saved (eager issue+drain vs replay launch+drain): 36 ns (three repeats: 52, 36, 38; median 38)
+graph copy nodes repeat 0: 1661 nodes, eager issue 2910 us (1752 ns/node), eager drain 438 us, eager total 3349 us (2016 ns/node); capture 537 us, instantiate 976 us, launch 2611 us, first drain 428 us, replay 2616 us, replay drain 2 us, graph total 2618 us (1576 ns/node); capture+instantiate+launch = 4126 us against 2910 us eager; SAVED 439 ns/node (drain-only diff 262 ns/node)
+graph copy nodes repeat 1: 1661 nodes, eager issue 2904 us (1748 ns/node), eager drain 3 us, eager total 2907 us (1750 ns/node); capture 484 us, instantiate 779 us, launch 2610 us, first drain 323 us, replay 2575 us, replay drain 634 us, graph total 3210 us (1933 ns/node); capture+instantiate+launch = 3874 us against 2904 us eager; SAVED -182 ns/node (drain-only diff -380 ns/node)
+graph copy nodes repeat 2: 1661 nodes, eager issue 2908 us (1750 ns/node), eager drain 30 us, eager total 2939 us (1769 ns/node); capture 424 us, instantiate 682 us, launch 2635 us, first drain 588 us, replay 2617 us, replay drain 2 us, graph total 2619 us (1577 ns/node); capture+instantiate+launch = 3742 us against 2908 us eager; SAVED 192 ns/node (drain-only diff 17 ns/node)
+graph copy nodes: 1661 nodes, one capture + one replay 3874 us against eager issue, and 2575974 ns for a later replay of the same exec; SIGNED per-node saved (eager issue+drain vs replay launch+drain): -182 ns (three repeats: 439, -182, 192; median 192)
+OK
+8/9 kernels.gemm.test_0...OK
+9/9 model.mod.test_0...OK
+All 9 tests passed.
+
+
+## gaps.log key lines (recorded forward 13, tokens=1; 4 ranks)
+layer cost rank=2 family: tokens=1 device_ms=4.45 inputs_ms=0.41 ple_ms=0.00 hyper_read_ms=0.88 gdn_ms=1.31 qsa_proj_ms=0.47 indexer_ms=0.09 qsa_attn_ms=0.07 router_ms=0.18 shared_ms=0.30 routed_ms=0.76 hyper_write_ms=0.00 other_ms=0.00
+layer cost families rank=2 recorded_forward=13 launches=224 issued=224 dropped=0 untimed=0
+layer cost kernel rank=2 family=inputs name=gemv_q8_rows_f32 launches=1 device_ms=0.398
+layer cost kernel rank=2 family=inputs name=ew_argmax_partials launches=1 device_ms=0.005
+layer cost kernel rank=2 family=inputs name=ew_argmax_pairs launches=1 device_ms=0.004
+layer cost kernel rank=2 family=router name=moe_router_row_topk launches=10 device_ms=0.141
+layer cost kernel rank=2 family=router name=moe_route_resolve launches=10 device_ms=0.037
+layer cost kernel rank=2 family=shared_expert name=gemv_q8_pair_f32x launches=10 device_ms=0.164
+layer cost kernel rank=2 family=shared_expert name=moe_silu_mul launches=10 device_ms=0.032
+layer cost kernel rank=2 family=shared_expert name=gemv_q8_rows_f32x launches=10 device_ms=0.100
+layer cost kernel rank=2 family=routed_experts name=gemv_nvfp4_f32_split_grouped_gate_up launches=10 device_ms=0.460
+layer cost kernel rank=2 family=routed_experts name=gemv_nvfp4_f32_split_grouped launches=10 device_ms=0.232
+layer cost kernel rank=2 family=routed_experts name=model_moe_combine launches=10 device_ms=0.064
+layer gap rank=2 pairs=217 skipped=6 total_ms=6.1233 mean_us=28.22 max_us=5535.74
+layer cost rank=3 family: tokens=1 device_ms=5.21 inputs_ms=0.00 ple_ms=0.00 hyper_read_ms=1.10 gdn_ms=1.68 qsa_proj_ms=0.46 indexer_ms=0.09 qsa_attn_ms=0.05 router_ms=0.21 shared_ms=0.31 routed_ms=0.91 hyper_write_ms=0.00 other_ms=0.40
+layer cost families rank=3 recorded_forward=13 launches=268 issued=268 dropped=0 untimed=0
+layer cost kernel rank=3 family=router name=moe_router_row_topk launches=12 device_ms=0.171
+layer cost kernel rank=3 family=router name=moe_route_resolve launches=12 device_ms=0.044
+layer cost kernel rank=3 family=shared_expert name=gemv_q8_pair_f32x launches=12 device_ms=0.176
+layer cost kernel rank=3 family=shared_expert name=moe_silu_mul launches=12 device_ms=0.034
+layer cost kernel rank=3 family=shared_expert name=gemv_q8_rows_f32x launches=12 device_ms=0.101
+layer cost kernel rank=3 family=routed_experts name=gemv_nvfp4_f32_split_grouped_gate_up launches=12 device_ms=0.546
+layer cost kernel rank=3 family=routed_experts name=gemv_nvfp4_f32_split_grouped launches=12 device_ms=0.281
+layer cost kernel rank=3 family=routed_experts name=model_moe_combine launches=12 device_ms=0.077
+layer cost kernel rank=3 family=other name=gemv_q8_rows_f32 launches=1 device_ms=0.393
+layer cost kernel rank=3 family=other name=ew_argmax_partials launches=1 device_ms=0.005
+layer cost kernel rank=3 family=other name=ew_argmax_pairs launches=1 device_ms=0.004
+layer gap rank=3 pairs=261 skipped=6 total_ms=0.6341 mean_us=2.43 max_us=24.67
+layer cost rank=1 family: tokens=1 device_ms=5.17 inputs_ms=0.40 ple_ms=0.00 hyper_read_ms=1.05 gdn_ms=1.67 qsa_proj_ms=0.46 indexer_ms=0.09 qsa_attn_ms=0.05 router_ms=0.21 shared_ms=0.33 routed_ms=0.91 hyper_write_ms=0.00 other_ms=0.00
+layer cost families rank=1 recorded_forward=13 launches=264 issued=264 dropped=0 untimed=0
+layer cost kernel rank=1 family=inputs name=gemv_q8_rows_f32 launches=1 device_ms=0.396
+layer cost kernel rank=1 family=inputs name=ew_argmax_partials launches=1 device_ms=0.005
+layer cost kernel rank=1 family=inputs name=ew_argmax_pairs launches=1 device_ms=0.004
+layer cost kernel rank=1 family=router name=moe_router_row_topk launches=12 device_ms=0.167
+layer cost kernel rank=1 family=router name=moe_route_resolve launches=12 device_ms=0.043
+layer cost kernel rank=1 family=shared_expert name=gemv_q8_pair_f32x launches=12 device_ms=0.185
+layer cost kernel rank=1 family=shared_expert name=moe_silu_mul launches=12 device_ms=0.034
+layer cost kernel rank=1 family=shared_expert name=gemv_q8_rows_f32x launches=12 device_ms=0.111
+layer cost kernel rank=1 family=routed_experts name=gemv_nvfp4_f32_split_grouped_gate_up launches=12 device_ms=0.547
+layer cost kernel rank=1 family=routed_experts name=gemv_nvfp4_f32_split_grouped launches=12 device_ms=0.287
+layer cost kernel rank=1 family=routed_experts name=model_moe_combine launches=12 device_ms=0.076
+layer gap rank=1 pairs=257 skipped=6 total_ms=10.8874 mean_us=42.36 max_us=10237.25
+layer cost rank=0 family: tokens=1 device_ms=6.23 inputs_ms=0.43 ple_ms=0.20 hyper_read_ms=1.25 gdn_ms=2.05 qsa_proj_ms=0.46 indexer_ms=0.09 qsa_attn_ms=0.05 router_ms=0.25 shared_ms=0.38 routed_ms=1.06 hyper_write_ms=0.00 other_ms=0.00
+layer cost families rank=0 recorded_forward=13 launches=315 issued=315 dropped=0 untimed=0
+layer cost kernel rank=0 family=inputs name=moe_convert_f32_rows launches=4 device_ms=0.020
+layer cost kernel rank=0 family=inputs name=gemv_q8_rows_f32 launches=1 device_ms=0.399
+layer cost kernel rank=0 family=inputs name=ew_argmax_partials launches=1 device_ms=0.005
+layer cost kernel rank=0 family=inputs name=ew_argmax_pairs launches=1 device_ms=0.004
+layer cost kernel rank=0 family=router name=moe_router_row_topk launches=14 device_ms=0.200
+layer cost kernel rank=0 family=router name=moe_route_resolve launches=14 device_ms=0.051
+layer cost kernel rank=0 family=shared_expert name=gemv_q8_pair_f32x launches=14 device_ms=0.210
+layer cost kernel rank=0 family=shared_expert name=moe_silu_mul launches=14 device_ms=0.044
+layer cost kernel rank=0 family=shared_expert name=gemv_q8_rows_f32x launches=14 device_ms=0.122
+layer cost kernel rank=0 family=routed_experts name=gemv_nvfp4_f32_split_grouped_gate_up launches=14 device_ms=0.630
+layer cost kernel rank=0 family=routed_experts name=gemv_nvfp4_f32_split_grouped launches=14 device_ms=0.337
+layer cost kernel rank=0 family=routed_experts name=model_moe_combine launches=14 device_ms=0.096
+layer gap rank=0 pairs=308 skipped=6 total_ms=16.4685 mean_us=53.47 max_us=15754.37
+decode: median 82.906 ms, p10 82.602 ms, p90 95.899 ms over 6 samples
+
+## moespan.log key lines (boundary-only, recorded forward 13)
+tier rank=0: hit=7.1 % (10 of 140 selections) pcie=0 slabs moved, 0.00 GB this forward; resident 480 hot + 4581 pool of 7168 tier slabs, miss rate 0.0 % of the pool
+tier rank=1: hit=7.5 % (9 of 120 selections) pcie=0 slabs moved, 0.00 GB this forward; resident 480 hot + 4750 pool of 6144 tier slabs, miss rate 0.0 % of the pool
+tier rank=2: hit=8.0 % (8 of 100 selections) pcie=0 slabs moved, 0.00 GB this forward; resident 480 hot + 4824 pool of 5120 tier slabs, miss rate 0.0 % of the pool
+tier rank=3: hit=7.5 % (9 of 120 selections) pcie=0 slabs moved, 0.00 GB this forward; resident 480 hot + 4744 pool of 6144 tier slabs, miss rate 0.0 % of the pool
+moe span rank=0 layers=14 total_ms=1.5455 mean_us=110.39 min_us=103.36 max_us=114.46 recorded_forward=13
+moe span rank=2 layers=10 total_ms=1.1036 mean_us=110.36 min_us=108.13 max_us=113.09 recorded_forward=13
+moe span rank=3 layers=12 total_ms=1.3236 mean_us=110.30 min_us=105.79 max_us=113.44 recorded_forward=13
+moe span rank=1 layers=12 total_ms=1.3072 mean_us=108.93 min_us=104.64 max_us=111.78 recorded_forward=13
+decode: median 81.446 ms, p10 81.249 ms, p90 82.078 ms over 6 samples
+## decode burst medians (64 steps, 6 samples + warmup, INFERNO_DECODE_IDS=1)
+decode-arm-1.log: decode: median 1282.547 ms, p10 1281.065 ms, p90 1287.796 ms over 6 samples
+decode-arm-2.log: decode: median 1283.729 ms, p10 1281.625 ms, p90 1288.410 ms over 6 samples
+decode-arm-3.log: decode: median 1281.743 ms, p10 1279.849 ms, p90 1282.942 ms over 6 samples
+decode-control-1.log: decode: median 1298.324 ms, p10 1295.274 ms, p90 1302.183 ms over 6 samples
+decode-control-2.log: decode: median 1296.141 ms, p10 1295.305 ms, p90 1301.328 ms over 6 samples
+decode-control-3.log: decode: median 1298.836 ms, p10 1295.394 ms, p90 1302.638 ms over 6 samples
+
+## id chain (identical on all six 64-step runs; first 19 = W6-TAIL3 recorded prefix)
+decode ids (65): 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198

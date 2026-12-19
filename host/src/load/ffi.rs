@@ -1548,18 +1548,21 @@ pub fn q8_scale_bytes() -> usize {
 }
 
 /// The f16 block-scale switch, read the way `dense_int8.scalesF16Enabled` reads
-/// it: absent, empty or `0` is off, anything else is on.
+/// it: **absent is ON** since W13-STACK (2026-12-19, the B-RN default); `0`,
+/// `off` or `false` turns it off (the f32 layout).
 pub fn q8_scales_f16() -> bool {
-    matches!(
-        std::env::var("INFERNO_Q8_SCALES_F16"),
-        Ok(value) if !value.is_empty() && value != "0"
-    )
+    match std::env::var("INFERNO_Q8_SCALES_F16") {
+        Err(_) => true,
+        Ok(value) => !(value == "0" || value == "off" || value == "false"),
+    }
 }
 
 /// The scale region's bytes for the f32 scales the core's quantiser returns:
 /// their little-endian f32 words in the shipped layout, or their little-endian
-/// **f16** halves under the arm - the same `@floatCast` rounding the core
-/// narrows with (`dense_int8.narrowScales`).
+/// **f16** halves under the arm. Under the arm the core's quantiser already
+/// returns exact f16 values (`dense_int8.f16BlockScale`), so this conversion is
+/// the lossless 2-byte encoding; `f32_to_f16_bits` is the same round-to-nearest-
+/// even the f32 layout's narrowing uses and catches any drift from it.
 ///
 pub fn q8_scale_region(scales: &[f32]) -> Vec<u8> {
     if q8_scales_f16() {

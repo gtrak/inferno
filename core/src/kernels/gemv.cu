@@ -865,6 +865,18 @@ gemv_nvfp4_f32_split_grouped(const GemvF32Group *__restrict__ groups,
     extern __shared__ __align__(16) float stage[];
 
     const GemvF32Group group = groups[static_cast<int>(blockIdx.y)];
+    if (group.x == nullptr) {
+        // **A miss record (`moe_route_resolve`'s inert row).** The A2 no-sync
+        // route path has already launched this kernel before the host can see
+        // the miss, so the row must be written without dereferencing an
+        // unresolved address: zero the destination row and return. Idempotent
+        // across the grid's blocks.
+        for (int row = static_cast<int>(threadIdx.x); row < n;
+             row += static_cast<int>(blockDim.x)) {
+            group.y[row] = 0.0f;
+        }
+        return;
+    }
     stage_nvfp4_activation(group.x, stage, k);
     __syncthreads();
 
@@ -1006,6 +1018,16 @@ gemv_nvfp4_f32_split_grouped_gate_up(
     extern __shared__ __align__(16) float stage[];
 
     const GemvF32GroupPair group = groups[static_cast<int>(blockIdx.y)];
+    if (group.x == nullptr) {
+        // A miss record (`moe_route_resolve`'s inert row): write the zero
+        // activation row rather than stage an unresolved address. See
+        // `gemv_nvfp4_f32_split_grouped`.
+        for (int row = static_cast<int>(threadIdx.x); row < n;
+             row += static_cast<int>(blockDim.x)) {
+            group.y[row] = 0.0f;
+        }
+        return;
+    }
     stage_nvfp4_activation(group.x, stage, k);
     __syncthreads();
 

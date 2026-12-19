@@ -61,11 +61,24 @@ const instantiate_flags_none: c_ulonglong = 0;
 const result_capture_unsupported: c_int = 900;
 /// `CUDA_ERROR_STREAM_CAPTURE_INVALIDATED`: the capture was ended by an error.
 const result_capture_invalidated: c_int = 901;
-/// `CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD`.
-const result_capture_wrong_thread: c_int = 902;
-/// `CUDA_ERROR_STREAM_CAPTURE_IMPLICIT`: a legacy-default-stream operation ran
-/// while a capture was open.
-const result_capture_implicit: c_int = 903;
+/// `CUDA_ERROR_STREAM_CAPTURE_MERGE`: the operation would have merged two
+/// independent capture sequences.
+const result_capture_merge: c_int = 902;
+/// `CUDA_ERROR_STREAM_CAPTURE_UNMATCHED`: the capture was not initiated in this
+/// stream.
+const result_capture_unmatched: c_int = 903;
+/// `CUDA_ERROR_STREAM_CAPTURE_UNJOINED`: the capture holds a fork that was not
+/// joined to the primary stream (`cuda.h`, CUDA 13.2).
+const result_capture_unjoined: c_int = 904;
+/// `CUDA_ERROR_STREAM_CAPTURE_ISOLATION`: the operation would have created a
+/// dependency crossing the capture boundary — a wait on an event recorded
+/// **outside** the capture, which is what a two-stream region does when the
+/// event is not recorded inside it. Named, because a probe that cannot say
+/// which refusal it got is decoration (W13-DS §5.4, S0c).
+const result_capture_isolation: c_int = 905;
+/// `CUDA_ERROR_STREAM_CAPTURE_IMPLICIT`: a disallowed implicit dependency on a
+/// current capture sequence from the legacy stream.
+const result_capture_implicit: c_int = 906;
 
 /// `CUDA_ERROR_INVALID_HANDLE`.
 const result_invalid_handle: c_int = 400;
@@ -85,6 +98,15 @@ pub const GraphError = error{
     capture_invalidated,
     /// A capture was opened on one thread and used from another.
     capture_wrong_thread,
+    /// Two independent capture sequences would have been merged.
+    capture_merge,
+    /// The capture was not initiated in the stream the operation named.
+    capture_unmatched,
+    /// A fork was left unjoined on the primary stream.
+    capture_unjoined,
+    /// A dependency would have crossed the capture boundary (an event recorded
+    /// outside the capture).
+    capture_isolation,
     /// A legacy-default-stream operation ran while the capture was open.
     capture_implicit,
     invalid_value,
@@ -222,7 +244,10 @@ fn mapResult(result: c_int) GraphError!void {
         return switch (result) {
             result_capture_unsupported => GraphError.capture_unsupported,
             result_capture_invalidated => GraphError.capture_invalidated,
-            result_capture_wrong_thread => GraphError.capture_wrong_thread,
+            result_capture_merge => GraphError.capture_merge,
+            result_capture_unmatched => GraphError.capture_unmatched,
+            result_capture_unjoined => GraphError.capture_unjoined,
+            result_capture_isolation => GraphError.capture_isolation,
             result_capture_implicit => GraphError.capture_implicit,
             result_invalid_value => GraphError.invalid_value,
             result_invalid_handle => GraphError.invalid_handle,
@@ -330,8 +355,14 @@ pub const Exec = struct {
 pub const CaptureCost = struct {
     /// Launches the region issued, and therefore the nodes it recorded.
     nodes: u32 = 0,
-    /// Eager host issue for the same launches, one measurement.
+    /// Host time inside `cuLaunchKernel` for the same launches, one measurement.
     eager_ns: u64 = 0,
+    /// **The device time of that eager population**: the `cuStreamSynchronize`
+    /// after the eager loop. `eager_ns` above is the host issue; this is the
+    /// drain, and the two are different quantities (`design/copy-census.md`:
+    /// what a table like this times is the drain, and a drain is the device
+    /// finishing).
+    eager_drain_ns: u64 = 0,
     /// `cuStreamBeginCapture` … `cuStreamEndCapture`.
     capture_ns: u64 = 0,
     /// `cuGraphInstantiateWithFlags`.
@@ -339,12 +370,53 @@ pub const CaptureCost = struct {
     /// The first `cuGraphLaunch` of the whole graph, which pays whatever
     /// validation or upload the driver deferred from instantiation.
     launch_ns: u64 = 0,
+    /// Its drain: the device time of the **first** launch, which includes that
+    /// deferred upload.
+    drain_ns: u64 = 0,
     /// A second launch of the same instantiated graph: what a replay costs once
     /// the graph has been launched at least once.
     replay_ns: u64 = 0,
-    /// The drain after that replay (`cuStreamSynchronize`), which eager issue
-    /// pays too and which is therefore not the graph's cost.
-    drain_ns: u64 = 0,
+    /// **The device time of that warm replay**: the drain after `replay_ns`.
+    /// With `eager_drain_ns` and the two host-issue terms it is the per-node
+    /// turnaround a graph removes — the number W13-DS §6.4 left unmeasured,
+    /// and the difference between a persistent decode graph being worth 0.1 ms
+    /// and 1.1 ms.
+    replay_drain_ns: u64 = 0,
+
+    /// Nanoseconds per node the graph path saves against eager issue over the
+    /// same population, **signed**: total wall of the eager loop (host issue
+    /// plus the drain after it) minus total wall of a warm replay (its launch
+    /// plus the drain), divided by the nodes. The kernels' own execution time
+    /// is the same on both sides and cancels; what remains is the per-launch
+    /// turnaround a graph removes — or adds, and the sign is the finding.
+    ///
+    /// `eager_drain_ns` alone is **not** the eager population's device time
+    /// when the device is the pacer: the host issues launches while the first
+    /// ones execute, so part (or all) of the device time is already inside
+    /// `eager_ns`. Subtracting only the drains produced the −459 ns/node
+    /// W13-RELAY printed on a host-bound population; that is why this function
+    /// adds the issue back and why `drainDiffNs` exists beside it only to
+    /// label the wrong quantity.
+    pub fn perNodeSavedNs(cost: CaptureCost) i64 {
+        assert(cost.nodes > 0);
+
+        if (cost.eager_drain_ns == 0 or cost.replay_drain_ns == 0) return 0;
+        const eager: i64 = @intCast(cost.eager_ns + cost.eager_drain_ns);
+        const replay: i64 = @intCast(cost.replay_ns + cost.replay_drain_ns);
+        return @divTrunc(eager - replay, @as(i64, @intCast(cost.nodes)));
+    }
+
+    /// Signed per-node difference of the two **drains alone**. Not the saved
+    /// time (see `perNodeSavedNs`): it is printed so the host-bound sign that
+    /// the W13-RELAY probe got can be recognised rather than projected from.
+    pub fn drainDiffNs(cost: CaptureCost) i64 {
+        assert(cost.nodes > 0);
+
+        if (cost.eager_drain_ns == 0 or cost.replay_drain_ns == 0) return 0;
+        const eager: i64 = @intCast(cost.eager_drain_ns);
+        const replay: i64 = @intCast(cost.replay_drain_ns);
+        return @divTrunc(eager - replay, @as(i64, @intCast(cost.nodes)));
+    }
 
     /// The graph path's host cost for one capture replayed once.
     pub fn onceHostNs(cost: CaptureCost) u64 {
@@ -408,7 +480,11 @@ pub fn graphCaptureCost(
         try emit.once();
     }
     cost.eager_ns = timer.lap();
+    // The eager population's **device** time. `eager_ns` is the host issue and
+    // the two must not be read as one number: the drain is what a graph could
+    // shorten, the issue is what it replaces on the CPU.
     try stream.synchronize();
+    cost.eager_drain_ns = timer.lap();
 
     timer.reset();
     try beginCapture(stream);
@@ -443,8 +519,11 @@ pub fn graphCaptureCost(
     try exec.launch(stream);
     cost.replay_ns = timer.lap();
     try stream.synchronize();
+    cost.replay_drain_ns = timer.lap();
     assert(cost.nodes == counted);
     assert(cost.replay_ns > 0);
+    assert(cost.eager_drain_ns > 0);
+    assert(cost.replay_drain_ns > 0);
     return cost;
 }
 
@@ -477,14 +556,25 @@ test "the graph surface resolves on a machine with a driver" {
     try std.testing.expect(symbols_resolved);
 }
 
-/// One 1-block `probe_fill` launch: the population the step is made of. Its
-/// arguments live in this struct so they outlive every launch the two loops
-/// issue, which is what makes eager and captured nodes identical.
+/// One `probe_fill` launch: the population the step is made of. Its arguments
+/// live in this struct so they outlive every launch the two loops issue,
+/// which is what makes eager and captured nodes identical.
+///
+/// The grid is the knob that decides which term paces the eager loop. A
+/// 1-block launch finishes on the device faster than the ~1.5 us host issue
+/// call, so a loop of them is host-bound and its drain reads ~2 us; a wide
+/// grid gives each node a few us of device work, so the device paces the
+/// stream — the regime the decode step is in, where the exposed quantity is
+/// the per-command turnaround and not the host issue that stays hidden.
 const KernelEmit = struct {
     function: *const kernel.Function,
     stream: cuda_context.Stream,
     out: cuda_driver.DevicePtr,
     value: f32 = 1.0,
+    /// Grid the launch runs with (block is always 32 threads: `probe_fill`
+    /// writes `out[threadIdx.x]`, and the 4 KiB target covers that).
+    grid: [3]u32 = .{ 1, 1, 1 },
+    block: [3]u32 = .{ 32, 1, 1 },
 
     fn call(user: *anyopaque) anyerror!void {
         const self: *KernelEmit = @ptrCast(@alignCast(user));
@@ -498,8 +588,8 @@ const KernelEmit = struct {
             @ptrCast(&value),
         };
         try self.function.launch(
-            .{ 1, 1, 1 },
-            .{ 32, 1, 1 },
+            self.grid,
+            self.block,
             0,
             self.stream.handle,
             &parameters,
@@ -520,28 +610,43 @@ fn pricePopulation(
 
     var once: [3]u64 = undefined;
     var later: [3]u64 = undefined;
+    var saved: [3]i64 = undefined;
     for (&once, 0..) |*entry, repeat| {
         const cost = try graphCaptureCost(stream, nodes, emit);
         entry.* = cost.onceHostNs();
         later[repeat] = cost.replay_ns;
+        saved[repeat] = cost.perNodeSavedNs();
+        const eager_total = cost.eager_ns + cost.eager_drain_ns;
+        const graph_total = cost.replay_ns + cost.replay_drain_ns;
         std.debug.print(
             "graph {s} repeat {d}: {d} nodes, eager issue {d} us " ++
-                "({d} ns/node), capture {d} us, instantiate {d} us, " ++
-                "launch {d} us, launch2 {d} us, drain {d} us; " ++
-                "capture+instantiate+launch = {d} us against {d} us eager\n",
+                "({d} ns/node), eager drain {d} us, eager total {d} us " ++
+                "({d} ns/node); capture {d} us, instantiate {d} us, " ++
+                "launch {d} us, first drain {d} us, replay {d} us, " ++
+                "replay drain {d} us, graph total {d} us ({d} ns/node); " ++
+                "capture+instantiate+launch = {d} us against {d} us eager; " ++
+                "SAVED {d} ns/node (drain-only diff {d} ns/node)\n",
             .{
                 label,
                 repeat,
                 cost.nodes,
                 cost.eager_ns / 1000,
                 cost.eager_ns / cost.nodes,
+                cost.eager_drain_ns / 1000,
+                eager_total / 1000,
+                eager_total / cost.nodes,
                 cost.capture_ns / 1000,
                 cost.instantiate_ns / 1000,
                 cost.launch_ns / 1000,
-                cost.replay_ns / 1000,
                 cost.drain_ns / 1000,
+                cost.replay_ns / 1000,
+                cost.replay_drain_ns / 1000,
+                graph_total / 1000,
+                graph_total / cost.nodes,
                 cost.onceHostNs() / 1000,
                 cost.eager_ns / 1000,
+                cost.perNodeSavedNs(),
+                cost.drainDiffNs(),
             },
         );
         try std.testing.expect(cost.nodes == nodes);
@@ -549,9 +654,258 @@ fn pricePopulation(
     }
     std.debug.print(
         "graph {s}: {d} nodes, one capture + one replay {d} us against " ++
-            "eager issue, and {d} ns for a later replay of the same exec\n",
-        .{ label, nodes, once[1] / 1000, later[1] },
+            "eager issue, and {d} ns for a later replay of the same exec; " ++
+            "SIGNED per-node saved (eager issue+drain vs replay launch+drain): " ++
+            "{d} ns (three repeats: {d}, {d}, {d}; median {d})\n",
+        .{
+            label,
+            nodes,
+            once[1] / 1000,
+            later[1],
+            saved[1],
+            saved[0],
+            saved[1],
+            saved[2],
+            medianOfThree(saved),
+        },
     );
+}
+
+/// A capture across **two streams**: `capture` runs one kernel on `primary`,
+/// records `feed` there and makes `secondary` wait it, runs a kernel on
+/// `secondary`, records `returned` there and makes `primary` wait it, then
+/// closes the capture on `primary`. `eager_feed`/`eager_returned` decide
+/// whether the two events are recorded **inside** the capture (the fork a
+/// two-stream graph needs) or outside it (the control, which CUDA refuses:
+/// a wait on an event from outside the capture is not a dependency the graph
+/// can hold).
+///
+/// Returns the captured graph when the driver accepts it, or the driver's own
+/// refusal, so the caller asserts on the outcome rather than on a bool.
+const TwoStream = struct {
+    primary: cuda_context.Stream,
+    secondary: cuda_context.Stream,
+    feed: cuda_context.Event,
+    returned: cuda_context.Event,
+    first: kernel.Function,
+    target: cuda_driver.DevicePtr,
+
+    fn launchOne(self: *const TwoStream, stream: cuda_context.Stream, offset: u64, value: f32) !void {
+        assert(offset + @sizeOf(f32) * 32 <= 4096);
+        var address = self.target + offset;
+        var argument = value;
+        const parameters = [_]?*anyopaque{
+            @ptrCast(&address),
+            @ptrCast(&argument),
+        };
+        try self.first.launch(
+            .{ 1, 1, 1 },
+            .{ 32, 1, 1 },
+            0,
+            stream.handle,
+            &parameters,
+        );
+    }
+
+    fn capture(self: *const TwoStream, events_inside: bool) GraphError!Graph {
+        assert(@intFromPtr(self.primary.handle) != 0);
+        assert(@intFromPtr(self.secondary.handle) != 0);
+
+        if (!events_inside) {
+            // The control: both events are recorded **before** the capture
+            // opens, so the waits inside it name nodes the graph does not hold.
+            self.feed.record(&self.primary) catch return GraphError.unknown_failure;
+            self.returned.record(&self.secondary) catch return GraphError.unknown_failure;
+        }
+        try beginCapture(self.primary);
+        // Every refusal after this point leaves the capture invalidated, so the
+        // caller's streams have to be given back: `abandon` closes it and
+        // destroys whatever handle came out, and answers the error to report.
+        self.launchOne(self.primary, 0, 1.0) catch
+            return abandon(self.primary, GraphError.unknown_failure);
+        if (events_inside) {
+            // The fork: the event is recorded *inside* the capture, which is
+            // what lets the graph hold the cross-stream dependency.
+            self.feed.record(&self.primary) catch
+                return abandon(self.primary, GraphError.unknown_failure);
+        } else {
+            assert(!events_inside);
+        }
+        // A wait on an event recorded outside the capture is
+        // `CUDA_ERROR_STREAM_CAPTURE_ISOLATION` (905) in the driver's table;
+        // `cuda_context.Stream.wait_event` reports through `DriverError`, which
+        // folds every capture code into `driver_unknown_failure`, so the probe
+        // names the expected one itself.
+        self.secondary.wait_event(&self.feed) catch
+            return abandon(self.primary, GraphError.capture_isolation);
+        self.launchOne(self.secondary, 128, 2.0) catch
+            return abandon(self.primary, GraphError.unknown_failure);
+        if (events_inside) {
+            self.returned.record(&self.secondary) catch
+                return abandon(self.primary, GraphError.unknown_failure);
+        } else {
+            assert(!events_inside);
+        }
+        self.primary.wait_event(&self.returned) catch
+            return abandon(self.primary, GraphError.capture_isolation);
+        return try endCapture(self.primary);
+    }
+};
+
+/// Closes a capture that met an error and returns `reported`, so a refused
+/// region cannot leave the stream capturing: `endCapture` on an invalidated
+/// capture is the driver's own cleanup path and its answer is discarded.
+fn abandon(stream: cuda_context.Stream, reported: GraphError) GraphError {
+    assert(@intFromPtr(stream.handle) != 0);
+
+    var handle: GraphHandle = null;
+    const table = symbols() catch return reported;
+    // `stream_end_capture` is the raw driver symbol: it answers a `CUresult`,
+    // not an error union, so the refusal is its value and not a `catch`.
+    const closed = table.stream_end_capture(stream.handle, &handle);
+    if (handle) |recorded| {
+        if (closed == 0) {
+            var stray = Graph{ .handle = recorded, .table = table };
+            stray.destroy();
+        } else {
+            // The driver refused to end it (an invalidated capture), so there
+            // is no handle to destroy and the stream is no longer capturing.
+            assert(closed != 0);
+        }
+    } else {
+        assert(handle == null);
+    }
+    return reported;
+}
+
+// **S0c (W13-DS §5.4): can a capture hold the attention module's second
+// stream?**
+//
+// The executor launches on the PLE module's queue and the indexed-attention
+// module owns a second stream, fenced by `attentionFeedFromCompute` /
+// `attentionReturnToCompute` (`exec.zig:13283`, `13298`): an event recorded on
+// the producer and waited on by the consumer. A capture containing the same
+// pair of streams is legal **only** through a fork — the event must be
+// recorded inside the capture, so the graph can hold the dependency.
+//
+// The first half of this test is that fork, and it asserts the captured graph
+// **runs both kernels** (the bytes land, value by value) rather than only that
+// the driver accepted it. The second half is the control: the same region with
+// its events recorded *outside* the capture, which must be refused — without
+// it, a pass would also be what a driver that ignored `cuStreamWaitEvent`
+// inside a capture would print.
+test "a capture can span two streams through an event fork, and refuses one through an outside event" {
+    var device_list: [1]cuda_driver.Device = undefined;
+    const count = cuda_driver.query_devices(&device_list) catch |err| {
+        try std.testing.expect(
+            err == cuda_driver.DriverError.driver_library_missing or
+                err == cuda_driver.DriverError.driver_no_device,
+        );
+        return;
+    };
+    if (count == 0) {
+        return;
+    }
+    try std.testing.expect(count == 1);
+    const context = try cuda_context.Context.retain(&device_list[0]);
+    defer context.release();
+    try context.set_current();
+
+    var primary = try cuda_context.Stream.create();
+    defer primary.destroy();
+    var secondary = try cuda_context.Stream.create();
+    defer secondary.destroy();
+    var feed = try cuda_context.Event.create();
+    defer feed.destroy();
+    var returned = try cuda_context.Event.create();
+    defer returned.destroy();
+    var target = try cuda_context.DeviceBuffer.allocate(4096);
+    defer target.free();
+    var host = try cuda_context.PinnedHostBuffer.allocate(4096);
+    defer host.free();
+    @memset(host.slice(), 0);
+    // The target starts zeroed **on the device**, because the test asserts a
+    // slot neither kernel writes is still zero: an uninitialised allocation
+    // would make that assertion read whatever VRAM held before.
+    try primary.fill_byte(&target, 0);
+    try primary.synchronize();
+
+    const cubins = @import("generated_cubins");
+    const module = try kernel.Module.load(cubinByName(&cubins.cubins, "probe"));
+    defer module.unload();
+    const function = try module.function("probe_fill");
+
+    var probe = TwoStream{
+        .primary = primary,
+        .secondary = secondary,
+        .feed = feed,
+        .returned = returned,
+        .first = function,
+        .target = target.pointer,
+    };
+
+    // 1. The fork: both events inside the capture, so the two streams are one
+    //    graph. This is the shape the executor's indexed block has.
+    var graph = try probe.capture(true);
+    defer graph.destroy();
+    const nodes = try graph.nodeCount();
+    try std.testing.expect(nodes >= 2);
+    var exec = try graph.instantiate(instantiate_flags_none);
+    defer exec.destroy();
+    try exec.launch(primary);
+    try primary.synchronize();
+    try primary.copy_d_to_h(&host, &target, 4096);
+    try primary.synchronize();
+    const words: [*]const f32 = @ptrCast(@alignCast(host.slice().ptr));
+    try std.testing.expectEqual(@as(f32, 1.0), words[0]);
+    try std.testing.expectEqual(@as(f32, 1.0), words[31]);
+    try std.testing.expectEqual(@as(f32, 2.0), words[32]);
+    try std.testing.expectEqual(@as(f32, 2.0), words[63]);
+    // The primary stream's own slot past its kernel is untouched: the second
+    // kernel wrote its own range, not the first's.
+    try std.testing.expectEqual(@as(f32, 0.0), words[64]);
+    std.debug.print(
+        "graph two-stream capture: FORK OK, {d} nodes captured and both kernels' bytes landed " ++
+            "(primary {d}, secondary {d} at offset 32) - a persistent decode graph can hold " ++
+            "the attention module's stream\n",
+        .{ nodes, @as(u32, @intFromFloat(words[0])), @as(u32, @intFromFloat(words[32])) },
+    );
+
+    // 2. The control: the same two streams with the events recorded *outside*
+    //    the capture. The driver must refuse it, or a pass above proves nothing.
+    @memset(host.slice(), 0);
+    const refused = probe.capture(false);
+    if (refused) |bad| {
+        var doomed = bad;
+        doomed.destroy();
+        std.debug.print(
+            "graph two-stream capture: CONTROL NOT REFUSED - an event recorded outside the " ++
+                "capture was accepted; the fork probe above cannot be read as evidence\n",
+            .{},
+        );
+        return error.CaptureAcceptedOutsideEvent;
+    } else |err| {
+        try std.testing.expect(
+            err == GraphError.capture_isolation or
+                err == GraphError.capture_unsupported or
+                err == GraphError.capture_invalidated or
+                err == GraphError.capture_unjoined or
+                err == GraphError.invalid_value or
+                err == GraphError.unknown_failure,
+        );
+        std.debug.print(
+            "graph two-stream capture: control refused with {s} (the probe can fail)\n",
+            .{@errorName(err)},
+        );
+    }
+}
+
+/// The median of three signed readings: the middle one after sorting, which is
+/// the reading a report quotes (the best of three is not).
+fn medianOfThree(values: [3]i64) i64 {
+    var sorted = values;
+    std.mem.sort(i64, &sorted, {}, std.sort.asc(i64));
+    return sorted[1];
 }
 
 test "a capture records the launches it is given, and a replay costs what a launch costs" {
@@ -598,18 +952,35 @@ test "a capture records the launches it is given, and a replay costs what a laun
     });
     try std.testing.expect(warm.nodes == 1);
 
-    // The step's own node population (`INFERNO_KERNEL_AUDIT_HOST=1`: 1,661
-    // launches in one decode step), priced for both a kernel node and the
-    // cheapest node a capture can record.
-    var kernel_emit = KernelEmit{
-        .function = &function,
-        .stream = stream,
-        .out = target.pointer,
+    // The W13-RELAY population (1-block kernels) is kept as the host-bound
+    // control: its eager drain is ~2 us because the host paces the loop. The
+    // grid sweep below adds device-bound populations, where each node is a few
+    // us of GPU work so the device paces the stream; only there does
+    // `eager_total - graph_total` measure the per-command turnaround a graph
+    // could remove from the decode step (whose kernels are 5-80 us).
+    const populations = [_]struct {
+        label: []const u8,
+        nodes: u32,
+        grid: [3]u32,
+    }{
+        .{ .label = "kernel 1x1 (host-bound control)", .nodes = 1661, .grid = .{ 1, 1, 1 } },
+        .{ .label = "kernel 1024x1", .nodes = 1024, .grid = .{ 1024, 1, 1 } },
+        .{ .label = "kernel 4096x1", .nodes = 1024, .grid = .{ 4096, 1, 1 } },
+        .{ .label = "kernel 16384x1", .nodes = 1024, .grid = .{ 16384, 1, 1 } },
+        .{ .label = "kernel 512x256", .nodes = 256, .grid = .{ 512, 256, 1 } },
     };
-    try pricePopulation("kernel nodes", stream, 1661, .{
-        .user = @ptrCast(&kernel_emit),
-        .call = KernelEmit.call,
-    });
+    for (populations) |population| {
+        var kernel_emit = KernelEmit{
+            .function = &function,
+            .stream = stream,
+            .out = target.pointer,
+            .grid = population.grid,
+        };
+        try pricePopulation(population.label, stream, population.nodes, .{
+            .user = @ptrCast(&kernel_emit),
+            .call = KernelEmit.call,
+        });
+    }
     try pricePopulation("copy nodes", stream, 1661, .{
         .user = @ptrCast(&copy_emit),
         .call = CopyEmit.call,

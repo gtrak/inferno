@@ -322,6 +322,255 @@ pub fn hostGapRequested() error{HostGapInvalid}!bool {
     return true;
 }
 
+/// `INFERNO_MOE_SPAN`: the device span of each layer's MoE block (the shared
+/// expert's first launch through the combine), measured with **one event pair
+/// at the block boundary and no per-launch bracket inside it**.
+///
+/// Why a separate instrument: the family table (`kernel_family.Table`) brackets
+/// every launch with an event pair to attribute device time to families and to
+/// read the inter-launch gaps (`INFERNO_LAYER_GAPS`). Those event records are
+/// themselves stream commands, and when the host is close to the device they
+/// can open the very seams they measure: W13-GAP's 0.85 ms of "MoE-internal"
+/// seams was bounded as mostly the bracket's own cost. This instrument answers
+/// that without the per-launch events: it records a start event right before
+/// `loadedSharedExpert`'s first launch and an end event after `combineLoaded`'s
+/// launch, reads them once at the end of one recorded forward, and prints the
+/// sum over the layers the rank walked. The block span is compared against the
+/// same block's kernel time from a family run (less that bracket's span share,
+/// which `tools/bench/event_bracket.cu` prices); the difference is the true
+/// MoE-internal stream time.
+///
+/// Off by default: the environment variable is read once per forward and with
+/// it unset no event is created or recorded and nothing is printed. Only one
+/// forward per process is recorded (`INFERNO_LAYER_COST_SKIP` single-token
+/// forwards are passed first), so the arm's other forwards keep their
+/// uninstrumented wall.
+pub const MoeSpan = struct {
+    enabled: bool = false,
+    recording: bool = false,
+    ready: bool = false,
+    printed: bool = false,
+    skip_forwards: u32 = 0,
+    forwards_seen: u32 = 0,
+    rank: u32 = 0,
+    /// Layers whose block completed and was read back.
+    layers: u32 = 0,
+    span_ns: u64 = 0,
+    min_ns: u64 = std.math.maxInt(u64),
+    max_ns: u64 = 0,
+    /// The layer whose block is open: its shared-expert launch has been
+    /// bracketed and its combine has not. One at a time, because a rank walks
+    /// its layers sequentially.
+    open_row: u16 = fixtures.layers_max,
+    pairs: [fixtures.layers_max]Pair = [_]Pair{.{}} ** fixtures.layers_max,
+
+    const Pair = struct {
+        start: ?cuda_context.Event = null,
+        end: ?cuda_context.Event = null,
+        live: bool = false,
+    };
+
+    /// Starts a forward: reads the switch once, counts single-token forwards,
+    /// and decides whether this is the one recorded. Off or prefill forwards
+    /// create and record no event.
+    pub fn beginForward(self: *MoeSpan, requested: bool, rank: u32, tokens: u32) void {
+        assert(!self.recording);
+        assert(self.open_row == fixtures.layers_max);
+        self.enabled = requested and tokens == 1;
+        self.rank = rank;
+        if (!self.enabled or self.ready) return;
+        self.forwards_seen +%= 1;
+        if (self.skip_forwards == 0) self.skip_forwards = moeSpanSkipRequest();
+        if (self.skip_forwards > 0 and self.forwards_seen <= self.skip_forwards) return;
+        self.recording = true;
+        self.layers = 0;
+        self.span_ns = 0;
+        self.min_ns = std.math.maxInt(u64);
+        self.max_ns = 0;
+        self.open_row = fixtures.layers_max;
+        for (&self.pairs) |*pair| {
+            assert(!pair.live);
+            assert(pair.start == null and pair.end == null);
+        }
+    }
+
+    /// Records the start event before a layer's first MoE-block launch. Called
+    /// from `loadedSharedExpert`, so it covers the device-route and eager paths
+    /// at the same seam.
+    pub fn beginBlock(self: *MoeSpan, stream: cuda_context.Stream, layer: u32, tokens: u32) void {
+        if (!self.recording or tokens != 1) return;
+        assert(layer < fixtures.layers_max);
+        if (self.open_row != fixtures.layers_max) {
+            // A block that was opened and not closed before another begins
+            // (a path that runs a shared expert without the loaded combine):
+            // drop this forward's table rather than keep a span that cannot be
+            // read. This is a named stop, not a silent re-open.
+            self.abandon();
+            return;
+        }
+
+        const pair = &self.pairs[layer];
+        if (!pair.live) {
+            pair.start = cuda_context.Event.create() catch {
+                self.abandon();
+                return;
+            };
+            pair.end = cuda_context.Event.create() catch {
+                self.abandon();
+                return;
+            };
+            pair.live = true;
+        }
+        pair.start.?.record(&stream) catch {
+            self.abandon();
+            return;
+        };
+        self.open_row = @intCast(layer);
+    }
+
+    /// Records the end event after the block's combine launch.
+    pub fn endBlock(self: *MoeSpan, stream: cuda_context.Stream, layer: u32, tokens: u32) void {
+        if (!self.recording or tokens != 1) return;
+        if (self.open_row == fixtures.layers_max) return;
+        if (self.open_row != layer) {
+            self.abandon();
+            return;
+        }
+        const pair = &self.pairs[layer];
+        assert(pair.live and pair.start != null and pair.end != null);
+        pair.end.?.record(&stream) catch {
+            self.abandon();
+            return;
+        };
+        self.open_row = fixtures.layers_max;
+    }
+
+    /// Reads the recorded forward's spans. Each end event is waited out so its
+    /// start/end elapsed is available; every pair is on the one compute stream,
+    /// so a layer's end cannot precede its start.
+    pub fn endForward(self: *MoeSpan) void {
+        if (!self.recording) return;
+        self.recording = false;
+        if (self.open_row != fixtures.layers_max) {
+            // A block that was opened and never closed: the table is dropped
+            // rather than read short, because a missing block is not a zero.
+            self.abandon();
+            return;
+        }
+        for (&self.pairs) |*pair| {
+            if (!pair.live) continue;
+            const start = pair.start orelse continue;
+            const end = pair.end orelse continue;
+            end.synchronize() catch continue;
+            const ns = cuda_context.Event.elapsed_nanoseconds(&start, &end) catch continue;
+            self.layers += 1;
+            self.span_ns += ns;
+            self.min_ns = @min(self.min_ns, ns);
+            self.max_ns = @max(self.max_ns, ns);
+        }
+        self.destroyPairs();
+        self.ready = true;
+        if (self.layers == 0) {
+            // Nothing was bracketed (e.g. a fixture forward): there is no line
+            // to print, and the process stops trying to record.
+            self.printed = true;
+        }
+    }
+
+    /// Drops a forward before it was read, on the error path.
+    pub fn abandonForward(self: *MoeSpan) void {
+        if (!self.recording) return;
+        self.abandon();
+    }
+
+    fn abandon(self: *MoeSpan) void {
+        assert(self.recording);
+        self.recording = false;
+        self.open_row = fixtures.layers_max;
+        self.destroyPairs();
+        self.ready = true;
+        self.printed = true;
+        std.debug.print(
+            "moe span rank={d} abandoned: event record failed\n",
+            .{self.rank},
+        );
+    }
+
+    fn destroyPairs(self: *MoeSpan) void {
+        for (&self.pairs) |*pair| {
+            if (pair.start) |start| start.destroy();
+            if (pair.end) |end| end.destroy();
+            pair.start = null;
+            pair.end = null;
+            pair.live = false;
+        }
+    }
+
+    /// Prints the rank's sum once. Read beside a family run: block span minus
+    /// clean kernel time is the true MoE-internal gap.
+    pub fn print(self: *MoeSpan) void {
+        if (!self.enabled or !self.ready or self.printed) return;
+        self.printed = true;
+        if (self.layers == 0) return;
+        state_module.printLineOnce(
+            "moe span rank={d} layers={d} total_ms={d:.4} mean_us={d:.2} " ++
+                "min_us={d:.2} max_us={d:.2} recorded_forward={d}\n",
+            .{
+                self.rank,
+                self.layers,
+                @as(f64, @floatFromInt(self.span_ns)) / 1e6,
+                @as(f64, @floatFromInt(self.span_ns)) /
+                    @as(f64, @floatFromInt(self.layers)) / 1000.0,
+                if (self.min_ns == std.math.maxInt(u64))
+                    0.0
+                else
+                    @as(f64, @floatFromInt(self.min_ns)) / 1000.0,
+                @as(f64, @floatFromInt(self.max_ns)) / 1000.0,
+                self.forwards_seen,
+            },
+        );
+    }
+};
+
+/// `INFERNO_MOE_SPAN`: whether the MoE block's boundary-only span is recorded.
+/// Unset, empty, `0` and `off` are off.
+pub fn moeSpanRequested() bool {
+    const text = std.posix.getenv("INFERNO_MOE_SPAN") orelse return false;
+    if (text.len == 0) return false;
+    if (std.mem.eql(u8, text, "0") or std.mem.eql(u8, text, "off")) return false;
+    return true;
+}
+
+/// `INFERNO_LAYER_COST_SKIP` as a forward count, the same variable the family
+/// table uses so one skip moves both instruments to the same steady forward.
+fn moeSpanSkipRequest() u32 {
+    const text = std.posix.getenv("INFERNO_LAYER_COST_SKIP") orelse return 0;
+    return std.fmt.parseInt(u32, text, 10) catch 0;
+}
+
+test "the moe span instrument is off unless asked, and never records a prefill" {
+    var span = MoeSpan{};
+    span.beginForward(false, 2, 1);
+    try std.testing.expect(!span.enabled);
+    try std.testing.expect(!span.recording);
+    span.endForward();
+    try std.testing.expect(!span.ready);
+    // Even with the switch on, a multi-token forward is not a decode step and
+    // is left alone (the same lambda shape in `moeSpanRequested` gates it at
+    // the caller; `beginForward` repeats the tokens test).
+    span.beginForward(true, 2, 2);
+    try std.testing.expect(!span.enabled);
+    try std.testing.expect(!span.recording);
+    span.endForward();
+    try std.testing.expect(!span.ready);
+    // A boundary event pair without a recorded forward is a no-op, not an
+    // event created and leaked.
+    const idle_stream = cuda_context.Stream{ .handle = undefined };
+    span.beginBlock(idle_stream, 0, 1);
+    span.endBlock(idle_stream, 0, 1);
+    try std.testing.expect(!span.pairs[0].live);
+}
+
 /// The most drafted ids one speculative round may carry, `k` (`INFERNO_MTP_K`),
 /// and with it the most rows a forward may have and still run the **decode
 /// form**: `k + 1` rows. **8 is the verified-window bound** (W9-ROWBOUND,
@@ -2231,6 +2480,16 @@ var head_band_row_pairs: [placement.rank_count][mtp_k_max + 1]HeadBandPair =
         .{ .value = 0.0, .index = 0 },
     } ** (mtp_k_max + 1)} ** placement.rank_count;
 
+/// The route-speculative step's per-rank miss flags, process-wide: each stage
+/// writes its own before the head's first barrier and every stage reads all
+/// four after it, so a miss on any stage reruns the token on all of them (the
+/// residual chain makes a miss on stage r wrong from r onward, and the hop's
+/// ring advances with the rerun as the next slice). Ordered by the same
+/// `Barrier` that orders `head_band_row_pairs` - the four rank threads live in
+/// one process.
+var route_spec_rank_miss: [placement.rank_count]u8 =
+    [_]u8{0} ** placement.rank_count;
+
 /// A layer split's stage boundary: the one place a rank talks to its
 /// neighbours.
 ///
@@ -2353,6 +2612,17 @@ pub fn stageIsLast(scope: state_module.Scope, layers: u32) bool {
     // one, and `range.last()` would name the first run's end instead.
     return scope.set.end() == layers;
 }
+
+/// The device route path's per-layer status record: the end-of-step read is
+/// one copy of the finiteness mask's page. The mask is the first 8 bytes; the
+/// layer records start at `route_status_offset_bytes` and each holds
+/// `1 + top_k` u32 words (`miss_flag`, then the resolved slot per router
+/// slot). The stride is 20 words so any `route_resolve_max_topk` (16) record
+/// fits and every record stays 16-byte aligned; 48 layers x 80 B + 64 B is
+/// 3,904 B against the page's 4,096 B.
+pub const route_status_offset_bytes: u64 = 64;
+pub const route_status_stride_bytes: u64 = 80;
+pub const route_status_stride_words: u32 = route_status_stride_bytes / 4;
 
 /// The contiguous expert range one rank owns, as the routed pair plan needs it.
 ///
@@ -2553,6 +2823,50 @@ pub const Model = struct {
     /// clears it after). Null on every other forward: a decode step, a prefill
     /// and the fixture path write no row points.
     row_capture: ?*snapshot_module.RowPoints = null,
+    /// **The route-speculative step's pre-token state capture** (W13-DS A2).
+    /// `loaded.openSequence` reserves one row of `snapshot.RowPoints` before
+    /// the prompt opens the expert tier and points this at it for the
+    /// sequence's life; null with the switch off and on every non-loaded path.
+    /// The copy covers exactly the state a token mutates and position cannot
+    /// rebuild: every owned GDN layer's conv ring and recurrent state, the PLE
+    /// conv ring and the host n-gram stream (`route_saved_id_stream`). The KV
+    /// and indexer rows are position-addressed and `state.length` is rolled
+    /// back, so the retry overwrites them.
+    route_points: ?*snapshot_module.RowPoints = null,
+    /// `INFERNO_ROUTE_SPECULATIVE`, read once at scratch allocation like the
+    /// route instruments. Off by default: the A2 step is the arm, A1 (one
+    /// sync per layer) is the shipped path.
+    route_speculative_enabled: bool = false,
+    /// This walk runs the no-sync device route path: set at the top of
+    /// `forward` when the step is armed, read by `moeRoutedDevice`, and false
+    /// for the retry so it runs the eager path.
+    route_spec_active: bool = false,
+    /// This forward ran a speculative attempt whose end-of-step status the
+    /// head phase must reconcile across ranks (layer split) or retry locally
+    /// (single rank).
+    route_spec_attempted: bool = false,
+    /// The last spec attempt selected an expert the tier does not hold; the
+    /// token is void and `retryRouteSpec` runs it again eagerly.
+    route_spec_miss: bool = false,
+    /// Bit per **local** layer that ran the no-sync device path this attempt,
+    /// so the end-of-step booking calls `resolved` only for them.
+    route_spec_mask: u64 = 0,
+    /// The token and the position a spec attempt ran with; the retry needs both
+    /// (position goes back into `state.length`).
+    route_spec_token: i64 = 0,
+    route_spec_past: u32 = 0,
+    /// The PLE n-gram stream as it stood when the attempt captured (host
+    /// state, restored with the conv ring).
+    route_saved_id_stream: ple.IdStream = undefined,
+    /// Per local layer, the `top_k` resolved slot numbers the end-of-step
+    /// status parse read; `bookRouteSpec` uses them once the step is known to
+    /// have no miss on any rank. Host scratch, sized for the widest route.
+    route_spec_slots: [placement.layer_count * moe.route_resolve_max_topk]u32 =
+        undefined,
+    /// The provider face the attempt resolved against, for the end-of-step
+    /// status parse and booking.
+    route_spec_route: ?RouteProvider = null,
+    route_spec_user: ?*anyopaque = null,
     /// The draft module's own scratch, on the rank that holds the module
     /// (`loaded.draft != null`); null everywhere else and with the switch off.
     draft_scratch: ?DraftScratch = null,
@@ -2605,6 +2919,9 @@ pub const Model = struct {
     /// a layer split's four ranks are four models in one process, and the
     /// launches of each thread are bound to its own.
     cost_family: kernel_family.Table = .{},
+    /// The MoE block's boundary-only device span (`INFERNO_MOE_SPAN`); see
+    /// `MoeSpan`. Off by default: no event is created or recorded.
+    moe_span: MoeSpan = .{},
     /// The rank this model walks, for the tables that print it. A replica
     /// deployment is rank 0 and leaves it at its default; `loaded.Model` sets
     /// it to its own rank, and a layer split's four models then print four.
@@ -3624,6 +3941,12 @@ pub const Model = struct {
         const route_dump = std.posix.getenv("INFERNO_ROUTE_DUMP");
         self.route_dump.enabled = route_dump != null and
             !std.mem.eql(u8, route_dump.?, "0");
+        // The no-sync device route step (W13-DS A2, `INFERNO_ROUTE_SPECULATIVE`):
+        // off by default, and its snapshot is reserved by the loaded sequence
+        // open (`loaded.openSequence`) before the tier sizes its pool.
+        const route_spec = std.posix.getenv("INFERNO_ROUTE_SPECULATIVE");
+        self.route_speculative_enabled = route_spec != null and
+            !std.mem.eql(u8, route_spec.?, "0");
         self.route_pairs = try self.allocator.alloc(
             u32,
             2 * tokens * self.config.num_experts_per_tok,
@@ -3764,8 +4087,41 @@ pub const Model = struct {
         // attribution; the rest keep an uninstrumented wall.
         self.cost_family.beginForward(try layerFamilyRequested(), self.rank);
         errdefer self.cost_family.abandonForward();
+        // The MoE block's boundary-only span (`INFERNO_MOE_SPAN`, off by
+        // default): one event pair a layer and no per-launch bracket inside
+        // the block, so the seams it reads are not the instrument's own.
+        self.moe_span.beginForward(moeSpanRequested(), self.rank, tokens);
+        errdefer self.moe_span.abandonForward();
         const past = self.state.length;
         assert(past + tokens <= self.config.max_position_embeddings);
+        // **A2: arm the no-sync route step.** A single-token step over a
+        // provider with the device route's shape captures its pre-token
+        // recurrent state first (stream-ordered ahead of the walk) so a miss
+        // found at the end of the walk can restore and rerun the token. The
+        // flags are per-forward; the retry clears `route_spec_active` so the
+        // rerun takes the A1/eager path.
+        self.route_spec_active = false;
+        self.route_spec_attempted = false;
+        self.route_spec_miss = false;
+        self.route_spec_mask = 0;
+        self.route_spec_route = null;
+        self.route_spec_user = null;
+        defer {
+            self.route_spec_active = false;
+            self.route_spec_attempted = false;
+            self.route_spec_miss = false;
+        }
+        if (self.routeSpecArmed(tokens)) {
+            const provider = self.expert_provider.?;
+            assert(provider.route != null);
+            self.route_spec_token = ids[0];
+            self.route_spec_past = past;
+            self.route_spec_route = provider.route.?;
+            self.route_spec_user = provider.user;
+            try self.captureRouteState();
+            self.route_spec_active = true;
+            self.route_spec_attempted = true;
+        }
 
         // The **final** slice's width, which is the width the head runs at: the
         // last slice is the only one holding the chunk's last rows, and the head
@@ -3790,6 +4146,19 @@ pub const Model = struct {
         }
         assert(done == tokens);
         assert(last_width >= 1 and last_width == tokens - (done - last_width));
+        // A single-rank deployment reaches its head directly: a speculative
+        // miss voids the token here, before any head work, and the rerun's
+        // output is what the head reads. A layer split reconciles the four
+        // ranks' flags at the head's own first rendezvous
+        // (`forwardHeadBandSplit`), because the rerun must run in lockstep on
+        // every stage and the hop ring moves with it.
+        if (self.route_spec_attempted and self.stage == null) {
+            if (self.route_spec_miss) {
+                try self.retryRouteSpec();
+            } else {
+                try self.bookRouteSpec();
+            }
+        }
         // The head reads the last stage's mixer output, so only that stage runs
         // it. A middle stage's `state.logits` is left as it was: the logits of
         // a layer split belong to the rank that owns `lm_head`, and a caller
@@ -3804,6 +4173,9 @@ pub const Model = struct {
             // joins (`forwardHeadBandSplit`).
             try self.forwardHeadBandStage(last_width);
         }
+        // A miss anywhere was reconciled (and cleared by the rerun) before the
+        // head read a byte of the step's output.
+        assert(!self.route_spec_miss);
 
         if (guards.enabled()) {
             try self.state.verifyGuards();
@@ -3814,6 +4186,7 @@ pub const Model = struct {
         self.timings.total_ns += forward_ns;
         kernel_audit.endStep(tokens, forward_ns);
         self.cost_family.endForward();
+        self.moe_span.endForward();
         if (self.route_audit.enabled and tokens == 1) {
             self.printRouteAudit();
         } else {
@@ -4476,12 +4849,37 @@ pub const Model = struct {
         assert(self.check_layers);
         assert(self.finite_mask.bytes >= @sizeOf(u64));
 
-        var mask: u64 = 0;
+        // **The end-of-step route status read.** A speculative step's resolver
+        // leaves one status record per local layer in the mask page's tail
+        // (`route_status_offset_bytes`), so this copy returns the finiteness
+        // word and every layer's record together: one copy and the same
+        // barrier, no second drain. Every other step reads the 8-byte word it
+        // always did.
+        const route: ?RouteProvider = if (self.route_spec_active)
+            self.route_spec_route
+        else
+            null;
+        var page: [
+            @intCast(route_status_offset_bytes +
+                placement.layer_count * route_status_stride_bytes)
+        ]u8 align(8) = undefined;
+        const bytes: usize = if (route) |r| blk: {
+            assert(r.layers <= placement.layer_count);
+            assert(route_status_offset_bytes +
+                @as(u64, r.layers) * route_status_stride_bytes <=
+                self.finite_mask.bytes);
+            assert(1 + self.config.num_experts_per_tok <=
+                route_status_stride_words);
+            break :blk @intCast(route_status_offset_bytes +
+                @as(u64, r.layers) * route_status_stride_bytes);
+        } else @sizeOf(u64);
         try self.state.downloadRawAt(
             &self.finite_mask,
-            std.mem.asBytes(&mask)[0..8],
+            page[0..bytes],
             .finite_mask_read,
         );
+        var mask: u64 = 0;
+        @memcpy(std.mem.asBytes(&mask), page[0..@sizeOf(u64)]);
         self.layer_finite = mask & self.scopeMask();
         if (self.firstNonFiniteLayer()) |layer| {
             std.debug.print(
@@ -4492,6 +4890,177 @@ pub const Model = struct {
         } else {
             assert(self.layer_finite == self.scopeMask());
         }
+        if (route) |r| {
+            // A speculative walk puts every layer of its scope through the
+            // device path (the terms are step-global): the mask must be the
+            // whole directory range, because a mixed step would let an eager
+            // layer's `prepare` evict a slot a speculative layer read before
+            // `bookRouteSpec` recorded its read markers.
+            assert(r.layers <= 64);
+            assert(self.route_spec_mask ==
+                (@as(u64, 1) << @intCast(r.layers)) - 1);
+            try self.readRouteSpecStatus(r, page[0..bytes]);
+        }
+    }
+
+    /// Reads every speculative layer's status record from the mask page and
+    /// stores the slots `bookRouteSpec` will book; sets `route_spec_miss` when
+    /// any layer recorded a miss.
+    ///
+    /// **Nothing is booked here.** A miss on any rank voids the token on every
+    /// rank (the residual chain makes a miss on stage r wrong from r onward),
+    /// so a rank that did not itself miss must not book the void attempt - its
+    /// eager rerun books the same layer again. Booking therefore waits for
+    /// `bookRouteSpec` at the agreement point.
+    fn readRouteSpecStatus(
+        self: *Model,
+        route: RouteProvider,
+        page: []const u8,
+    ) !void {
+        assert(route.layers > 0 and route.layers <= placement.layer_count);
+        const top_k: u32 = self.config.num_experts_per_tok;
+        assert(top_k > 0 and top_k <= moe.route_resolve_max_topk);
+        assert(1 + top_k <= route_status_stride_words);
+        assert(page.len >= @as(usize, @intCast(route_status_offset_bytes)) +
+            @as(usize, route.layers) * route_status_stride_bytes);
+        const words: [*]const u32 = @ptrCast(@alignCast(page.ptr));
+        const base: usize = @intCast(route_status_offset_bytes / @sizeOf(u32));
+        const stride: usize = route_status_stride_words;
+        var any_miss = false;
+        for (0..route.layers) |local| {
+            if (self.route_spec_mask & (@as(u64, 1) << @intCast(local)) == 0) continue;
+            const at = base + local * stride;
+            if (words[at] != 0) {
+                any_miss = true;
+                continue;
+            }
+            const stored = self.route_spec_slots[local * moe.route_resolve_max_topk ..][0..top_k];
+            @memcpy(stored, words[at + 1 ..][0..top_k]);
+        }
+        self.route_spec_miss = any_miss;
+    }
+
+    /// Books the speculative walk's layers from the slots `readRouteSpecStatus`
+    /// stored - after the step's streams have drained and, in a layer split,
+    /// after every rank agreed there was no miss. Calls `resolved` once per
+    /// layer in walk order, exactly as A1 did per layer.
+    fn bookRouteSpec(self: *Model) !void {
+        if (!self.route_spec_attempted) return;
+        if (self.route_spec_miss) return;
+        if (self.route_spec_mask == 0) return;
+        const route = self.route_spec_route orelse
+            return error.RouteSpecProviderMissing;
+        const user = self.route_spec_user orelse
+            return error.RouteSpecProviderMissing;
+        const top_k: u32 = self.config.num_experts_per_tok;
+        assert(top_k > 0 and top_k <= moe.route_resolve_max_topk);
+        for (0..route.layers) |local| {
+            if (self.route_spec_mask & (@as(u64, 1) << @intCast(local)) == 0) continue;
+            const slots = self.route_spec_slots[local * moe.route_resolve_max_topk ..][0..top_k];
+            try route.resolved(
+                user,
+                route.first_layer + @as(u32, @intCast(local)),
+                slots,
+            );
+        }
+    }
+
+    /// Whether this forward runs the A2 route-speculative step: the env
+    /// switch, a reserved pre-token snapshot, a single-token loaded step whose
+    /// provider is the device route's exact shape, and the guard walk that
+    /// reads the mask page the status records share (`check_layers`).
+    fn routeSpecArmed(self: *Model, tokens: u32) bool {
+        if (!self.route_speculative_enabled) return false;
+        if (self.route_points == null) return false;
+        if (!self.check_layers) return false;
+        if (tokens != 1) return false;
+        const provider = self.expert_provider orelse return false;
+        const top_k: u32 = self.config.num_experts_per_tok;
+        return self.routeTermsHold(tokens, provider, top_k);
+    }
+
+    /// Copies the pre-token recurrent state into `route_points` row 0, on the
+    /// compute stream ahead of the token's own kernels (no sync: stream order
+    /// is the ordering). Every owned GDN layer's conv ring and recurrent state,
+    /// the PLE conv ring and the host n-gram stream; the KV and indexer rows
+    /// are position-addressed and `State.length` is the whole of their rollback.
+    fn captureRouteState(self: *Model) !void {
+        const points = self.route_points orelse
+            return error.RouteSnapshotMissing;
+        assert(points.rows >= 1 and points.slot_count > 0);
+        const stream = &self.ple.stream;
+        for (points.slots[0..points.slot_count]) |slot| {
+            const cache = self.state.layers[slot.index].gdn orelse {
+                assert(false);
+                return error.SnapshotLayoutMismatch;
+            };
+            const conv = points.view(0, slot.conv, slot.conv_bytes);
+            try stream.copy_d_to_d(&conv, &cache.conv, cache.conv.bytes);
+            const rec = points.view(0, slot.recurrent, slot.recurrent_bytes);
+            try stream.copy_d_to_d(&rec, &cache.recurrent, cache.recurrent.bytes);
+        }
+        if (self.ple_open) {
+            const ring = points.pleConvOf(0) orelse
+                return error.SnapshotLayoutMismatch;
+            try stream.copy_d_to_d(
+                &ring,
+                &self.ple_block.buffers.conv_state,
+                self.ple_block.buffers.conv_state.bytes,
+            );
+            self.route_saved_id_stream = self.id_stream;
+        } else {
+            assert(!self.ple_open);
+        }
+    }
+
+    /// Restores the pre-token state the speculative attempt advanced and
+    /// re-runs its one token with the speculative path off, so the rerun is the
+    /// eager/A1 path every deployment already trusts.
+    ///
+    /// The restore copies queue on the compute stream before the rerun's
+    /// kernels, so stream order is the ordering and no extra barrier is paid.
+    /// `State.length` goes back to the attempt's position: the KV and indexer
+    /// rows at that position are overwritten by the rerun, which is the whole
+    /// of their rollback (position-addressed rows; the snapshot's own contract).
+    fn retryRouteSpec(self: *Model) !void {
+        // Every rank that armed the step reruns the token when the agreement
+        // says some rank missed, so `route_spec_miss` may be false here: this
+        // rank's own layers may all have hit while a peer's did not.
+        assert(self.route_spec_attempted);
+        const points = self.route_points orelse
+            return error.RouteSnapshotMissing;
+        assert(points.rows >= 1 and points.slot_count > 0);
+        const stream = &self.ple.stream;
+        for (points.slots[0..points.slot_count]) |slot| {
+            const cache = self.state.layers[slot.index].gdn orelse {
+                assert(false);
+                return error.SnapshotLayoutMismatch;
+            };
+            const conv = points.view(0, slot.conv, slot.conv_bytes);
+            try stream.copy_d_to_d(&cache.conv, &conv, cache.conv.bytes);
+            const rec = points.view(0, slot.recurrent, slot.recurrent_bytes);
+            try stream.copy_d_to_d(&cache.recurrent, &rec, cache.recurrent.bytes);
+        }
+        if (self.ple_open) {
+            const ring = points.pleConvOf(0) orelse
+                return error.SnapshotLayoutMismatch;
+            try stream.copy_d_to_d(
+                &self.ple_block.buffers.conv_state,
+                &ring,
+                self.ple_block.buffers.conv_state.bytes,
+            );
+            self.id_stream = self.route_saved_id_stream;
+        } else {
+            assert(!self.ple_open);
+        }
+        self.state.length = self.route_spec_past;
+        // The rerun is the non-speculative path: it books its own layers and
+        // takes the eager fallback for any layer that still misses.
+        self.route_spec_active = false;
+        self.route_spec_miss = false;
+        var ids = [_]i64{self.route_spec_token};
+        try self.forwardSlice(ids[0..], 1, 0);
+        assert(self.state.length == self.route_spec_past + 1);
     }
 
     /// The lowest layer the last guarded walk found non-finite, or null when
@@ -5953,7 +6522,31 @@ pub const Model = struct {
         } else {
             assert(stage.rank < tail);
         }
+        // **A speculative miss agreement rides this barrier.** Each stage
+        // writes its own flag before it, so the barrier that already says every
+        // stage's walk is done also publishes whether any stage's route missed.
+        // An all-hit step pays nothing but the store and four loads; a miss
+        // reruns the token on every stage (the retry is the next ring slice, so
+        // the hop stays in step) and takes one more rendezvous so the tail's
+        // rerun mixer output is on its stream before the peers copy it.
+        if (self.route_spec_attempted) {
+            route_spec_rank_miss[stage.rank] = @intFromBool(self.route_spec_miss);
+        }
         try head.barrier.wait();
+        if (self.route_spec_attempted) {
+            var any_miss = false;
+            for (route_spec_rank_miss[0..placement.rank_count]) |miss| {
+                any_miss = any_miss or miss != 0;
+            }
+            if (any_miss) {
+                try self.retryRouteSpec();
+                assert(!self.route_spec_miss);
+                if (stage.rank == tail) try stage.stream.synchronize();
+                try head.barrier.wait();
+            } else {
+                try self.bookRouteSpec();
+            }
+        }
         if (stage.rank != tail) {
             const offset = @as(u64, first_row) * hidden * bf16_bytes;
             const source = state_module.view(
@@ -6627,6 +7220,62 @@ pub const Model = struct {
         staged,
     };
 
+    /// The device route path's provider face: the three device tables the
+    /// resolver reads, the status record it writes, and the one call that books
+    /// a resolved layer.
+    ///
+    /// A provider publishes this when its tier has a residency directory the
+    /// resolver can read; `null` is a provider that has none (a staged oracle, a
+    /// streamed tier, the prefetch ring), and `deviceRouteEligible` is the only
+    /// reader of that `null`. The tables belong to the provider because the
+    /// provider is what knows residency: it fills the directory at open and
+    /// rewrites an entry whenever its own `prepare` plans a move or an eviction.
+    pub const RouteProvider = struct {
+        /// u32 `[layers * owners]`: the residency directory, a slot number per
+        /// (layer, expert) and `moe.route_no_slot` where this rank holds no
+        /// such slab. The residency bit is the slot itself, so a stale slot
+        /// number cannot be read as valid.
+        dir: cuda_context.DeviceBuffer,
+        /// f32 `[layers * owners * 2]`: gate/up and down `weight_scale_2` per
+        /// (layer, expert). Immutable: a scale never moves.
+        scale2: cuda_context.DeviceBuffer,
+        /// u64 `[layers * route_extents]`: twelve intra-slab byte extents per
+        /// layer. One row a layer because every expert of a layer has the same
+        /// in-image layout (`shard.requireSameLayout`).
+        extents: cuda_context.DeviceBuffer,
+        /// The per-layer status records, `u32 [layers * route_status_stride_words]`
+        /// starting at `route_status_offset_bytes` inside the model's
+        /// `finite_mask` page: each layer's record is `miss_flag` then the
+        /// resolved slot per router slot. Sharing the mask's page is what lets
+        /// the speculative step (A2) read the finiteness mask and every layer's
+        /// record in the one copy `finishFiniteness` already makes.
+        status: cuda_context.DeviceBuffer,
+        /// The hot region and the fetch pool are two allocations
+        /// (`multi.ExpertTier.deviceSlot`): a slot below `hot_slots` is
+        /// `hot_base + slot * slot_stride`, any other `pool_base + (slot -
+        /// hot_slots) * slot_stride`.
+        hot_base: u64,
+        pool_base: u64,
+        slot_stride: u64,
+        hot_slots: u32,
+        /// The global layer the tier's local layer 0 is, and how many layers
+        /// the directory covers.
+        first_layer: u32,
+        layers: u32,
+        /// Experts per layer the directory is addressed by.
+        owners: u32,
+        /// Books one layer the device resolved, from the slot numbers the
+        /// resolver returned: the counters `prepare` would have kept (the route
+        /// mass, the route bitset, the hot/cold split, the profile), and the
+        /// per-slot read markers `noteReads` records. Called once per layer,
+        /// after the products that read those slots are queued on the stream.
+        resolved: *const fn (
+            user: *anyopaque,
+            layer: u32,
+            slots: []const u32,
+        ) anyerror!void,
+    };
+
     /// The routed block's weight source. It owns *where* an expert's bytes
     /// live — the hot/cold tier in `model/multi.zig`, driven by `model/loaded.zig`
     /// — and this file owns the arithmetic. There is one expert path per
@@ -6692,6 +7341,10 @@ pub const Model = struct {
             layer: u32,
             expert: u32,
         ) anyerror!RoutedSlab,
+        /// The residency directory a decode step's route can be resolved
+        /// against on the device (`RouteProvider`), or `null` when this provider
+        /// has none. Read only by `deviceRouteEligible`.
+        route: ?RouteProvider,
         /// Called after one (expert, token)'s products, before the next expert
         /// overwrites the per-expert scratch: `[2 * intermediate]`,
         /// `[intermediate]` and `[hidden]` f32 views. Only a `.staged` provider
@@ -7026,6 +7679,13 @@ pub const Model = struct {
         // combine then reads the whole chunk of. So a wide chunk runs the expert
         // in tiles with the weights resident - the same arithmetic per row, the
         // same launches, fewer rows each.
+        // The MoE block's boundary span starts at the shared expert's first
+        // launch (`INFERNO_MOE_SPAN`, no-op unless that instrument is armed).
+        // A layer outside the plan (the MTP draft layer) has no combine on
+        // this path, so it is left out rather than opened and orphaned.
+        if (layer.index < self.plan.layer_count) {
+            self.moe_span.beginBlock(self.ple.stream, layer.index, tokens);
+        }
         const tile: u32 = forward_arena.moe_tile_tokens;
         assert(tile > 0);
         var start: u32 = 0;
@@ -7120,6 +7780,9 @@ pub const Model = struct {
             top_k,
             injection,
         );
+        // The MoE block's boundary span ends after the combine launch
+        // (`INFERNO_MOE_SPAN`, no-op unless armed).
+        self.moe_span.endBlock(self.ple.stream, layer.index, tokens);
     }
 
     fn moeBlockLoaded(self: *Model, layer: LoadedLayer, tokens: u32) !void {
@@ -7154,6 +7817,270 @@ pub const Model = struct {
         assert(tokens <= self.state.tokens_max);
         const layer = loaded.layer(index) orelse return error.LayerNotBound;
         try self.moeBlockRouted(layer, tokens, provider, null);
+    }
+
+    /// Whether one layer's route runs on the device: the resolver writes the
+    /// grouped GEMV's own tables and a residency flag, and the host reads the
+    /// flag instead of the ids.
+    ///
+    /// **One predicate, named once.** Every term is either a shape this kernel
+    /// does not serve or an instrument that reads the host route:
+    ///
+    /// * `tokens == 1` - the decode step. The resolver writes one table row per
+    ///   router slot, which is the one-token form; a chunk keeps the
+    ///   row-batched path.
+    /// * `.slot` - `.expert` is expert-parallel, whose route names peers'
+    ///   experts this rank's directory has no entry for: a peer is not a miss,
+    ///   and the resolver cannot tell the two apart.
+    /// * `capacity == top_k` - one batch is the whole route, which is what makes
+    ///   `group_count = top_k` the layer's whole product.
+    /// * `ringAhead == null` - the prefetch ring issues copies the resolver's
+    ///   launch does not wait for (`awaitPending` orders a planned move, and the
+    ///   device path plans none).
+    /// * no instrument that reads the host route: `route_audit`, `route_dump`,
+    ///   `route_stats`, `host_gap`.
+    /// * the layer is inside the tier's own range, which is what makes the
+    ///   directory's row `layer - first_layer`.
+    /// The terms of `deviceRouteEligible` that do not name a layer: the shape
+    /// the resolver serves and the instruments that read the host route. One
+    /// spelling for the per-layer predicate and for `routeSpecArmed`, which
+    /// asks the same question about the whole step before it commits to a
+    /// snapshot capture and a cross-rank miss agreement.
+    fn routeTermsHold(
+        self: *const Model,
+        tokens: u32,
+        provider: ExpertProvider,
+        top_k: u32,
+    ) bool {
+        assert(tokens > 0);
+        assert(top_k > 0);
+
+        if (tokens != 1) return false;
+        if (provider.purpose != .slab) return false;
+        if (provider.route == null) return false;
+        if (self.state.combine_layout != .slot) return false;
+        if (provider.capacity != top_k) return false;
+        if (provider.ringAhead != null) return false;
+        if (self.route_audit.enabled or self.route_dump.enabled or
+            self.route_stats.enabled or self.host_gap.enabled)
+        {
+            return false;
+        }
+        return true;
+    }
+
+    fn deviceRouteEligible(
+        self: *const Model,
+        layer: LoadedLayer,
+        tokens: u32,
+        provider: ExpertProvider,
+        top_k: u32,
+    ) bool {
+        assert(tokens > 0);
+        assert(top_k > 0);
+        assert(self.layerIndexOk(layer.index));
+
+        if (!self.routeTermsHold(tokens, provider, top_k)) return false;
+        const route = provider.route.?;
+        if (layer.index < route.first_layer or
+            layer.index >= route.first_layer + route.layers)
+        {
+            return false;
+        }
+        return true;
+    }
+
+    /// The device route path for one layer: the resolver, the status readback,
+    /// and - when every selected expert was resident - the two grouped launches
+    /// over the tables the resolver wrote.
+    ///
+    /// Returns `true` when the layer is done (products queued and the route
+    /// booked) and `false` when a selected expert is not resident, in which case
+    /// the caller takes the eager path: the ids are read back and the layer runs
+    /// exactly as it did before. A miss costs one extra ids readback on the
+    /// layer that missed, and nothing at all on the layers that do not.
+    ///
+    /// **What the host no longer does per layer.** `planRoutedPairs`' counting
+    /// sort, ten `provider.slab` metadata walks, the record build in pinned host
+    /// memory, both H2D table copies and the pinned ring's event poll. What it
+    /// still does is one readback and one barrier (`route_ids`' site), the
+    /// shared expert, two launches and one booking call - the barrier is A1's
+    /// and what A2 removes.
+    fn moeRoutedDevice(
+        self: *Model,
+        layer: LoadedLayer,
+        tokens: u32,
+        provider: ExpertProvider,
+        top_k: u32,
+    ) !bool {
+        assert(tokens == 1);
+        assert(layer.index < self.plan.layer_count);
+        assert(provider.purpose == .slab);
+        assert(provider.capacity == top_k);
+        assert(self.state.combine_layout == .slot);
+        assert(top_k <= moe.route_resolve_max_topk);
+        const route = provider.route orelse
+            return error.ProviderPurposeMismatch;
+        assert(layer.index >= route.first_layer and
+            layer.index < route.first_layer + route.layers);
+
+        const hidden: u32 = self.config.hidden_size;
+        const intermediate: u32 = self.config.moe_intermediate_size;
+        const pair_bytes: u64 = gemv.f32_group_pair_bytes;
+        const group_bytes: u64 = gemv.f32_group_bytes;
+        // Two regions of the one scratch `routedExpertSlabGrouped` fills: the
+        // fused gate/up records, then the down records. The resolver writes
+        // both, so there is no host table and no copy.
+        const pair_width: u64 = @as(u64, top_k) * pair_bytes;
+        const table_bytes: u64 = @as(u64, top_k) * group_bytes;
+        assert(self.state.moe_gemv_groups.bytes >= pair_width + table_bytes);
+        const pairs = state_module.view(&self.state.moe_gemv_groups, 0, pair_width);
+        const groups = state_module.view(
+            &self.state.moe_gemv_groups,
+            pair_width,
+            table_bytes,
+        );
+
+        const local_layer = layer.index - route.first_layer;
+        assert(local_layer < route.layers);
+        // This layer's own status record inside the mask page's tail, where
+        // the resolver writes its miss flag and resolved slots. A1 reads it
+        // per layer; a speculative step leaves it for `finishFiniteness`'s
+        // single end-of-step read.
+        assert((@as(u64, top_k) + 1) * 4 <= route_status_stride_bytes);
+        const status_record = state_module.view(
+            &route.status,
+            @as(u64, local_layer) * route_status_stride_bytes,
+            route_status_stride_bytes,
+        );
+        try moe.launchRouteResolve(
+            &self.moe_kernels,
+            &self.ple.stream,
+            .{
+                .indices = &self.state.moe_indices,
+                .dir = &route.dir,
+                .scale2 = &route.scale2,
+                .extents = &route.extents,
+                .hot_base = route.hot_base,
+                .pool_base = route.pool_base,
+                .slot_stride = route.slot_stride,
+                .hot_slots = route.hot_slots,
+                .local_layer = local_layer,
+                .owners = route.owners,
+                .x = &self.state.stream_in.raw,
+                .act = &self.state.moe_act.raw,
+                .expert_out = &self.state.moe_expert_out.raw,
+                .pairs = &pairs,
+                .groups = &groups,
+                .status = &status_record,
+                .hidden = hidden,
+                .intermediate = intermediate,
+                .top_k = top_k,
+                // `.slot` is the predicate's own shape; the kernel takes the
+                // layout rather than assuming it, so the `.expert` row rule is
+                // a tested branch and not a dead one.
+                .expert_layout = self.state.combine_layout == .expert,
+            },
+        );
+        if (self.route_spec_active) {
+            // **A2: the speculative path.** No status readback and no host
+            // barrier: the shared expert and the two grouped launches queue
+            // straight behind the resolver on the compute stream, so the
+            // stream never drains at the layer. The products read the tables
+            // the resolver wrote in launch order; a miss row is an inert
+            // `x == null` record the kernels zero rather than dereference, so
+            // the void token stays finite until the end-of-step flag read
+            // (`finishFiniteness`) sees the record and retries it eagerly.
+            try self.pumpIncomingHop();
+            try self.loadedSharedExpert(layer, tokens);
+            self.cost_family.setPhase(.routed_experts);
+            try gemv.launchGemvNvfp4F32SplitGroupedGateUp(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &pairs,
+                intermediate,
+                hidden,
+                top_k,
+            );
+            try gemv.launchGemvNvfp4F32SplitGrouped(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &groups,
+                hidden,
+                intermediate,
+                top_k,
+            );
+            assert(local_layer < 64);
+            self.route_spec_mask |= @as(u64, 1) << @intCast(local_layer);
+            return true;
+        }
+        // **The shared expert is route-independent, so it is queued before
+        // the readback wait.** Its three launches read `stream_in` and write
+        // only their own buffers; the resolver writes the tables and the
+        // status record, and the routed products read those. Queuing the
+        // shared chain here, while the device is still running the router and
+        // resolver, keeps the host ahead of its 12.6 + 0.3 + 6.3 us of device
+        // work instead of racing it launch-by-launch after the synchronise has
+        // drained the queue (W13-OMEAS §2.3's two seams, ~0.5 ms/token).
+        // A miss still takes the eager path below, which queues the same
+        // shared launches after its own prepare; the same values are written
+        // twice, so the arithmetic and the combine's input are unchanged.
+        try self.loadedSharedExpert(layer, tokens);
+        self.cost_family.setPhase(.routed_experts);
+        // **The route readback, now the residency flag.** The same site and the
+        // same one barrier per layer the ids paid; the record carries the
+        // status word and the slots the booking call needs, so the host never
+        // builds a route to read it.
+        var status: [1 + moe.route_resolve_max_topk]u32 = undefined;
+        const status_words = status[0 .. @as(usize, top_k) + 1];
+        assert(status_words.len * 4 <= status_record.bytes);
+        var route_timer = std.time.Timer.start() catch null;
+        try self.state.downloadRawAt(
+            &status_record,
+            std.mem.sliceAsBytes(status_words),
+            .route_ids,
+        );
+        const miss = status_words[0] != 0;
+        if (route_timer) |*timer| {
+            const lap = timer.read();
+            self.timings.route_ns += lap;
+            if (self.cost.enabled) self.cost.route_ns[layer.index] += lap;
+        }
+        if (miss) {
+            // A selected expert this rank does not hold: the layer runs the
+            // eager path from the top, ids and all. The resolver's table rows
+            // are discarded with the layer's other scratch.
+            return false;
+        }
+        // The readback just blocked the host while the device ran this layer;
+        // if the next slice is published by now its hop copy can move beside
+        // the rest of the layer (`moeBlockRouted`'s own note).
+        try self.pumpIncomingHop();
+        try gemv.launchGemvNvfp4F32SplitGroupedGateUp(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &pairs,
+            intermediate,
+            hidden,
+            top_k,
+        );
+        try gemv.launchGemvNvfp4F32SplitGrouped(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &groups,
+            hidden,
+            intermediate,
+            top_k,
+        );
+        // The route is booked from the slots the resolver returned: the
+        // counters `prepare` would have kept, and the per-slot read markers
+        // `noteReads` records - after the products that read them are queued.
+        try route.resolved(
+            provider.user,
+            layer.index,
+            status_words[1..][0..top_k],
+        );
+        return true;
     }
 
     /// The routed MoE block's one implementation: router, shared expert,
@@ -7220,56 +8147,6 @@ pub const Model = struct {
                 top_k,
             );
         }
-        const count: usize = @as(usize, tokens) * top_k;
-        assert(self.moe_selected.len >= count);
-        // The mark is queued on the compute stream ahead of the ids copy, so
-        // once the copy's synchronise returns the mark is complete and the
-        // span to the previous layer's mark is the device's own per-layer
-        // time. See `RouteAudit`.
-        const copy_before = self.state.copy_ns;
-        const wait_before = self.state.wait_ns;
-        if (self.route_audit.enabled and tokens == 1) {
-            try self.markRoute();
-        } else {
-            assert(!self.route_audit.enabled or tokens > 1);
-        }
-        var route_timer = std.time.Timer.start() catch null;
-        try self.state.downloadRawAt(
-            &self.state.moe_indices,
-            std.mem.sliceAsBytes(self.moe_selected[0..count]),
-            .route_ids,
-        );
-        // The post-readback phase table (`INFERNO_HOST_GAP`) starts here: the
-        // stream is drained, so every host nanosecond until the next launch
-        // reaches the device is device idle time.
-        const gap = tokens == 1 and self.host_gap.enabled;
-        if (gap) self.host_gap.mark();
-        // The readback just blocked the host while the device ran this layer;
-        // if the next slice is published by now its hop copy can move beside
-        // the rest of the layer, so ask the pump before queueing the products.
-        try self.pumpIncomingHop();
-        if (gap) self.host_gap.lap(&self.host_gap.pump_ns);
-        if (route_timer) |*timer| {
-            const lap = timer.read();
-            self.timings.route_ns += lap;
-            if (gap) self.host_gap.route_ns += lap;
-            if (self.cost.enabled) self.cost.route_ns[layer.index] += lap;
-        }
-        if (self.route_audit.enabled and tokens == 1) {
-            try self.noteRouteReadback(layer.index, copy_before, wait_before);
-        } else {
-            assert(!self.route_audit.enabled or tokens > 1);
-        }
-        // The route is now on the host, so it is both this layer's fetch plan
-        // and the next layer's only available prediction. The call records the
-        // prediction statistics when they are asked for and does nothing else.
-        self.observeRoute(layer.index, tokens, top_k);
-        assert(provider.capacity > 0);
-        if (provider.capacity > top_k) {
-            return error.ProviderCapacityTooLarge;
-        } else {
-            assert(provider.capacity <= top_k);
-        }
         // Expert parallel: this rank owns a contiguous range of the experts and
         // computes only those. `shard` is what makes `moeRoutedSlab`'s pair plan
         // skip a peer's experts - they are not in this rank's tier, so a batch
@@ -7295,16 +8172,89 @@ pub const Model = struct {
             }
         else
             null;
-        // The two purposes batch differently and cannot share an iteration
-        // order: `.slab` groups the layer's pairs by expert (`moeRoutedSlab`,
-        // one launch chain per expert) and `.staged` walks one token's route at
-        // a time (`moeRoutedStaged`, one chain per pair, which is what its
-        // per-pair oracle hook records).
-        switch (provider.purpose) {
-            .slab => try self.moeRoutedSlab(layer, tokens, provider, top_k, shard),
-            .staged => try self.moeRoutedStaged(layer, tokens, provider, top_k),
+        // **The device route path.** When the provider publishes a residency
+        // directory, one decode token's route is resolved on the device: the
+        // resolver writes the grouped GEMV's own tables and a residency flag,
+        // and the host reads the flag instead of the ids. `deviceRouteEligible`
+        // is the whole condition, named once; a layer it refuses - and a layer
+        // whose route names an expert this rank does not hold - runs the eager
+        // path below unchanged.
+        const gap = tokens == 1 and self.host_gap.enabled;
+        const device_route = if (self.deviceRouteEligible(layer, tokens, provider, top_k))
+            try self.moeRoutedDevice(layer, tokens, provider, top_k)
+        else
+            false;
+        if (device_route) {
+            // The device path is the `.slot` one-token form: the route is this
+            // rank's whole, so there is no shard to skip and no peer product to
+            // gather, and no host-gap phase to lap (`deviceRouteEligible`
+            // excludes the instrument).
+            assert(!expert_parallel and shard == null);
+            assert(!gap);
+            assert(self.state.combine_layout == .slot);
+            assert(provider.capacity == top_k);
+        } else {
+            const count: usize = @as(usize, tokens) * top_k;
+            assert(self.moe_selected.len >= count);
+            // The mark is queued on the compute stream ahead of the ids copy, so
+            // once the copy's synchronise returns the mark is complete and the
+            // span to the previous layer's mark is the device's own per-layer
+            // time. See `RouteAudit`.
+            const copy_before = self.state.copy_ns;
+            const wait_before = self.state.wait_ns;
+            if (self.route_audit.enabled and tokens == 1) {
+                try self.markRoute();
+            } else {
+                assert(!self.route_audit.enabled or tokens > 1);
+            }
+            var route_timer = std.time.Timer.start() catch null;
+            try self.state.downloadRawAt(
+                &self.state.moe_indices,
+                std.mem.sliceAsBytes(self.moe_selected[0..count]),
+                .route_ids,
+            );
+            // The post-readback phase table (`INFERNO_HOST_GAP`) starts here: the
+            // stream is drained, so every host nanosecond until the next launch
+            // reaches the device is device idle time.
+            if (gap) self.host_gap.mark();
+            // The readback just blocked the host while the device ran this layer;
+            // if the next slice is published by now its hop copy can move beside
+            // the rest of the layer, so ask the pump before queueing the products.
+            try self.pumpIncomingHop();
+            if (gap) self.host_gap.lap(&self.host_gap.pump_ns);
+            if (route_timer) |*timer| {
+                const lap = timer.read();
+                self.timings.route_ns += lap;
+                if (gap) self.host_gap.route_ns += lap;
+                if (self.cost.enabled) self.cost.route_ns[layer.index] += lap;
+            }
+            if (self.route_audit.enabled and tokens == 1) {
+                try self.noteRouteReadback(layer.index, copy_before, wait_before);
+            } else {
+                assert(!self.route_audit.enabled or tokens > 1);
+            }
+            // The route is now on the host, so it is both this layer's fetch plan
+            // and the next layer's only available prediction. The call records the
+            // prediction statistics when they are asked for and does nothing else.
+            self.observeRoute(layer.index, tokens, top_k);
+            assert(provider.capacity > 0);
+            if (provider.capacity > top_k) {
+                return error.ProviderCapacityTooLarge;
+            } else {
+                assert(provider.capacity <= top_k);
+            }
+            // The two purposes batch differently and cannot share an iteration
+            // order: `.slab` groups the layer's pairs by expert (`moeRoutedSlab`,
+            // one launch chain per expert) and `.staged` walks one token's route at
+            // a time (`moeRoutedStaged`, one chain per pair, which is what its
+            // per-pair oracle hook records).
+            switch (provider.purpose) {
+                .slab => try self.moeRoutedSlab(layer, tokens, provider, top_k, shard),
+                .staged => try self.moeRoutedStaged(layer, tokens, provider, top_k),
+            }
+            if (gap) self.host_gap.lap(&self.host_gap.routed_ns);
         }
-        if (gap) self.host_gap.lap(&self.host_gap.routed_ns);
+
         if (expert_parallel) {
             const cluster = self.cluster.?;
             try cluster.gather_experts(
@@ -7645,6 +8595,14 @@ pub const Model = struct {
     /// One line, one write (`printLineOnce`): a decode step is one forward and a
     /// burst is hundreds, so the table is read per layer and the line is the
     /// mean over the rank's single-token layers of this forward.
+    /// Prints the boundary-only MoE block span of the recorded forward
+    /// (`INFERNO_MOE_SPAN`): one line a rank, a no-op unless armed.
+    pub fn printMoeSpan(self: *Model, tokens: u32) void {
+        assert(tokens > 0);
+        if (tokens != 1) return;
+        self.moe_span.print();
+    }
+
     pub fn printHostGap(self: *const Model, tokens: u32) void {
         assert(tokens > 0);
         assert(self.plan.layer_count > 0);

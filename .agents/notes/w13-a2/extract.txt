@@ -1,0 +1,142 @@
+W13-A2 extract — logs in /tmp/w13-a2/logs (session 1 in logs1/)
+== commits ==
+2d29fba W13-A2 fix: retryRouteSpec runs on every rank of a void step, not only the missing one
+c44093c W13-A2 note (prediction, before the run): no-sync route step prediction and gates
+8ee6444 W13-A2: no-sync device route step behind INFERNO_ROUTE_SPECULATIVE (default off)
+8f2ad22 W13-OMEAS note: graph device-bound <=187 ns/node (0.19 ms/token, below the 0.38 ms bar); MoE-internal 0.85 ms is real (0.33 ms read markers + 0.5 ms host-issue idle); A1 paired delta -0.2465 ms/token
+
+== batch2 summary ==
+tree=2d29fbae7b2f4928c08a15ff32a5ea5beec712f3 perfbench_sha=cb19b7ae9aa6fb18ab32e482b02d3bf86265f06f26ca70ea53063edbd59639df
+start 2026-12-19T14:09:18+00:00 load 2.28 1.83 1.94 mem=MemTotal:       65739564 kB MemAvailable:   60844736 kB Buffers:              32 kB Cached:         55347156 kB 
+=== 1. test-multi-ranks standalone (generous timeout) 2026-12-19T14:09:18+00:00 load 2.28 1.83 1.94
+test-multi-ranks exit=0 elapsed=374s
+[default] (warn): the comms report reached none of 1 paths, first no-such-dir/comm.json
+wrote /home/gary/dev/inferno/.agents/worktrees/slot-16/core/.zig-cache/tmp/WhHbCHRNTBHac5Ru/comm.json (3 bytes)
+comms bench: slowest peer copy 150.6 us, 2 payload sizes, per-token chain 6.254 us over 4 boundaries (bound 1500 us, indicative under contention)
+wrote ../bench/comm.json (2976 bytes)
+dense all-reduce: 5120 B/rank x 4 ranks, batched 6.1 us, naive 16.7 us; x48 layers = 292 us/token batched, 803 us/token naive
+dense all-reduce: 7680 B/rank x 4 ranks, batched 5.2 us, naive 17.7 us; x48 layers = 250 us/token batched, 851 us/token naive
+2. lane-gate fast SKIPPED: standalone quad group took 374s > 260s, lane-gate's fixed 300s budget cannot pass on this box today
+=== 3. prefill determinism digest x2 (16384) 2026-12-19T14:15:32+00:00 load 1.80 2.64 2.44
+det exit=0
+determinism: forward 72.233 s (16384 tokens), device top-1 279, ROW-DIGEST 0fbd2d6b82aea526
+determinism: forward 49.557 s (16384 tokens), device top-1 279, ROW-DIGEST 0fbd2d6b82aea526
+determinism: runs 0/1: 0 of 248320 logits values differ, max |d| 0.000000e0, first at None
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 210.11s
+=== 4. paired decode bursts: 3x control (env unset) + 3x arm (INFERNO_ROUTE_SPECULATIVE=1), interleaved 2026-12-19T14:19:09+00:00 load 2.91 2.97 2.65
+--- control 1 2026-12-19T14:19:09+00:00 mem=Buffers:              32 kB Cached:         57148444 kB  load=2.91 2.97 2.65
+control 1 exit=0 2026-12-19T14:20:15+00:00
+perfbench: decode rank 0: burst 1286.3 ms = 20.099 ms/token, moe 4.082 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 0: burst 1301.9 ms = 20.342 ms/token, moe 3.998 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 0: burst 1283.6 ms = 20.057 ms/token, moe 4.117 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+decode: median 1310.603 ms, p10 1298.904 ms, p90 1319.350 ms over 6 samples
+--- arm 1 2026-12-19T14:20:15+00:00 mem=Buffers:              32 kB Cached:         51670068 kB  load=3.47 3.11 2.72
+arm 1 exit=0 2026-12-19T14:21:15+00:00
+perfbench: decode rank 0: burst 1211.3 ms = 18.927 ms/token, moe 0.410 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 0: burst 1211.5 ms = 18.930 ms/token, moe 0.411 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 0: burst 1211.5 ms = 18.929 ms/token, moe 0.417 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+decode: median 1221.490 ms, p10 1221.159 ms, p90 1233.501 ms over 6 samples
+--- control 2 2026-12-19T14:21:15+00:00 mem=Buffers:              32 kB Cached:         54344864 kB  load=2.69 2.98 2.70
+control 2 exit=0 2026-12-19T14:22:11+00:00
+perfbench: decode rank 0: burst 1275.6 ms = 19.931 ms/token, moe 4.080 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 0: burst 1276.5 ms = 19.945 ms/token, moe 4.070 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 0: burst 1276.6 ms = 19.947 ms/token, moe 4.131 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+decode: median 1286.764 ms, p10 1285.186 ms, p90 1287.663 ms over 6 samples
+--- arm 2 2026-12-19T14:22:11+00:00 mem=Buffers:              32 kB Cached:         54376244 kB  load=2.13 2.74 2.63
+arm 2 exit=0 2026-12-19T14:23:10+00:00
+perfbench: decode rank 0: burst 1223.8 ms = 19.122 ms/token, moe 0.436 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 0: burst 1222.7 ms = 19.105 ms/token, moe 0.430 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 0: burst 1219.8 ms = 19.059 ms/token, moe 0.428 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+decode: median 1233.085 ms, p10 1228.805 ms, p90 1235.594 ms over 6 samples
+--- control 3 2026-12-19T14:23:10+00:00 mem=Buffers:              32 kB Cached:         54706696 kB  load=2.68 2.84 2.67
+control 3 exit=0 2026-12-19T14:24:07+00:00
+perfbench: decode rank 0: burst 1272.3 ms = 19.880 ms/token, moe 4.101 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 0: burst 1277.0 ms = 19.953 ms/token, moe 4.097 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 0: burst 1275.5 ms = 19.929 ms/token, moe 4.090 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+decode: median 1284.165 ms, p10 1283.032 ms, p90 1287.875 ms over 6 samples
+--- arm 3 2026-12-19T14:24:07+00:00 mem=Buffers:              32 kB Cached:         54722104 kB  load=3.31 3.04 2.76
+arm 3 exit=0 2026-12-19T14:25:04+00:00
+perfbench: decode rank 0: burst 1212.2 ms = 18.940 ms/token, moe 0.417 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 0: burst 1214.9 ms = 18.983 ms/token, moe 0.415 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 0: burst 1213.3 ms = 18.959 ms/token, moe 0.407 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+decode: median 1223.537 ms, p10 1221.811 ms, p90 1224.846 ms over 6 samples
+=== batch done 2026-12-19T14:25:04+00:00 load 2.30 2.83 2.70
+end 2026-12-19T14:25:04+00:00 load 2.30 2.83 2.70
+
+== ledger (last 6 lines, decoded) ==
+median_ms=1310.603 ms_per_token=20.4782 outcome=reported fp_before_eq_after=True head=2d29fbae7b2f4928c08a15ff32a5ea5beec712f3
+median_ms=1221.490 ms_per_token=19.0858 outcome=reported fp_before_eq_after=True head=2d29fbae7b2f4928c08a15ff32a5ea5beec712f3
+median_ms=1286.764 ms_per_token=20.1057 outcome=reported fp_before_eq_after=True head=2d29fbae7b2f4928c08a15ff32a5ea5beec712f3
+median_ms=1233.085 ms_per_token=19.2670 outcome=reported fp_before_eq_after=True head=2d29fbae7b2f4928c08a15ff32a5ea5beec712f3
+median_ms=1284.165 ms_per_token=20.0651 outcome=reported fp_before_eq_after=True head=2d29fbae7b2f4928c08a15ff32a5ea5beec712f3
+median_ms=1223.537 ms_per_token=19.1178 outcome=reported fp_before_eq_after=True head=2d29fbae7b2f4928c08a15ff32a5ea5beec712f3
+
+== wall medians (decode: median lines) ==
+control-1  decode: median 1310.603 ms, p10 1298.904 ms, p90 1319.350 ms over 6 samples
+control-2  decode: median 1286.764 ms, p10 1285.186 ms, p90 1287.663 ms over 6 samples
+control-3  decode: median 1284.165 ms, p10 1283.032 ms, p90 1287.875 ms over 6 samples
+arm-1      decode: median 1221.490 ms, p10 1221.159 ms, p90 1233.501 ms over 6 samples
+arm-2      decode: median 1233.085 ms, p10 1228.805 ms, p90 1235.594 ms over 6 samples
+arm-3      decode: median 1223.537 ms, p10 1221.811 ms, p90 1224.846 ms over 6 samples
+
+== warmup (natural fresh-pool) burst walls, rank 0 ==
+control-1  perfbench: decode rank 0: burst 4836.8 ms = 75.575 ms/token, moe 23.858 ms/token, cold fetches 11.8/token, fetch 2.090 GB at 1.61 GB/s over 1296.083 m
+control-2  perfbench: decode rank 0: burst 2847.2 ms = 44.488 ms/token, moe 10.105 ms/token, cold fetches 11.8/token, fetch 2.090 GB at 5.13 GB/s over 407.161 ms
+control-3  perfbench: decode rank 0: burst 2859.8 ms = 44.685 ms/token, moe 10.228 ms/token, cold fetches 11.8/token, fetch 2.090 GB at 5.08 GB/s over 411.502 ms
+arm-1      perfbench: decode rank 0: burst 4338.9 ms = 67.795 ms/token, moe 11.973 ms/token, cold fetches 11.8/token, fetch 2.090 GB at 4.11 GB/s over 508.372 ms
+arm-2      perfbench: decode rank 0: burst 4061.9 ms = 63.468 ms/token, moe 10.760 ms/token, cold fetches 11.8/token, fetch 2.090 GB at 4.91 GB/s over 425.535 ms
+arm-3      perfbench: decode rank 0: burst 3812.7 ms = 59.573 ms/token, moe 9.611 ms/token, cold fetches 11.8/token, fetch 2.090 GB at 6.10 GB/s over 342.804 ms 
+
+== first steady sample burst, rank 0 ==
+control-2  perfbench: decode rank 0: burst 1275.6 ms = 19.931 ms/token, moe 4.101 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms spa
+arm-2      perfbench: decode rank 0: burst 1218.0 ms = 19.031 ms/token, moe 0.435 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms spa
+
+== sample host-side copy sites (control-2 vs arm-1) ==
+-- control-2 sample host thread / copy site lines:
+host thread: route readback 2758 us per forward over 12 copies (229 us each, 229 us/layer over this rank's 12 layers x 1 slices: 2 copy + 226 wait), moe lap 3351 us, 20 host copy barriers (20000 per 1
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 67 us a copy (2 copy + 65 wait), 67000 us blocked per 1000 tokens
+    copy site route_ids: 12 copies, 0 KiB, 12000 per 1000 tokens, 12 barriers, 229 us a copy (2 copy + 226 wait), 2755000 us blocked per 1000 tokens
+-- arm-1 sample host thread / copy site lines:
+host thread: route readback 0 us per forward over 0 copies (0 us each, 0 us/layer over this rank's 10 layers x 1 slices: 0 copy + 0 wait), moe lap 295 us, 8 host copy barriers (8000 per 1000 tokens)
+    copy site finite_mask_read: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 182 us a copy (2 copy + 180 wait), 182000 us blocked per 1000 tokens
+    copy site finite_mask_read: 1 copies, 1 KiB, 1000 per 1000 tokens, 1 barriers, 181 us a copy (2 copy + 178 wait), 181000 us blocked per 1000 tokens
+
+== decoded id chains (first line per run; all recovered chains identical) ==
+control-1  279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,24
+control-2  279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,24
+control-3  279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,24
+arm-1      279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,24
+arm-2      279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,24
+arm-3      279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,24
+
+== digest ==
+determinism: forward 72.233 s (16384 tokens), device top-1 279, ROW-DIGEST 0fbd2d6b82aea526
+determinism: forward 49.557 s (16384 tokens), device top-1 279, ROW-DIGEST 0fbd2d6b82aea526
+determinism: runs 0/1: 0 of 248320 logits values differ, max |d| 0.000000e0, first at None
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 210.11s
+
+== test-multi-ranks ==
+wrote ../bench/comm.json (2976 bytes)
+dense all-reduce: 5120 B/rank x 4 ranks, batched 6.1 us, naive 16.7 us; x48 layers = 292 us/token batched, 803 us/token naive
+dense all-reduce: 7680 B/rank x 4 ranks, batched 5.2 us, naive 17.7 us; x48 layers = 250 us/token batched, 851 us/token naive
+
+== session 1 lane-gate ==
+LANE GATE (fast, targeted) — NOT tier FULL. Run tools/gate.sh before a quoted wall.
+== zig fmt --check (budget 120s)
+   ok  0.7 s
+== core builds (ReleaseSafe) (budget 1200s)
+   ok  -0.6 s
+== device-free core shard (budget 900s)
+   ok  155.5 s
+== quad-rank core group (budget 300s)
+   FAILED (killed after its budget)  300.9 s
+== cargo fmt --check (budget 120s)
+   ok  0.4 s
+== cargo clippy -D warnings (budget 1200s)
+   ok  8.1 s
+== cargo build --release (budget 1200s)
+   ok  6.7 s
+LANE GATE: FAILED
+
+== session 1 crash (pre-fix) ==
+1387:thread 2626442 panic: reached unreachable code
