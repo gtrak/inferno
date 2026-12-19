@@ -17,7 +17,7 @@ one of our control bursts.
 | GPUs / power | 4× RTX 5060 Ti 16 GB, all `power_limit_w` 180 W (`power_max_w` 220/198/180/180), driver 610.57.04, CUDA driver 13.3 / toolkit 13.2.86 |
 | clocks | idle/start SM 2640/2685/2595/2595 MHz, mem 15501 MHz; JSON `sm_mhz_after` 2985–2992, `mem_mhz_after` 15301 |
 | load average | 1.05 / 1.15 / 1.09 at session start (after control1: 2.25 / 1.51 / 1.22; buff/cache ≈ 56 GB) |
-| our control binary | `/home/gary/dev/inferno/.agents/worktrees/slot-20/target/release/perfbench` (as directed; ledger git.head `194de85` read from cwd, engine `7d052ee8e120`, host `f1b7ebc4ff33`) |
+| our control binary | `/home/gary/dev/inferno/.agents/worktrees/slot-20/target/release/perfbench` (as directed). Note: the ledger's `git` field is computed from the **cwd worktree**, not the executable (run from slot-19's logs dir it logged head `194de85`, core tree `7d052ee8e120`, host tree `f1b7ebc4ff33`; run from slot-20 it logged `322da93`, `62633f141c02`, `24e93ce1b613`) — same binary in both runs, and the two controls agree to 0.18 % |
 | logs dir | `/home/gary/dev/inferno/.agents/worktrees/slot-19/.agents/tasks/w13-bmeas-logs/` (session snapshots `/tmp/w13bmeas-session.out`, script `/tmp/w13bmeas-session.sh`) |
 
 Exact commands (all inside the single lock hold):
@@ -219,19 +219,101 @@ programmatic-dependent launches (not a host launch stream), so the "non-kernel g
 cannot be read across directly; (c) the per-stage fixed/per-token fit in pp4.md (16.14 + 2.80·T
 at cut 8,20,34) is still that document's number, not re-measured here.
 
-## 7. Follow-ups / queued
+**Session-2 addendum to the sentence (layer-split 8,20,34 at spec 0, measured 12:24–12:30 UTC):**
+the same installed bench with `--layer-split 8,20,34` (forced by the flag; the engine's price
+model picks expert tier, `layer split forced on`) keeps **all 63.3 GiB resident — VRAM 49.0 GiB
+(77 %) + RAM 14.3 GiB (23 %), file (SSD) 0.0 GiB, 0 blob reads from the file in decode** — and
+measures **16.51–16.84 ms/token (59.8–60.2 t/s)** across conv/struct/prose at `--spec 0 --seed 42
+-r 2` (mean 16.663 / 16.733 / 16.625), i.e. the same **~16.5–16.8 ms/token** band as the settled
+expert-tier default (16.32–16.57). Its captured 1-token window is one graph per stage (29 / 55 /
+61 / 68 programmatic-dependent launches; 213 total), and its `--decode-timing` at T=1 reads
+verify 15.74–16.16 (GPU-reach wait **0.00**, per-layer host **0.00** [plan 0.02–0.03, actq 0.01,
+jobs 0.00, CPU 0.45–1.04], stage 0.00–0.29) + commit/emit 0.00 + draft 0.50–0.52 ms/window;
+per layer-window CPU experts 0.12–0.28, VRAM hits 8.05–8.21, PCIe 0.00 — still with no `st0..st3`
+per-stage line. Our post-basalt same-session control is **20.262 ms/token** (clean), so the
+measured raw gap across both basalt mechanisms and both controls is **3.5–3.9 ms/token
+(1.21–1.24×)**; `20.26–20.30` vs `16.44–16.84`.
 
-- Session 2 (queued, one `tools/gpu-lock.sh` hold behind W13-OMEAS, cap ~20 min): one clean
-  ours control from slot-20 (post-basalt, after load settles) and one
-  `basalt-bench --spec 0 --seed 42 -r 2 -- --layer-split 8,20,34 --decode-timing` run to
-  measure their 4-stage split configuration on this pack. Append results here if it lands.
-- The pp4 per-stage line would require a build from branch `pp4` (not `/home/gary/opt/basalt/bin`
-  or `git/bin`); not built/run here (never write under `/home/gary/opt/basalt`).
+## 7. Session 2 — post-basalt control + basalt `--layer-split 8,20,34` at spec 0 (12:22:12–12:30:33 UTC)
 
-## 8. Logs (paths, sizes)
+Queued once behind W13-OMEAS on `tools/gpu-lock.sh` (lock acquired 12:22:12, released 12:30:33);
+script `/tmp/w13bmeas-session2.sh`, snapshots `/tmp/w13bmeas-session2.out`.
+
+### (a) Clean post-basalt control (same session)
+
+`slot-20` binary, run from `/home/gary/dev/inferno/.agents/worktrees/slot-20` with the exact
+command of §0; 90 s settle after lock acquire (load 3.07/3.41/4.27 at start → 1.57/2.84/3.99 at
+t+90; control 12:23:43–12:24:38):
+
+- `decode: median 1296.766 ms, p10 1294.692 ms, p90 1301.183 ms over 6 samples` → **20.262
+  ms/token = 49.35 t/s**; p10/p90 20.230 / 20.331 ms/token; samples 1296.322, 1300.870,
+  1297.210, 1293.601, 1295.783, 1297.497 ms.
+- outcome `reported` (no void). Log `<logs>/ours-control-post-slot20.log.gz`, ledger line 3 of
+  `<logs>/ours-control-post-slot20.ledger.jsonl`.
+- Reproduces `ours-control1` (20.298 ms/token) to 0.18 %: **our control this session is 20.26–20.30
+  ms/token (49.3–49.4 t/s)**, inside the recorded session-control band (20.1–20.4).
+
+### (b) Basalt layer-split 8,20,34, spec 0 (`-- --layer-split 8,20,34 --decode-timing`)
+
+Run 12:24:38–12:30:33, engine ready 31 s; log `<logs>/basalt-split0/engine.log`.
+
+- Mechanism (engine.log): `basalt: multi-gpu: 4 cards alike; ms per window: expert tier 24.4,
+  layer split 28.3, tensor parallel 22.8 (not built); picked expert tier` then `basalt: layer split
+  forced on (the price model picked expert tier)`; `layer split across 4 GPUs: CUDA0, then
+  CUDA1,2,3 (split 8,20,34)`; `layer split: layers 0-7 (CUDA0), 8-19 (CUDA1), 20-33 (CUDA2),
+  34-47 (CUDA3), one hand-off per window`.
+- Placement: **VRAM 49.0 GiB (77 %) + RAM 14.3 GiB (23 %), peer GPU 0.0, file (SSD) 0.0 GiB
+  (0 %) — 63.3 GiB in all**; cache slots CUDA0 4096, CUDA1 5121/6144, CUDA2 5037/7168, CUDA3
+  4787/7168 (`19041 resident experts`, `resident RAM mode: 25.68 GiB of experts in RAM`); decode
+  `0 blob reads from the file` (11.1 MB startup only).
+- Captured 1-token windows per stage: **29 / 55 / 61 / 68 programmatic dependent launches** (one
+  per stage; 213 total); `basalt verify: window up to 2 tokens, 53.6 MiB of device buffers (100%
+  VRAM resident: zero-doorbell graph)`.
+
+| fixture | rep 1 t/s / ms/tok | rep 2 t/s / ms/tok | mean ± sd t/s | mean ms/tok | verify median r1/r2 | tokens r1/r2 |
+|---|---:|---:|---:|---:|---:|---:|
+| conv | 60.177 / 16.618 | 59.852 / 16.708 | 60.01 ± 0.23 | 16.663 | 15.794 / 15.722 | 991 / 1128 |
+| struct | 59.410 / 16.832 | 60.121 / 16.633 | 59.77 ± 0.50 | 16.733 | 16.083 / 15.944 | 7230 / 7230 |
+| prose | 59.742 / 16.739 | 60.568 / 16.511 | 60.15 ± 0.58 | 16.625 | 15.791 / 15.669 | 1193 / 1200 |
+
+(`drafted: 0, accepted: 0, mean_t: 1, tokens_per_window: 1` throughout, `windows == tokens`.)
+`--decode-timing` at T=1 (prose r2 verbatim; the other five requests have the same shape):
+
+```
+16.51 ms/window = verify 15.74 (GPU-reach wait 0.00 + per-layer host 0.00 [plan 0.02 actq 0.01 jobs 0.00 CPU 0.55] + stage 0.19) + commit/emit 0.00 + draft 0.50; per layer-window: CPU experts 0.17 (0.17 entries), VRAM hits 8.16, PCIe 0.00
+```
+
+Range over the six requests: verify 15.74–16.16, GPU-reach wait 0.00, per-layer host 0.00, plan
+0.02–0.03, actq 0.01, jobs 0.00, CPU 0.45–1.04, stage 0.00–0.29, commit/emit 0.00, draft
+0.50–0.52; per layer-window CPU experts 0.12–0.28 (entries same), VRAM hits 8.05–8.21, PCIe
+0.00. The itemised terms sum to ~0.7–1.2 ms of verify; the remaining ~14.5–15.3 ms is the four
+stages' own GPU work, un-itemised by this build (no `st0..st3` lines; same binary as §3). The
+~0.5 ms `draft` term at spec 0 appears only in split mode (0.01–0.02 in expert tier).
+
+**Raw decode under both mechanisms (spec 0, settled):** expert tier 16.32–16.57 ms/token (prose
+16.44–16.55); layer split 8,20,34 16.51–16.84 ms/token (means 16.663 / 16.733 / 16.625). Both sit
+in **16.4–16.8 ms/token (~60 t/s)**; the 15.3–16.1 inferred range is not reproduced by either.
+
+**Same-session gap (updated):** our control 20.26–20.30 ms/token vs basalt raw 16.44–16.84
+(prose 16.44–16.74): **3.5–3.9 ms/token, 1.21–1.24×** (20.28 − 16.49 = 3.79 ms / 1.23× expert
+tier; 20.28 − 16.63 = 3.66 ms / 1.22× split).
+
+## 8. Follow-ups / open
+
+- The pp4 per-stage line would require a build from branch `pp4` (commit `37c3163d`; not
+  `/home/gary/opt/basalt/bin` and not `git/bin`); not built/run here (never write under
+  `/home/gary/opt/basalt`).
+- The served `--layer-split 9,21,35 --split-device 2,3,1 --resident-budget-gib 37` config and the
+  newer `/home/gary/opt/basalt/git/bin/basalt` (v0.5.6-14-g009e501a) were not measured; this lane
+  measured the binary the task named (`/home/gary/opt/basalt/bin/basalt-bench`, engine
+  `v0.2.0-14-gebe016fc30`).
+
+## 9. Logs (paths, sizes; total 2.2 MB)
 
 `/home/gary/dev/inferno/.agents/worktrees/slot-19/.agents/tasks/w13-bmeas-logs/`
 - `basalt-spec0.json` (4.5 KB), `basalt-spec0.stderr` (978 B), `basalt-spec0/engine.log` (46 KB), `basalt-spec0/draft.log` (651 KB)
 - `basalt-spec8.json` (5.7 KB), `basalt-spec8.stderr` (1.0 KB), `basalt-spec8/engine.log` (48 KB), `basalt-spec8/draft.log` (314 KB)
-- `ours-control1.log.gz` (147 KB; uncompressed 2.86 MB), `ours-control2.log.gz` (143 KB, voided), `.agents/perf/ledger.jsonl` (2 lines, 8 KB)
-- session environment snapshots in `/tmp/w13bmeas-session.out`; script `/tmp/w13bmeas-session.sh`
+- `basalt-split0.json` (4.5 KB), `basalt-split0.stderr` (1.5 KB), `basalt-split0/engine.log` (54 KB), `basalt-split0/draft.log` (645 KB)
+- `ours-control1.log.gz` (147 KB), `ours-control2.log.gz` (143 KB, voided), `ours-control-post-slot20.log.gz` (145 KB); ledger snapshots `.agents/perf/ledger.jsonl` and `ours-control-post-slot20.ledger.jsonl`
+- session environment snapshots in `/tmp/w13bmeas-session.out` and `/tmp/w13bmeas-session2.out`; scripts `/tmp/w13bmeas-session.sh`, `/tmp/w13bmeas-session2.sh`
+
