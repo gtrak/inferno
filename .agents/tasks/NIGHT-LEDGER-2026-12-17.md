@@ -1795,3 +1795,14 @@ recorded / 2.80 basalt.
 (k=2 ceiling T=3.0; p 0.897/0.824/0.721; suffix structured match 42 %).
 Next recommended: bracketed verify-only paired window at k=2/3/4 (A2 on/off) to settle the
 6.7–8.4 ms served row vs 4.92 recorded; then row-cost/base-residual/acceptance lanes.
+
+## 22:45 (12-19) — "keep going" → W13-KDEPTH + W13-ROWCOST dispatched (deepseek-flash)
+
+Goal stays basalt production 100+ t/s (measured 101.8 / 161–184 / 104–121). On the stack we are off
+52.4/52.8/50.5, MTP k=2 adaptive 71.0/67.1/55.5 t/s. Two levers dispatched:
+- **W13-KDEPTH** (slot-16 `06a79ef2`): sweep fixed MTP k=1,2,3,4,8 + adaptive on A/B/structured:
+  per-position acceptance p1..pk, T(k), round wall, verify/draft walls, tok/s; check `AdaptiveDepth`'s
+  ms_per_token fit (rows 2..4) against the measured served row cost; retune if it pays.
+- **W13-ROWCOST** (slot-20 `9ba2c558`): attribute the served marginal verify row 6.7–8.4 ms (vs 4.92
+  recorded / 2.80 basalt) + draft wall into families (attention/indexer, MoE expert union, GDN,
+  hyper, dense, head, copies, host gap), explain the discrepancy, name/attack the biggest term.
