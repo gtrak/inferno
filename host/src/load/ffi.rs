@@ -1558,8 +1558,10 @@ pub fn q8_scales_f16() -> bool {
 
 /// The scale region's bytes for the f32 scales the core's quantiser returns:
 /// their little-endian f32 words in the shipped layout, or their little-endian
-/// **f16** halves under the arm - the same `@floatCast` rounding the core
-/// narrows with (`dense_int8.narrowScales`).
+/// **f16** halves under the arm. Under the arm the core's quantiser already
+/// returns exact f16 values (`dense_int8.f16BlockScale`), so this conversion is
+/// the lossless 2-byte encoding; `f32_to_f16_bits` is the same round-to-nearest-
+/// even the f32 layout's narrowing uses and catches any drift from it.
 ///
 pub fn q8_scale_region(scales: &[f32]) -> Vec<u8> {
     if q8_scales_f16() {
