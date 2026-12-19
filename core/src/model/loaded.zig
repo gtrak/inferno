@@ -7214,6 +7214,8 @@ pub const Model = struct {
             assert(layer < placement.layer_count);
 
             const stream = &self.model.exec_model.ple.stream;
+            var cold: [batch_slot_max]u32 = undefined;
+            var cold_len: usize = 0;
             for (selected) |expert| {
                 assert(expert < layer_expert_count);
                 const address = try self.tierAddressOf(layer, expert);
@@ -7223,11 +7225,17 @@ pub const Model = struct {
                 // pool's, so every slot it reads carries a marker; the shipped
                 // path reads the arena in place and marks only the pool.
                 if (self.stream or slot >= self.tier.hot_slot_count) {
-                    try self.tier.noteSlotRead(slot, stream);
+                    assert(cold_len < cold.len);
+                    cold[cold_len] = slot;
+                    cold_len += 1;
                 } else {
                     assert(!self.stream and slot < self.tier.hot_slot_count);
                 }
             }
+            // One marker for every slot the batch read: their products were
+            // queued together, so the whole batch shares one last-reader
+            // position (`ExpertTier.noteSlotReads`).
+            if (cold_len > 0) try self.tier.noteSlotReads(cold[0..cold_len], stream);
         }
 
         /// Rewrites the device route directory for one batch's planned moves:
@@ -7344,6 +7352,8 @@ pub const Model = struct {
             assert(route.hot_slots == self.tier.hot_slot_count);
             const local_layer = layer - route.first_layer;
             const stream = &self.model.exec_model.ple.stream;
+            var cold: [batch_slot_max]u32 = undefined;
+            var cold_len: usize = 0;
             for (slots) |slot| {
                 assert(slot != multi.no_slot);
                 assert(slot < self.tier.device_slot_count);
@@ -7361,12 +7371,18 @@ pub const Model = struct {
                 self.recordRouted(layer, expert);
                 if (slot >= self.tier.hot_slot_count) {
                     self.cold_selected += 1;
-                    try self.tier.noteSlotRead(slot, stream);
+                    assert(cold_len < cold.len);
+                    cold[cold_len] = slot;
+                    cold_len += 1;
                 } else {
                     assert(slot < self.tier.hot_slot_count);
                     self.hot_selected += 1;
                 }
             }
+            // One marker for every cold slot the route read: all their
+            // products were queued before this call, so they share one
+            // last-reader position (`ExpertTier.noteSlotReads`).
+            if (cold_len > 0) try self.tier.noteSlotReads(cold[0..cold_len], stream);
         }
 
         /// The compute-stream half of the pipeline: before this expert's bytes
