@@ -1593,3 +1593,18 @@ Logs `.agents/worktrees/slot-19/.agents/tasks/w13-bmeas-logs/` (W13-BMEAS sessio
 | forced layer split 8,20,34 | 16.51–16.74 (59.7–60.6) | 16.51–16.84 |
 | **served layer split 9,21,35 (budget 37)** | **17.03 (58.73)** | **16.78–17.03** |
 | ours (same sessions) | 20.17–20.30 (49.3–49.6) | — |
+
+## 13:20 (12-19) — operator: work down the biggest component gaps → W13-A2 + W13-MOESEAM dispatched (deepseek-flash)
+
+Gap list after the measurements (ms/token, addressable):
+| gap | measured | lane |
+|---|---:|---|
+| route-readback seam (48 × 22 µs) | 1.06 (A1 took 0.2475) | **W13-A2** (slot-16 `d91c2458`): drop the sync, INFERNO_ROUTE_SPECULATIVE default off, rollback on miss, miss-rate gate ≤0.017/token |
+| MoE-internal seams | 0.87 (real) | **W13-MOESEAM** (slot-15 `609c4a8a`): (A) 444 per-slot read-marker cuEventRecord → coalesce 1/layer (~0.33); (B) host-issue idle at shared-expert seams (~0.50) |
+| selection-list readback seams | 0.18 | next |
+| device per-launch transitions (775) | 0.65 | next (launch count) |
+| in-kernel room | 3.40 | mostly floor; bf16_rows grid ~0.15–0.2 real |
+| bytes | — | barred by T=66 KLD gates |
+
+Both lanes branch off 8f2ad22 (A1 tree), gate in one lock session each with paired 3×3 bursts, digest ×2,
+ids, lane-gate.
