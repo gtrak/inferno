@@ -1353,3 +1353,23 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
 - **Queue tonight**: W12-BUYBACK holds the lock (T=66 down-only arm at chunk 23/100 at 02:07, then its
   gates); W11-Q8S (56d4ebba) next with its T=66 pair; W13-GAP (c6f8dcca) then the census; W13-DS
   (5f8d516a, CPU-only) designs the 2.82 ms non-kernel removal (device-side route + persistent graph).
+
+## 02:30 (12-19) — W13-DS design merged (0bf43f7); W13-RELAY (49335f73) + W13-ROUTE (3120b766) dispatched
+
+- **W13-DS (`c5e7d85`, merged 0bf43f7)**: the 2.82 ms non-kernel term reconciled from the record:
+  **1.17 per-command device turnaround** (1,027 × 1.14 µs; measured twice: W6-TAIL3 fold 1.22 µs,
+  audit bracket 1.14 µs) + **0–1.26 token-boundary relay** (W2-D: relay 21.534 → 22.792 = 1.26 ms;
+  unmeasured on today's tree; includes an unconditional per-rank, per-forward `arena rank=…` stderr
+  print at loaded.zig:7812!) + **0.25–0.45 hop rendezvous** (3/token) + **0.34–0.40 per-layer host
+  drains** (48 × 7 µs) + 0.1–0.2 head band/argmax = 1.86–3.12 (W10-BASE residual 2.82).
+  Launch inventory: 1,027 launches = 48 × (19 GDN / 27 indexed) + 19 outside; **955/1,027 (93.0 %)
+  already have token-invariant launch args**; 72 (7.0 %) carry `past`; the two routed grouped GEMVs
+  are already arg-invariant (fixed table pointer; only contents vary).
+  Chosen: **device-side route consumption A1→A2** (A1 −0.2 ms; A2 −0.4 more; needs S0a/S0c), graph S4
+  only if S0a ≥ 0.8 µs/node (−0.1 to −1.17 ms); **the largest untapped term is the relay+hop lane
+  (0.5–1.7 ms)**, cheap host-path work. Honest ceiling (a)+(b)+bytes: 16.4–18.5 ms (54–61 t/s).
+- **W13-RELAY** (resumed W13-DS session, `49335f73`, slot-19): S0b relay+hop readout in perfbench,
+  S0a graph-absorb probe, S0c 2-stream capture probe, gate the `arena rank=` print; one short
+  (≤8 min) lock window placed right after W13-GAP, ahead of W11-Q8S.
+- **W13-ROUTE** (slot-16, `3120b766`): S1 build — device tables + `moe_route_resolve` + A1 path
+  in exec.zig + provider directory writes + tests; CPU only until the queue frees.
