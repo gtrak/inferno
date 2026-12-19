@@ -3450,11 +3450,15 @@ pub const Model = struct {
         assert(self.hc_scratch.bytes >= bytes);
     }
 
-    /// Allocates the bf16 mirror of one block's two hc8 hyper mix matrices,
+    /// Allocates the bf16 mirror of one block's hc8 hyper mix matrices,
     /// **only when the arm is on**: with `INFERNO_HYPER_HC8` off the matrices
     /// are bf16 as they lie and the prefill forms read them where they are, so
-    /// the 13.1 MB is not spent. Beside the arena like `hc_scratch`, for the
+    /// the 6.55 MB is not spent. Beside the arena like `hc_scratch`, for the
     /// same reason: it must not enter the carve's arithmetic.
+    ///
+    /// **One matrix**, which is what the whitelist claims: `hyper_hc8.collect`
+    /// takes the `down` matrices only, so a block has at most one converted
+    /// matrix and `widenHyperMixHc8` reuses the same words for it every block.
     fn allocateHyperMirror(self: *Model) !void {
         assert(self.hc8_mirror.pointer == 0);
         assert(self.hc8_mirror.bytes == 0);
@@ -3462,7 +3466,7 @@ pub const Model = struct {
         if (!hyper_hc8.enabled()) return;
         const words: u64 = @as(u64, self.config.hyper_size()) *
             self.config.hc_lowrank;
-        const bytes: u64 = 2 * words * bf16_bytes;
+        const bytes: u64 = words * bf16_bytes;
         assert(bytes > 0);
         self.hc8_mirror = try cuda_context.DeviceBuffer.allocate(
             glue.allocationBytes(bytes),
@@ -3499,12 +3503,22 @@ pub const Model = struct {
         const words_up: u64 = @as(u64, weights.mix_up.rows()) *
             weights.mix_up.cols();
         assert(words_down > 0 and words_up > 0);
-        assert((words_down + words_up) * bf16_bytes <= self.hc8_mirror.bytes);
         assert(words_down <= std.math.maxInt(u32));
         assert(words_up <= std.math.maxInt(u32));
         const stream = self.ple.stream.handle;
+        // The mirror holds one matrix and the whitelist converts at most one a
+        // block, so a block with both matrices converted is refused here rather
+        // than overflowing the mirror.
+        if (weights.mix_down == .hc8 and weights.mix_up == .hc8) {
+            return error.Hc8MirrorTooSmall;
+        }
         const down_at = self.hc8_mirror.pointer;
-        const up_at = down_at + words_down * bf16_bytes;
+        const up_at = down_at;
+        if (words_down * bf16_bytes > self.hc8_mirror.bytes or
+            words_up * bf16_bytes > self.hc8_mirror.bytes)
+        {
+            return error.Hc8MirrorTooSmall;
+        }
         if (weights.mix_down == .hc8) {
             const down = weights.mix_down.hc8;
             try elementwise.launchHyperHc8Dequant(
