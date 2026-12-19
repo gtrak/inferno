@@ -16,6 +16,11 @@ N=.agents/notes/w12-buyback
 mkdir -p "$N" /tmp/w12
 echo "=== batch start $(date) load $(cut -d' ' -f1-3 /proc/loadavg)"
 
+# The tree moved after the binaries were last built; rebuild under the lock so
+# the arms measure HEAD (rule 10: no build while another lane measures).
+timeout 1800 cargo build --workspace --release > "$N/build.log" 2>&1
+echo "build exit=$? $(date) $(git rev-parse --short HEAD)"
+
 echo "=== 1. T=66 100-chunk ARM (INFERNO_HYPER_HC8=1) $(date)"
 INFERNO_HYPER_HC8=1 timeout 5400 ./target/release/qualitygate --base "$BASE" \
   --chunks 100 --kld-t 66 --out /tmp/w12/kldT66-down > "$N/kldT66-down.log" 2>&1
