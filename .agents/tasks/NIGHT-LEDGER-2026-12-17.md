@@ -1538,3 +1538,13 @@ Logs `.agents/worktrees/slot-19/.agents/tasks/w13-bmeas-logs/` (W13-BMEAS sessio
 - graph device-bound probes (4096x1 / 16384x1 / 512x256) running; paired A1 wall interleaved
   3× each: pair 1 control 1298.324 ms vs A1 arm 1282.547 ms (20.286 → 20.040 = **−0.247 ms**);
   MoE-internal seam test in the same batch.
+
+## 12:45 (12-19) — operator: measure basalt's PRODUCTION layer-split config → W13-BMEAS2 dispatched
+
+- The served config (PACK-COMPARISON.md) is `--layer-split 9,21,35 --split-device 2,3,1
+  --resident-budget-gib 37 --short-read 64 --ple-io direct --kv fp16 --max-context 262144
+  --adapt-swaps 96 --resident-experts --suffix-draft 8 --vram-reserve-mib 320 --peer-reserve-mib 320`
+  (their spec-8 table: 121 conv / 203 struct / 102 prose, prefill 16k 2298) — neither the default
+  expert tier nor the forced 8,20,34 cut we measured.
+- **W13-BMEAS2** (slot-19, `8f0730f1`, deepseek-flash): served config at `--spec 0` (raw) + spec-8
+  sanity + our same-session control; append §8 to BASALT-MEASURED-2026-12-19.md.
