@@ -1373,3 +1373,21 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   (≤8 min) lock window placed right after W13-GAP, ahead of W11-Q8S.
 - **W13-ROUTE** (slot-16, `3120b766`): S1 build — device tables + `moe_route_resolve` + A1 path
   in exec.zig + provider directory writes + tests; CPU only until the queue frees.
+
+## 02:40 (12-19) — W12-BUYBACK down-only hc8 T=66 arm: 0.05604, FAILS the bar (0.00036 outside)
+
+- **Measured** (W12-BUYBACK batch, INFERNO_HYPER_HC8=1 down-only whitelist, 97 of 194 matrices):
+  T=66 100-chunk **KLD 0.05604** vs bar 0.05568 → **+0.00122 vs the recorded control 0.05482**
+  (predicted +0.00039–0.00049). Same top-1 92.16 % (bar 92.26 %), PPL 3.2870 vs base 3.2733.
+  → default stays OFF; the down-only hc8 arm is DEAD at the bar.
+- **The model error**: the k·Σerr² energy-share split inverted the sensitivity. Full hc8 measured
+  +0.00161 (ΔE 150.83) vs down-only measured +0.00122 (ΔE 37.0): the `down` matrices carry
+  ~76 % of the real KLD cost at 24.5 % of the energy share. By subtraction the `up` half costs
+  ≈ +0.00039 (24 %).
+- **Next arm steered** (W12-BUYBACK): up-only whitelist (attn_mix_up + mlp_mix_up + mixer_mix_up =
+  97 of 194), same hc8 per-32 f16 format/kernels, distinct switch, default OFF; T=66 100-chunk arm
+  (~45 min behind W11-Q8S) — prediction Δ +0.00039 → 0.05521 (inside 0.00047), −295 MB, ≈ −0.36 ms.
+  If it fails too, hyper hc8 per-32 is closed (only block-width per-8/per-16 remain).
+- W12-BUYBACK's batch continues: decode burst (control median 1293.636 ms/64 = 20.21 ms/token this
+  session — box drift +1.4 % vs 19.935; arm vs control is the paired read), digest ×2, kernel
+  suites, audit pair. W13-GAP census + W11-Q8S T=66 pair are queued behind.
