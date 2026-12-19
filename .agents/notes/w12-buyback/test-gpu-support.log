@@ -1,25 +1,381 @@
 test-gpu-support
-+- run test
-   +- zig test ReleaseSafe native 2 errors
-src/model/exec.zig:3466:31: error: expected type 'bool', found 'error{HyperHc8ModeInvalid}!bool'
-        if (!hyper_hc8.enabled()) return;
-             ~~~~~~~~~~~~~~~~~^~
-src/model/exec.zig:3466:31: note: cannot convert error union to payload type
-src/model/exec.zig:3466:31: note: consider using 'try', 'catch', or 'if'
-src/weights/shard.zig:2707:37: error: expected type 'bool', found 'error{HyperHc8ModeInvalid}!bool'
-        .hc8 = if (hyper_hc8.enabled()) blk: {
-                   ~~~~~~~~~~~~~~~~~^~
-src/weights/shard.zig:2707:37: note: cannot convert error union to payload type
-src/weights/shard.zig:2707:37: note: consider using 'try', 'catch', or 'if'
-referenced by:
-    plan: src/weights/shard.zig:2309:41
-    test.the real checkpoint's layer-split plan gives each rank its own layers: src/weights/shard.zig:4545:33
-    1 reference(s) hidden; use '-freference-trace=3' to see all references
-error: the following command failed with 2 compilation errors:
-/usr/lib/zig0.14/bin/zig test -fPIC -OReleaseSafe --dep generated_cubins --dep golden_quant_nvfp4 --dep golden_quant_fp8_blockwise --dep fixtures_dir -Mroot=/home/gary/dev/inferno/.agents/worktrees/slot-20/core/src/c_api.zig -Mgenerated_cubins=/home/gary/dev/inferno/.agents/worktrees/slot-20/core/.zig-cache/o/4d87147c04bf0d9b07858640fd3468b7/generated_cubins.zig -Mgolden_quant_nvfp4=/home/gary/dev/inferno/.agents/worktrees/slot-20/tests/golden/quant/nvfp4_case.safetensors -Mgolden_quant_fp8_blockwise=/home/gary/dev/inferno/.agents/worktrees/slot-20/tests/golden/quant/fp8_blockwise_case.safetensors -Mfixtures_dir=/home/gary/dev/inferno/.agents/worktrees/slot-20/core/.zig-cache/c/6d1e93f5ac7b25af65d06c54a29e294b/options.zig -lc --test-filter kernels.ple. --test-filter kernels.gdn. --test-filter model.tiny_check. --test-filter model.exec. --test-filter model.generate. --test-filter model.load. --test-filter model.glue. --test-filter model.loaded. --test-filter model.handles. --test-filter model.runtime_check. --test-filter model.state. --test-filter model.snapshot. --test-filter model.checkpoint. --test-filter hw. --test-filter weights.shard. --test-filter weights.load_api. --test-filter mem.module_reserve. --cache-dir /home/gary/dev/inferno/.agents/worktrees/slot-20/core/.zig-cache --global-cache-dir /home/gary/.cache/zig --name test --zig-lib-dir /usr/lib/zig0.14/lib/ --listen=- 
-Build Summary: 14/17 steps succeeded; 1 failed
-test-gpu-support transitive failure
-+- run test transitive failure
-   +- zig test ReleaseSafe native 2 errors
-error: the following build command failed with exit code 1:
-/home/gary/dev/inferno/.agents/worktrees/slot-20/core/.zig-cache/o/4870e9705dc3ca774cdffa544266e3f4/build /usr/lib/zig0.14/bin/zig /usr/lib/zig0.14/lib /home/gary/dev/inferno/.agents/worktrees/slot-20/core /home/gary/dev/inferno/.agents/worktrees/slot-20/core/.zig-cache /home/gary/.cache/zig --seed 0x91869875 -Z4a8d72e7837dae40 test-gpu-support
++- run test stderr
+169 252 39 151 132 239 223 20 198 120 47 121 121 144 96 19 
+forward: layer 2 is not finite; the walk stops here
+  decode prologue conv history 0 of 122880 bytes differ
+  decode prologue conv output  0 of 20480 bytes differ
+  decode prologue query        0 of 8192 bytes differ
+  decode prologue key          0 of 8192 bytes differ
+  decode prologue value        0 of 24576 bytes differ
+  decode prologue beta         0 of 192 bytes differ
+  decode prologue decay        0 of 192 bytes differ
+  decode prologue rows conv history 0 of 122880 bytes differ
+  decode prologue rows conv output  0 of 81920 bytes differ
+  decode prologue rows query        0 of 32768 bytes differ
+  decode prologue rows key          0 of 32768 bytes differ
+  decode prologue rows value        0 of 98304 bytes differ
+  decode prologue rows beta         0 of 768 bytes differ
+  decode prologue rows decay        0 of 768 bytes differ
+gdn vs the fp32 CPU oracle (f32 q/k/v, bf16 store, fp32 state)
+  beta    S=1     [0.4674, 0.5629]   g [-18.2748, -3.4981]
+  conv        S=1     scaled 2.746e-3  abs 1.277e-5  ref 4.651e-3  0/160
+  prefill     S=1     scaled 2.041e-3  abs 1.781e-7  ref 8.727e-5  0/96
+  state       S=1     scaled 0.000e0  abs 0.000e0  ref 1.656e-3  1536/1536
+  gate_norm   S=1     scaled 2.478e-3  abs 9.523e-5  ref 3.842e-2  0/96
+  chain       S=1     scaled 2.478e-3  abs 9.523e-5  ref 3.842e-2  0/96
+  chain-f32   S=1     scaled 4.709e-3  abs 1.811e-4  ref 3.846e-2  0/96
+  beta    S=63    [0.3815, 0.5965]   g [-20.9346, -2.9410]
+  conv        S=63    scaled 1.981e-3  abs 3.037e-5  ref 1.533e-2  1/10080
+  prefill     S=63    scaled 2.147e-3  abs 1.654e-6  ref 7.702e-4  0/6048
+  state       S=63    scaled 6.511e-8  abs 2.328e-10  ref 3.576e-3  1051/1536
+  gate_norm   S=63    scaled 2.524e-3  abs 8.757e-4  ref 3.470e-1  1/6048
+  chain       S=63    scaled 2.524e-3  abs 8.757e-4  ref 3.470e-1  1/6048
+  chain-f32   S=63    scaled 5.352e-3  abs 1.853e-3  ref 3.462e-1  0/6048
+  beta    S=64    [0.4081, 0.5918]   g [-20.6821, -2.8866]
+  conv        S=64    scaled 1.853e-3  abs 2.985e-5  ref 1.610e-2  0/10240
+  prefill     S=64    scaled 3.182e-3  abs 1.885e-6  ref 5.926e-4  1/6144
+  state       S=64    scaled 6.967e-8  abs 2.328e-10  ref 3.342e-3  1123/1536
+  gate_norm   S=64    scaled 1.860e-3  abs 5.620e-4  ref 3.022e-1  0/6144
+  chain       S=64    scaled 1.860e-3  abs 5.620e-4  ref 3.022e-1  0/6144
+  chain-f32   S=64    scaled 4.871e-3  abs 1.478e-3  ref 3.035e-1  0/6144
+  beta    S=65    [0.4185, 0.6124]   g [-21.6165, -2.8488]
+  conv        S=65    scaled 2.073e-3  abs 3.321e-5  ref 1.602e-2  0/10400
+  prefill     S=65    scaled 3.221e-3  abs 1.884e-6  ref 5.851e-4  0/6240
+  state       S=65    scaled 9.459e-8  abs 2.328e-10  ref 2.462e-3  1106/1536
+  gate_norm   S=65    scaled 2.154e-3  abs 6.423e-4  ref 2.982e-1  0/6240
+  chain       S=65    scaled 2.154e-3  abs 6.423e-4  ref 2.982e-1  0/6240
+  chain-f32   S=65    scaled 4.161e-3  abs 1.245e-3  ref 2.991e-1  0/6240
+  beta    S=128   [0.3869, 0.6141]   g [-21.7468, -2.9528]
+  conv        S=128   scaled 2.626e-3  abs 4.667e-5  ref 1.778e-2  1/20480
+  prefill     S=128   scaled 2.602e-3  abs 1.906e-6  ref 7.325e-4  0/12288
+  state       S=128   scaled 6.218e-8  abs 1.164e-10  ref 1.872e-3  1085/1536
+  gate_norm   S=128   scaled 2.523e-3  abs 9.311e-4  ref 3.691e-1  1/12288
+  chain       S=128   scaled 2.523e-3  abs 9.311e-4  ref 3.691e-1  1/12288
+  chain-f32   S=128   scaled 3.951e-3  abs 1.462e-3  ref 3.700e-1  0/12288
+  beta    S=1024  [0.3674, 0.6198]   g [-21.9166, -2.7482]
+  conv        S=1024  scaled 2.775e-3  abs 5.135e-5  ref 1.851e-2  4/163840
+  prefill     S=1024  scaled 2.591e-3  abs 3.392e-6  ref 1.309e-3  1/98304
+  state       S=1024  scaled 1.361e-7  abs 2.328e-10  ref 1.710e-3  1055/1536
+  gate_norm   S=1024  scaled 2.130e-3  abs 1.287e-3  ref 6.042e-1  0/98304
+  chain       S=1024  scaled 2.130e-3  abs 1.287e-3  ref 6.042e-1  0/98304
+  chain-f32   S=1024  scaled 4.847e-3  abs 2.921e-3  ref 6.025e-1  0/98304
+prefill vs S decode steps (f32 q/k/v, bf16 store, fp32 state)
+  conv    S=1     prefill and 1 decode steps identical, ring identical
+  output  S=1     worst position 0     scaled 0.000e0  (all 0.000e0)
+  state   S=1     scaled 0.000e0
+  decode vs the oracle's recurrent rule
+  decode      S=1     scaled 2.545e-3  abs 9.844e-5  ref 3.867e-2  0/96
+  dec-state   S=1     scaled 0.000e0  abs 0.000e0  ref 1.656e-3  1536/1536
+  conv    S=63    prefill and 63 decode steps identical, ring identical
+  output  S=63    worst position 26    scaled 7.947e-8  (all 1.072e-8)
+  state   S=63    scaled 1.303e-7
+  decode vs the oracle's recurrent rule
+  decode      S=63    scaled 2.443e-3  abs 8.478e-4  ref 3.470e-1  1/6048
+  dec-state   S=63    scaled 6.513e-8  abs 2.328e-10  ref 3.575e-3  1148/1536
+  conv    S=64    prefill and 64 decode steps identical, ring identical
+  output  S=64    worst position 0     scaled 0.000e0  (all 0.000e0)
+  state   S=64    scaled 1.753e-7
+  decode vs the oracle's recurrent rule
+  decode      S=64    scaled 1.874e-3  abs 5.661e-4  ref 3.022e-1  0/6144
+  dec-state   S=64    scaled 7.013e-8  abs 2.328e-10  ref 3.320e-3  1130/1536
+  conv    S=65    prefill and 65 decode steps identical, ring identical
+  output  S=65    worst position 40    scaled 7.398e-6  (all 1.596e-6)
+  state   S=65    scaled 9.440e-8
+  decode vs the oracle's recurrent rule
+  decode      S=65    scaled 2.116e-3  abs 6.311e-4  ref 2.982e-1  0/6240
+  dec-state   S=65    scaled 4.720e-8  abs 1.164e-10  ref 2.467e-3  1122/1536
+  conv    S=128   prefill and 128 decode steps identical, ring identical
+  output  S=128   worst position 66    scaled 7.530e-4  (all 4.134e-5)
+  state   S=128   scaled 1.250e-7
+  decode vs the oracle's recurrent rule
+  decode      S=128   scaled 2.543e-3  abs 9.384e-4  ref 3.690e-1  0/12288
+  dec-state   S=128   scaled 6.252e-8  abs 1.164e-10  ref 1.862e-3  1197/1536
+  conv    S=1024  prefill and 1024 decode steps identical, ring identical
+  output  S=1024  worst position 44    scaled 4.883e-4  (all 1.008e-4)
+  state   S=1024  scaled 6.802e-8
+  decode vs the oracle's recurrent rule
+  decode      S=1024  scaled 2.075e-3  abs 1.254e-3  ref 6.042e-1  0/98304
+  dec-state   S=1024  scaled 6.802e-8  abs 1.164e-10  ref 1.711e-3  1124/1536
+gdn at the model's head dimensions (16x128 key, 48x128 value)
+  beta    S=3     [0.3287, 0.7469]   g [-5.7593, -0.0925]
+  conv        S=3     scaled 2.377e-3  abs 1.352e-3  ref 5.690e-1  25/30720
+  prefill     S=3     scaled 2.351e-3  abs 7.525e-6  ref 3.200e-3  12/18432
+  state       S=3     scaled 8.158e-6  abs 8.084e-7  ref 9.909e-2  7305/786432
+  gate_norm   S=3     scaled 2.022e-3  abs 2.554e-3  ref 1.263e0  13/18432
+  chain       S=3     scaled 2.022e-3  abs 2.554e-3  ref 1.263e0  13/18432
+  chain-f32   S=3     scaled 4.883e-3  abs 6.177e-3  ref 1.265e0  12/18432
+  output  S=3     worst position 2     scaled 1.543e-3  (all 1.543e-3)
+  state   S=3     scaled 8.120e-6
+  decode vs the oracle's recurrent rule
+  decode      S=3     scaled 2.022e-3  abs 2.554e-3  ref 1.263e0  12/18432
+  dec-state   S=3     scaled 7.519e-8  abs 7.451e-9  ref 9.909e-2  475122/786432
+gdn vs the HF golden trace (layer 0, 12 tokens)
+  hf-golden   S=12    scaled 0.000e0  abs 0.000e0  ref 1.895e-1  1152/1152
+  hf-f32      S=12    scaled 4.248e-3  abs 8.082e-4  ref 1.903e-1  0/1152
+  two inputs  S=64    differ by scaled 1.298e0  abs 4.717e-1
+  padded key  S=56    8 padding rows, 5376 live outputs, no over-read
+  gdn_decode_reg_state  48 blocks x 128 threads, 1664 B shared  0 of 6144 output bits and 0 of 786432 state bits differ
+  gdn_decode_reg_state_rows  tokens=2  0 of 12288 output bits and 0 of 786432 state bits differ
+  gdn_decode_reg_state_rows  tokens=3  0 of 18432 output bits and 0 of 786432 state bits differ
+  gdn_decode_reg_state_rows  tokens=5  0 of 30720 output bits and 0 of 786432 state bits differ
+n-gram ids of token 0: { 408, 1241, 2218, 3109 }
+n-gram ids of token 5: { 537, 1882, 2968, 4024 }
+tiny table: 2 shards, 2032 rows/shard, 32 B/row, f32
+real table: 128 shards, 2500012 rows/shard, 53.7 GB on disk, 160 B/row, f8_e4m3
+e4m3 cast: 256 codes decoded exactly, scale 41.999
+  ple project rows 4x6, 5 rows: byte-identical to one launch per row (permuted), at stride 12 offset 3
+layer1/ple/embeddings              max_abs_err 0.000e0 max|ref| 5.831e-2 scaled 0.000e0
+layer1/ple/embeddings (golden)     max_abs_err 0.000e0 max|ref| 5.831e-2 scaled 0.000e0
+layer1/ple/key_normed              max_abs_err 4.768e-7 max|ref| 3.268e0 scaled 1.459e-7
+layer1/ple/key_normed (golden)     max_abs_err 7.153e-7 max|ref| 3.268e0 scaled 2.189e-7
+layer1/ple/query_normed            max_abs_err 4.768e-7 max|ref| 3.977e0 scaled 1.199e-7
+layer1/ple/query_normed (golden)   max_abs_err 7.153e-7 max|ref| 3.977e0 scaled 1.799e-7
+layer1/ple/value                   max_abs_err 9.313e-10 max|ref| 9.151e-3 scaled 1.018e-7
+layer1/ple/value (golden)          max_abs_err 1.863e-9 max|ref| 9.151e-3 scaled 2.036e-7
+layer1/ple/gate                    max_abs_err 4.768e-7 max|ref| 1.452e0 scaled 3.283e-7
+layer1/ple/gate (golden)           max_abs_err 2.980e-7 max|ref| 1.452e0 scaled 2.052e-7
+layer1/ple/gated_value             max_abs_err 9.313e-10 max|ref| 6.473e-3 scaled 1.439e-7
+layer1/ple/gated_value (golden)    max_abs_err 1.630e-9 max|ref| 6.473e-3 scaled 2.518e-7
+layer1/ple/gated_value_normed      max_abs_err 7.153e-7 max|ref| 3.324e0 scaled 2.152e-7
+layer1/ple/gated_value_normed (golden) max_abs_err 7.153e-7 max|ref| 3.324e0 scaled 2.152e-7
+layer1/ple/out                     max_abs_err 3.576e-7 max|ref| 1.275e0 scaled 2.804e-7
+layer1/ple/out (golden)            max_abs_err 3.576e-7 max|ref| 1.275e0 scaled 2.804e-7
+layer1/ple/conv_out                max_abs_err 3.576e-7 max|ref| 1.274e0 scaled 2.807e-7
+layer1/ple/conv_out mean 3.2716e-2 std 1.8405e-1
+layer1/ple/out vs oracle           max_abs_err 3.576e-7 max|ref| 1.275e0 scaled 2.804e-7
+layer1/ple/out (golden)            max_abs_err 3.576e-7 max|ref| 1.275e0 scaled 2.804e-7
+layer1/ple/out mean 3.2688e-2 std 1.8411e-1
+decode/layer1/ple/embeddings       max_abs_err 0.000e0 max|ref| 3.175e-2 scaled 0.000e0
+decode/layer1/ple/embeddings (golden) max_abs_err 0.000e0 max|ref| 3.175e-2 scaled 0.000e0
+decode/layer1/ple/key_normed       max_abs_err 3.576e-7 max|ref| 2.383e0 scaled 1.501e-7
+decode/layer1/ple/key_normed (golden) max_abs_err 3.576e-7 max|ref| 2.383e0 scaled 1.501e-7
+decode/layer1/ple/query_normed     max_abs_err 2.384e-7 max|ref| 2.521e0 scaled 9.459e-8
+decode/layer1/ple/query_normed (golden) max_abs_err 4.768e-7 max|ref| 2.521e0 scaled 1.892e-7
+decode/layer1/ple/value            max_abs_err 4.657e-10 max|ref| 4.549e-3 scaled 1.024e-7
+decode/layer1/ple/value (golden)   max_abs_err 4.657e-10 max|ref| 4.549e-3 scaled 1.024e-7
+decode/layer1/ple/gate             max_abs_err 1.192e-7 max|ref| 1.136e0 scaled 1.049e-7
+decode/layer1/ple/gate (golden)    max_abs_err 1.192e-7 max|ref| 1.136e0 scaled 1.049e-7
+decode/layer1/ple/gated_value      max_abs_err 2.328e-10 max|ref| 1.114e-3 scaled 2.089e-7
+decode/layer1/ple/gated_value (golden) max_abs_err 2.328e-10 max|ref| 1.114e-3 scaled 2.089e-7
+decode/layer1/ple/gated_value_normed max_abs_err 2.384e-7 max|ref| 1.029e0 scaled 2.316e-7
+decode/layer1/ple/gated_value_normed (golden) max_abs_err 2.384e-7 max|ref| 1.029e0 scaled 2.316e-7
+decode/layer1/ple/out              max_abs_err 1.192e-7 max|ref| 9.188e-1 scaled 1.297e-7
+decode/layer1/ple/out (golden)     max_abs_err 1.192e-7 max|ref| 9.188e-1 scaled 1.297e-7
+decode/layer1/ple/conv_out         max_abs_err 1.192e-7 max|ref| 9.190e-1 scaled 1.297e-7
+decode/layer1/ple/conv_out mean 1.3163e-2 std 1.9329e-1
+decode/layer1/ple/out vs oracle    max_abs_err 1.192e-7 max|ref| 9.188e-1 scaled 1.297e-7
+decode/layer1/ple/out (golden)     max_abs_err 1.192e-7 max|ref| 9.188e-1 scaled 1.297e-7
+gate range [-1.4523e0, 1.1029e0] over 26 values (negative present: true)
+DBG resident before 1 after 0, read 82 us
+DBG evicted samples us: 8575 104 92 103 90 104 209 96 89 90 101 88 92 88 99 86 97 85 83 84 84 85 85 99
+n-gram gather on the real table (53.7 GB, 128 shards x 2500012 rows, 160 B/row): 16 rows = 2560 B requested per token
+  one row, page evicted:  p50 85 us p99 122 us  (0 of 512 evictions failed)
+  the same rows, warm:    p50 0 us p99 1 us  = the control for whether the eviction reached the device
+  16 evicted rows, 16 workers    p50    179 us  p99    324 us  max     854 us     14.2 MB/s requested     364.3 MB/s at page granularity
+  16 evicted rows, 1 worker      p50   1311 us  p99   2133 us  max    2247 us      2.0 MB/s requested      50.0 MB/s at page granularity
+  16 rows, no eviction, 16 w     p50    172 us  p99    275 us  max     318 us     14.9 MB/s requested     380.4 MB/s at page granularity
+  16 rows, no eviction, 1 w      p50   1268 us  p99   1431 us  max    1499 us      2.0 MB/s requested      51.7 MB/s at page granularity
+  concurrency win, evicted: 7.29x at p50, 6.57x at p99; cached: 7.36x at p50. The evicted and cached rows are the same token batch split in half (0 of 8192 evictions failed), so the pair says which regime the machine was in
+layer cost families rank=0 recorded_forward=0 launches=0 issued=0 dropped=0 untimed=0
+[default] (warn): read before write: kernel 'attention.apply_rope' reads 'rope_cos', which no data path has written since allocation or reset (4096 bytes at 0x1000)
+[default] (warn): read before write: kernel 'attention.apply_rope' reads 'attn_key', which no data path has written since allocation or reset (4096 bytes at 0x3000)
+[default] (warn): read before write: kernel 'attention.apply_rope' reads 'rope_cos', which no data path has written since allocation or reset (4096 bytes at 0x4000)
+[default] (warn): unknown buffer: kernel 'some.kernel' declares 'mystery' at 0x5000, which no allocation registered; the epoch check cannot judge it
+[default] (warn): context mismatch: kernel 'attention.apply_rope' declares 'rope_cos' at 0x8000, which belongs to context 0xa11ce as 'rope_cos'; the current context is context 0xb0b. Refusing a cross-context lookup: the address may belong to a different device's buffer.
+[default] (warn): read before write: kernel 'attention.apply_rope' reads 'rope_cos', which no data path has written since allocation or reset (4096 bytes at 0x9000)
+[default] (warn): guard band torn: 'index_scores' wrote past its payload at +0 bytes (payload 65536 bytes, band byte 90 != 165)
+[default] (warn): guarded free refused: buffer 'rope_cos' at 0x1000c600000 belongs to GPU0 (context 0x4ec3940), but the current context is context 0x4ec3941; not freeing another context's allocation
+kernel audit: this forward is 448 tokens, not the 1 INFERNO_KERNEL_AUDIT_TOKENS names; no event dump yet; the host tally reports this forward
+kernel audit host: 448-token forward, 0 launches issued, host launch time 0 us (0 ns each), forward 1.0000 ms
+kernel audit host: 1-token forward, 0 launches issued, host launch time 0 us (0 ns each), forward 1.0000 ms
+load: cannot type the checkpoint: FileNotFound
+dense fp8: 301 tensors, 7090995200 B bf16 -> 3545497600 B e4m3 + 5220352 B scales (0.5007 of the source), peak 636692480 B, convert 17441.9 ms, hash 1838.7 ms, nothing written
+dense fp8:   self_attn.q_proj x12: 754974720 B bf16 -> 377487360 B e4m3 + 589824 B scales
+dense fp8:   self_attn.k_proj x12: 31457280 B bf16 -> 15728640 B e4m3 + 24576 B scales
+dense fp8:   self_attn.v_proj x12: 31457280 B bf16 -> 15728640 B e4m3 + 24576 B scales
+dense fp8:   self_attn.o_proj x12: 377487360 B bf16 -> 188743680 B e4m3 + 122880 B scales
+dense fp8:   linear_attn.in_proj_qkv x36: 1887436800 B bf16 -> 943718400 B e4m3 + 1474560 B scales
+dense fp8:   linear_attn.in_proj_z x36: 1132462080 B bf16 -> 566231040 B e4m3 + 884736 B scales
+dense fp8:   linear_attn.out_proj x36: 1132462080 B bf16 -> 566231040 B e4m3 + 368640 B scales
+dense fp8:   mlp.shared_expert.gate_proj x48: 157286400 B bf16 -> 78643200 B e4m3 + 122880 B scales
+dense fp8:   mlp.shared_expert.up_proj x48: 157286400 B bf16 -> 78643200 B e4m3 + 122880 B scales
+dense fp8:   mlp.shared_expert.down_proj x48: 157286400 B bf16 -> 78643200 B e4m3 + 491520 B scales
+dense fp8:   lm_head x1: 1271398400 B bf16 -> 635699200 B e4m3 + 993280 B scales
+dense fp8: hash 30a434fcbf59556fde6afba7807624f1f4c848a65130312fa68e1c1dfde9f23d
+shard plan: VRAM reserve 0 B a rank (0 MiB from INFERNO_VRAM_RESERVE_MIB, 320 by default, the peer engine's figure); no rank plans past free - reserve
+shard plan: the chunk is derived from each rank's room, capped at the 1024-token measured optimum (ceiling 16384); INFERNO_CHUNK_TOKENS=N pins it
+shard plan: INFERNO_MICRO_BATCH=2048 sizes the forward arena to a 2048-token walk
+shard plan: INFERNO_HOP_DEPTH=2 - the layer split's producer may fill 2 slice(s) before waiting for a copy, at 1 extra residual buffer(s) per rank taken from the state reservation before the expert pool is sized (the per-rank line states the bytes)
+shard plan: the split reserves one token's route (480 slabs) for the fetch pool first and then up to one route (480) hot; a card that holds less than both keeps a 4th hot and the pool the rest
+shard plan: rank 0 vram 17179869184 B, modules 25165824 B
+shard plan: rank 1 vram 17179869184 B, modules 25165824 B
+shard plan: rank 2 vram 17179869184 B, modules 25165824 B
+shard plan: rank 3 vram 17179869184 B, modules 25165824 B
+shard plan: rank 0 hop ring 2 slot(s) = 41943040 B of the state reservation at the 1024-token walk, i.e. 15 slabs of the fetch pool not spent on experts
+shard plan: rank 1 hop ring 2 slot(s) = 41943040 B of the state reservation at the 1024-token walk, i.e. 15 slabs of the fetch pool not spent on experts
+shard plan: rank 2 hop ring 2 slot(s) = 41943040 B of the state reservation at the 1024-token walk, i.e. 15 slabs of the fetch pool not spent on experts
+shard plan: rank 3 hop ring 2 slot(s) = 41943040 B of the state reservation at the 1024-token walk, i.e. 15 slabs of the fetch pool not spent on experts
+plan api: 32592875520 B copied into 23338700800 B of arena (1204 converted extents), 6144 slabs, 52471644442 B mapping, slab 2764824 B, 897862112 B deferred
+shard: 2561 rows do not split over 4 ranks
+SKIP: the driver does not report 4 GPUs
+hot set: 480 slabs on a roomy card, 120 on one that fits 480 | chunk the load runs: shipped 1024 at 4,096 and 82 at 262,144; planned 1024 and 978 | room affords: 1370 / 82 / 2286 | shipped tier 16679829504 B at 256 K
+SKIP: the driver does not report 4 GPUs
+shard plan: layer ranges balanced: 14/12/10/12 layers by rank (INFERNO_SPLIT_RANGES=balanced|even, or a,b,c boundaries of which basalt's 9,21,35 is 9/12/14/13)
+shard plan: VRAM reserve 0 B a rank (0 MiB from INFERNO_VRAM_RESERVE_MIB, 320 by default, the peer engine's figure); no rank plans past free - reserve
+shard plan: the chunk is derived from each rank's room, capped at the 1024-token measured optimum (ceiling 16384); INFERNO_CHUNK_TOKENS=N pins it
+shard plan: INFERNO_MICRO_BATCH=2048 sizes the forward arena to a 2048-token walk
+shard plan: INFERNO_HOP_DEPTH=2 - the layer split's producer may fill 2 slice(s) before waiting for a copy, at 1 extra residual buffer(s) per rank taken from the state reservation before the expert pool is sized (the per-rank line states the bytes)
+shard plan: the split reserves one token's route (480 slabs) for the fetch pool first and then up to one route (480) hot; a card that holds less than both keeps a 4th hot and the pool the rest
+shard plan: rank 0 vram 16514613248 B, modules 25165824 B
+shard plan: rank 1 vram 16514613248 B, modules 25165824 B
+shard plan: rank 2 vram 16514613248 B, modules 25165824 B
+shard plan: rank 3 vram 16514613248 B, modules 25165824 B
+shard plan: rank 0 hop ring 2 slot(s) = 41943040 B of the state reservation at the 1024-token walk, i.e. 15 slabs of the fetch pool not spent on experts
+shard plan: rank 1 hop ring 2 slot(s) = 41943040 B of the state reservation at the 1024-token walk, i.e. 15 slabs of the fetch pool not spent on experts
+shard plan: rank 2 hop ring 2 slot(s) = 41943040 B of the state reservation at the 1024-token walk, i.e. 15 slabs of the fetch pool not spent on experts
+shard plan: rank 3 hop ring 2 slot(s) = 41943040 B of the state reservation at the 1024-token walk, i.e. 15 slabs of the fetch pool not spent on experts
+layer split: rank 0 layers [0, 14) | fixed 1626459456 B | arena 3668586496 B | hot 480 slabs | kv 100663296 B | mapping 52471644442 B
+layer split: rank 1 layers [14, 26) | fixed 1360720320 B | arena 3396313088 B | hot 480 slabs | kv 100663296 B | mapping 1271398400 B
+layer split: rank 2 layers [26, 36) | fixed 1160660544 B | arena 3189714944 B | hot 480 slabs | kv 100663296 B | mapping 1271398400 B
+layer split: rank 3 layers [36, 48) | fixed 1373848000 B | arena 3409440768 B | hot 480 slabs | kv 100663296 B | mapping 1271398400 B
+slab index: 24576 slabs compared against a fresh walk, built in 4 ms, 9830400 B
+loaded: extent at slot 0 is not converted; role q_proj has no BF16 view here
+loaded: extent at slot 0 is converted; role q_proj has no E4M3 view
+loaded: copy 1 wrote 1025+256 from 49152; the walk says q_proj layer 7 slot 1024+256 from 49152
+loaded: copy 0 wrote 0+64 from 16384; the walk says lm_head layer 0 slot 0+128 from 16384
+loaded: copy 0 wrote 0+128 from 8192; the walk says lm_head layer 0 slot 0+128 from 16384
+loaded: the loader issued 1 copies, the walk named 2
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 657608704 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 687235072 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 687394816 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 746487808 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 746647552 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 864993280 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 1102004224 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 1495957504 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 1576026112 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 1576185856 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 2524069888 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 2524229632 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 3521363968 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 4420157440 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 4420317184 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 8212332544 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 8212332544 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 660033536 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 692084736 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 692256768 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 756187136 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 756359168 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 884391936 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 1140801536 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 1566998528 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 1653620736 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 1653792768 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 2679259136 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 2679431168 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 3758178304 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 4730535936 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 4730707968 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 8833089536 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 8833089536 B state carve
+state grid: replica, 17 contexts, 1024..262144 tokens, 1024 tokens of forward scratch, every reservation equal to the carve byte for byte
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 6026317824 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 6055944192 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 6056103936 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 6115196928 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 6115356672 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 6233702400 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 6470713344 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 6864666624 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 6944735232 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 6944894976 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 7892779008 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 7892938752 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 8890073088 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 9788866560 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 9789026304 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 13581041664 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 13581041664 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 6028742656 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 6060793856 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 6060965888 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 6124896256 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 6125068288 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 6253101056 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 6509510656 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 6935707648 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 7022329856 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 7022501888 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 8047968256 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 8048140288 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 9126887424 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 10099245056 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 10099417088 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 14201798656 B state carve
+loaded: forward arena: 5879021568 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 5644288 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 5819120 B/token of forward scratch, of the 14201798656 B state carve
+state grid: replica+ep=4, 17 contexts, 1024..262144 tokens, 1024 tokens of forward scratch, every reservation equal to the carve byte for byte
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 657608704 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 687235072 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 687394816 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 746487808 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 746647552 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 864993280 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 1102004224 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 1495957504 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 1576026112 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 1576185856 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 2524069888 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 2524229632 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 3521363968 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 4420157440 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 4420317184 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 8212332544 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 8212332544 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 660033536 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 692084736 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 692256768 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 756187136 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 756359168 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 884391936 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 1140801536 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 1566998528 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 1653620736 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 1653792768 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 2679259136 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 2679431168 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 3758178304 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 4730535936 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 4730707968 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 8833089536 B state carve
+loaded: forward arena: 510312448 B at a 1024-token walk of a 1024-token chunk (the measured throughput optimum, not the ceiling; ceiling 16384), 401408 B/token, saturating: 99270656 B once; PLE block +179027968 B at this chunk -> 576240 B/token of forward scratch, of the 8833089536 B state carve
+state grid: tp=4, 17 contexts, 1024..262144 tokens, 1024 tokens of forward scratch, every reservation equal to the carve byte for byte
+loaded: the arena carries 516263935 B of state; the placement reserved kv 100663296 + state 415600640 = 516263936 B
+loaded: the arena carries 49688576 B of state; the placement reserved kv 100663296 + state 415600640 = 516263936 B
+parked KV: 12 rows round-tripped bit-identically, 176 B a token over 1 indexed layer(s), 2112 B a row range of 12 tokens
+block checkpoint: 49152 bytes at position 12; restored bit-identically after 2 steps, reserve of 2 honoured
+block checkpoint handles: a forged handle and a released one are both refusals, and neither moves the live count
+module reserve: 25165824 B measured, 2097152 B to load it again
+graph kernel nodes repeat 0: 1661 nodes, eager issue 2788 us (1678 ns/node), capture 637 us, instantiate 1729 us, launch 217 us, launch2 3 us, drain 803 us; capture+instantiate+launch = 2584 us against 2788 us eager
+graph kernel nodes repeat 1: 1661 nodes, eager issue 2494 us (1501 ns/node), capture 456 us, instantiate 1123 us, launch 183 us, launch2 4 us, drain 720 us; capture+instantiate+launch = 1763 us against 2494 us eager
+graph kernel nodes repeat 2: 1661 nodes, eager issue 2631 us (1584 ns/node), capture 473 us, instantiate 1111 us, launch 148 us, launch2 3 us, drain 836 us; capture+instantiate+launch = 1733 us against 2631 us eager
+graph kernel nodes: 1661 nodes, one capture + one replay 1763 us against eager issue, and 4379 ns for a later replay of the same exec
+graph copy nodes repeat 0: 1661 nodes, eager issue 2499 us (1504 ns/node), capture 396 us, instantiate 567 us, launch 2190 us, launch2 2599 us, drain 1215 us; capture+instantiate+launch = 3154 us against 2499 us eager
+graph copy nodes repeat 1: 1661 nodes, eager issue 2898 us (1745 ns/node), capture 394 us, instantiate 561 us, launch 2586 us, launch2 2552 us, drain 819 us; capture+instantiate+launch = 3542 us against 2898 us eager
+graph copy nodes repeat 2: 1661 nodes, eager issue 2884 us (1736 ns/node), capture 389 us, instantiate 560 us, launch 2595 us, launch2 2592 us, drain 479 us; capture+instantiate+launch = 3545 us against 2884 us eager
+graph copy nodes: 1661 nodes, one capture + one replay 3542 us against eager issue, and 2552678 ns for a later replay of the same exec
+prefill logits: ulp_error 0.07 (ceiling 16) | max_abs_err 1.324e-4 max|ref| 3.232e-1 fp32-relative 4.095e-4 (issue gate 4e-3)
+greedy ids: 169 252 39 151 132 239 223 20 198 120 47 121 121 144 96 19
+distinct ids 15 of 16; max|logit| 3.232e-1; kv length 27 (prompt 12 + 15 fed back)
+phase times: embed 241 us, attention/gdn 6288 us, moe 3961 us, lm_head 155 us, total 14125 us (information only)
+[default] (warn): read before write: kernel 'attention.apply_rope' reads 'rope_cos', which no data path has written since allocation or reset (16384 bytes at 0x10007585000)
+[default] (warn): read before write: kernel 'attention.apply_rope' reads 'rope_cos', which no data path has written since allocation or reset (16384 bytes at 0x10007585000)
+chunked prefill (12 = 6 + 6): last-row logits relative delta 0.000e0, argmax 169 vs 169
+chunked prefill: KV rows [0,12) differ at 0 of 384 words, max 0.000e0 aligned vs 3.719e0 shifted one row
+chunked prefill: recurrent state max|d| 1.164e-10 against max|state| 2.400e-3
+micro-batched walk (12 in 3-token slices): last-row logits relative delta 0.000e0 against one wide walk, argmax 169 vs 169; the sliced and per-slice forms agree bit for bit
+sequence decode: 16 ids, 15 distinct, state length 27; cached and recompute agree
+single-model reset: 12 ids per sequence, 12 distinct after the reset, allocations 85, recompute agrees
+reset equivalence: 12 ids per sequence, 12 distinct in the second; two live models bound, same-prompt logits identical (max drift 0), reset model and fresh model agree; allocations 85
+snapshot: 4 + 6 ids replayed; 7 recurrent buffers (49152 bytes) restored bit-identically, 6 distinct ids after restore
+stop surface: eos at 3, ceiling at 5, predicate at 2, output full at 4
