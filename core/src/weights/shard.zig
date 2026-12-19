@@ -2703,8 +2703,9 @@ fn planRank(
             whitelist = try dense_fp8.collect(subject);
             break :blk whitelist.items();
         } else null,
-        // The hc8 hyper mix set is its own whitelist and its own switch.
-        .hc8 = if (hyper_hc8.enabled()) blk: {
+        // The hc8 hyper mix set is its own whitelist and its own switch, and
+        // the switch is a mode: `down`, `up` or both halves.
+        .hc8 = if (try hyper_hc8.enabled()) blk: {
             hc8_whitelist = try hyper_hc8.collect(subject);
             break :blk hc8_whitelist.items();
         } else null,

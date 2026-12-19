@@ -5980,7 +5980,7 @@ fn checkHyperConnectionHc8DownOnly(
         .mix_down_scales = try harness.upload(u16, scales),
         .mix_up_scales = 0,
     };
-    try tensors.check();
+    tensors.check();
     const device_scratch = try harness.allocate(hyperScratchRowsBytes(
         shape.hidden,
         shape.streams,

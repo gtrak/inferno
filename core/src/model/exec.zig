@@ -3456,17 +3456,18 @@ pub const Model = struct {
     /// the 6.55 MB is not spent. Beside the arena like `hc_scratch`, for the
     /// same reason: it must not enter the carve's arithmetic.
     ///
-    /// **One matrix**, which is what the whitelist claims: `hyper_hc8.collect`
-    /// takes the `down` matrices only, so a block has at most one converted
-    /// matrix and `widenHyperMixHc8` reuses the same words for it every block.
+    /// **As many matrices as the mode can convert** (`hyper_hc8.mirrorMatrices`):
+    /// one for the `down` and the `up` arms, two for `both`. A block converts at
+    /// most that many, so `widenHyperMixHc8` reuses the same words every block.
     fn allocateHyperMirror(self: *Model) !void {
         assert(self.hc8_mirror.pointer == 0);
         assert(self.hc8_mirror.bytes == 0);
 
-        if (!hyper_hc8.enabled()) return;
+        const matrices = hyper_hc8.mirrorMatrices(try hyper_hc8.mode());
+        if (matrices == 0) return;
         const words: u64 = @as(u64, self.config.hyper_size()) *
             self.config.hc_lowrank;
-        const bytes: u64 = words * bf16_bytes;
+        const bytes: u64 = @as(u64, matrices) * words * bf16_bytes;
         assert(bytes > 0);
         self.hc8_mirror = try cuda_context.DeviceBuffer.allocate(
             glue.allocationBytes(bytes),
@@ -3506,18 +3507,19 @@ pub const Model = struct {
         assert(words_down <= std.math.maxInt(u32));
         assert(words_up <= std.math.maxInt(u32));
         const stream = self.ple.stream.handle;
-        // The mirror holds one matrix and the whitelist converts at most one a
-        // block, so a block with both matrices converted is refused here rather
-        // than overflowing the mirror.
-        if (weights.mix_down == .hc8 and weights.mix_up == .hc8) {
-            return error.Hc8MirrorTooSmall;
-        }
+        // The mirror is sized from the mode (`hyper_hc8.mirrorMatrices`), so the
+        // converted matrices are placed end to end and the total must fit: a
+        // mode whose whitelist claims more than the mirror holds is a refusal
+        // here, not a write past the end of it.
         const down_at = self.hc8_mirror.pointer;
-        const up_at = down_at;
-        if (words_down * bf16_bytes > self.hc8_mirror.bytes or
-            words_up * bf16_bytes > self.hc8_mirror.bytes)
-        {
+        const up_at = down_at +
+            (if (weights.mix_down == .hc8) words_down * bf16_bytes else 0);
+        const used: u64 = (if (weights.mix_down == .hc8) words_down * bf16_bytes else 0) +
+            (if (weights.mix_up == .hc8) words_up * bf16_bytes else 0);
+        if (used > self.hc8_mirror.bytes) {
             return error.Hc8MirrorTooSmall;
+        } else {
+            assert(used <= self.hc8_mirror.bytes);
         }
         if (weights.mix_down == .hc8) {
             const down = weights.mix_down.hc8;

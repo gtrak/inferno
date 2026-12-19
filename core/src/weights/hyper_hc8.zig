@@ -111,35 +111,91 @@ pub const largest_scale_bits: u16 = 0x7bff;
 pub const bound_slack: f32 = 1.0e-4;
 
 /// Test override; `null` means "follow `enable_variable`".
-var override_enabled: ?bool = null;
+var override_mode: ?Mode = null;
 
-/// Whether the hc8 hyper mix copies are asked for.
+/// **Which** of a block's two mix matrices the switch converts.
 ///
-/// **OFF by default**, and the reading is `dense_int8.foldfreeEnabled`'s:
-/// absent, empty or `0` is off and any other value is on. The arm changes the
-/// arithmetic of the model's residual mix, so it is a KLD arm (rule 20), not a
-/// build option; the default flip is the orchestrator's call on its number.
-pub fn enabled() bool {
+/// The two matrices are the same shape and the same byte count and they are
+/// not the same lever: the measured T=66 arms put **76 % of the cost in the
+/// `down` matrix and 24 % in the `up`** (down-only hc8 reads KLD 0.05604 =
+/// +0.00122 against the 0.05482 control; the full 194 matrices read 0.05643 =
+/// +0.00161), which is the *inverse* of the two halves' quantisation error
+/// energy — the `up` pair holds 75.5 % of that (`mlp_up` 49.1, `attn_up` 26.4
+/// against `attn_down` 13.4, `mlp_down` 11.1). The energy is not the
+/// sensitivity, so the cheap half is selected on the measurement, not the
+/// arithmetic.
+pub const Mode = enum {
+    /// The switch is off: all 194 matrices stay the checkpoint's BF16.
+    off,
+    /// The `down` matrix `[hc_lowrank, hyper]` of both blocks of every layer,
+    /// plus the final mixer's: 97 of 194. Measured +0.00122 at T=66 — outside
+    /// the 0.05568 bar.
+    down,
+    /// The `up` matrix `[hyper, hc_lowrank]` of both blocks of every layer, plus
+    /// the final mixer's: 97 of 194, the same 297,984,000 B a token window.
+    /// Priced by subtraction at +0.00039.
+    up,
+    /// All 194 mix matrices: measured +0.00161 at T=66 (0.05643).
+    both,
+};
+
+/// `INFERNO_HYPER_HC8`'s value as a mode. **OFF by default**: absent, empty,
+/// `0` and `off` are off; `down` and `up` select one matrix of each block, and
+/// `1` / `all` / `both` select all 194. **Any other value is a refusal** — a
+/// switch that fell back to off on a typo would be an arm that measured the
+/// control and read as a null result.
+///
+/// The arm changes the arithmetic of the model's residual mix, so it is a KLD
+/// arm (rule 20), not a build option; the default flip is the orchestrator's
+/// call on its number.
+pub fn mode() error{HyperHc8ModeInvalid}!Mode {
     assert(enable_variable.len > 0);
     assert(block_elements > 0);
 
-    if (override_enabled) |value| {
+    if (override_mode) |value| {
         return value;
     } else {
-        assert(override_enabled == null);
+        assert(override_mode == null);
     }
-    const value = std.posix.getenv(enable_variable) orelse return false;
-    return value.len > 0 and !std.mem.eql(u8, value, "0");
+    return switchMode(std.posix.getenv(enable_variable));
 }
 
-/// Overrides `enabled` for tests; pass `null` to follow the environment.
+/// Whether any hc8 hyper mix copies are asked for.
+pub fn enabled() error{HyperHc8ModeInvalid}!bool {
+    assert(enable_variable.len > 0);
+    assert(block_elements > 0);
+
+    return (try mode()) != .off;
+}
+
+/// Whether the whitelist claims each half of a block's mix matrices.
+pub fn claimsDown(which: Mode) bool {
+    assert(@intFromEnum(which) <= @intFromEnum(Mode.both));
+    return which == .down or which == .both;
+}
+
+/// Whether the whitelist claims the `up` matrix of each block.
+pub fn claimsUp(which: Mode) bool {
+    assert(@intFromEnum(which) <= @intFromEnum(Mode.both));
+    return which == .up or which == .both;
+}
+
+/// How many mix matrices one block can have converted, i.e. how many the exec's
+/// prefill mirror must hold: `both` is the only mode that converts two.
+pub fn mirrorMatrices(which: Mode) u32 {
+    assert(@intFromEnum(which) <= @intFromEnum(Mode.both));
+    return if (which == .both) 2 else if (which == .off) 0 else 1;
+}
+
+/// Overrides `enabled` for tests; pass `null` to follow the environment. `true`
+/// is the whole whitelist (`Mode.both`), which is what that name meant before
+/// the switch grew a mode.
 pub fn setEnabledForTest(value: ?bool) void {
     assert(enable_variable.len > 0);
     assert(@sizeOf(?bool) == 2);
 
-    override_enabled = value;
+    override_mode = if (value) |flag| (if (flag) .both else .off) else null;
 }
-
 /// The classes the whitelist is made of. One tag per tensor slot, so the
 /// report is per slot and the arithmetic cannot claim the norm or the injection
 /// weight by accident: those two are named nowhere below.
@@ -214,11 +270,14 @@ pub const Member = struct {
     }
 };
 
-/// The whitelist of the shipped text graph **as this arm claims it**: the
-/// `down` mix matrix of 48 layers × 2 blocks plus the final mixer's `down`, i.e.
-/// 97 of the 194 mix matrices (see `collect` for why the `up` half is left
-/// bf16).
-pub const shipped_member_count = 48 * 2 + 1;
+/// The whitelist of the shipped text graph **as one mode claims it**: 48 layers
+/// × 2 blocks plus the final mixer per half, so 97 for `down` or `up` and 194
+/// for `both`.
+pub const half_member_count = 48 * 2 + 1;
+
+/// Every mix matrix the checkpoint's text graph has: 48 layers × 2 blocks × 2
+/// matrices plus the final mixer's two.
+pub const shipped_member_count = 2 * half_member_count;
 
 /// Buffer one `collect` call fills; `shipped_member_count` for the shipped
 /// config, and the extra room is headroom for a config with more layers.
@@ -325,21 +384,48 @@ pub fn collect(m: *const manifest.Manifest) !MemberList {
     assert(m.layers.len > 0);
     assert(m.text.config.num_hidden_layers == m.layers.len);
 
+    const which = try mode();
     var list = MemberList{};
     for (m.layers) |*layer| {
-        try list.add(
-            .attn_mix_down,
-            layer.index,
-            layer.attn_hyper_connection.mix_down,
-        );
-        try list.add(
-            .mlp_mix_down,
-            layer.index,
-            layer.mlp_hyper_connection.mix_down,
-        );
+        if (claimsDown(which)) {
+            try list.add(
+                .attn_mix_down,
+                layer.index,
+                layer.attn_hyper_connection.mix_down,
+            );
+            try list.add(
+                .mlp_mix_down,
+                layer.index,
+                layer.mlp_hyper_connection.mix_down,
+            );
+        }
+        if (claimsUp(which)) {
+            try list.add(
+                .attn_mix_up,
+                layer.index,
+                layer.attn_hyper_connection.mix_up,
+            );
+            try list.add(
+                .mlp_mix_up,
+                layer.index,
+                layer.mlp_hyper_connection.mix_up,
+            );
+        }
     }
-    try list.add(.mixer_mix_down, null, m.final_mixer.mix_down);
-    assert(list.count > 1);
+    if (claimsDown(which)) {
+        try list.add(.mixer_mix_down, null, m.final_mixer.mix_down);
+    }
+    if (claimsUp(which)) {
+        try list.add(.mixer_mix_up, null, m.final_mixer.mix_up);
+    }
+    if (list.count == 0) {
+        std.debug.print("hyper hc8: mode {s} claims no tensor\n", .{
+            @tagName(which),
+        });
+        return error.EmptyWhitelist;
+    } else {
+        assert(list.count > 0);
+    }
     return list;
 }
 
@@ -760,27 +846,54 @@ pub fn dequantise(converted: Converted, rows: u32, cols: u32, out: []f32) void {
     assert(out.len == @as(usize, rows) * cols);
 }
 
-test "the switch is off unless the variable says so" {
+test "the switch reads as a mode, is off unless asked, and refuses a typo" {
     setEnabledForTest(null);
     defer setEnabledForTest(null);
 
-    // Absent, empty and `0` are the shipped BF16 path: a silent flip of this
-    // default fails here rather than in a checkpoint run.
-    try std.testing.expectEqual(false, switchText(null));
-    try std.testing.expectEqual(false, switchText(""));
-    try std.testing.expectEqual(false, switchText("0"));
-    try std.testing.expectEqual(true, switchText("1"));
-    try std.testing.expectEqual(true, switchText("on"));
-    try std.testing.expectEqual(false, enabled());
+    // Absent, empty, `0` and `off` are the shipped BF16 path: a silent flip of
+    // this default fails here rather than in a checkpoint run. `down` and `up`
+    // select one matrix of each block, `1` / `all` / `both` the whole set, and
+    // anything else is a refusal — never a fallback to off.
+    try std.testing.expectEqual(Mode.off, try switchMode(null));
+    try std.testing.expectEqual(Mode.off, try switchMode(""));
+    try std.testing.expectEqual(Mode.off, try switchMode("0"));
+    try std.testing.expectEqual(Mode.off, try switchMode("off"));
+    try std.testing.expectEqual(Mode.down, try switchMode("down"));
+    try std.testing.expectEqual(Mode.up, try switchMode("up"));
+    try std.testing.expectEqual(Mode.both, try switchMode("1"));
+    try std.testing.expectEqual(Mode.both, try switchMode("all"));
+    try std.testing.expectEqual(Mode.both, try switchMode("both"));
+    try std.testing.expectError(error.HyperHc8ModeInvalid, switchMode("dn"));
+    try std.testing.expectError(error.HyperHc8ModeInvalid, switchMode("yes"));
+    try std.testing.expectEqual(false, try enabled());
+
+    // The whitelist halves follow the mode, and only `both` needs the mirror to
+    // hold two matrices.
+    try std.testing.expect(claimsDown(.down) and !claimsUp(.down));
+    try std.testing.expect(claimsUp(.up) and !claimsDown(.up));
+    try std.testing.expect(claimsDown(.both) and claimsUp(.both));
+    try std.testing.expect(!claimsDown(.off) and !claimsUp(.off));
+    try std.testing.expectEqual(@as(u32, 0), mirrorMatrices(.off));
+    try std.testing.expectEqual(@as(u32, 1), mirrorMatrices(.down));
+    try std.testing.expectEqual(@as(u32, 1), mirrorMatrices(.up));
+    try std.testing.expectEqual(@as(u32, 2), mirrorMatrices(.both));
 }
 
-/// The switch's own reading, factored out so `enabled` and its test spell the
+/// The switch's own reading, factored out so `mode` and its test spell the
 /// cases in one place.
-fn switchText(text: ?[]const u8) bool {
+fn switchMode(text: ?[]const u8) error{HyperHc8ModeInvalid}!Mode {
     assert(enable_variable.len > 0);
+    assert(block_elements > 0);
 
-    const value = text orelse return false;
-    return value.len > 0 and !std.mem.eql(u8, value, "0");
+    const value = text orelse return .off;
+    if (value.len == 0) return .off;
+    if (std.mem.eql(u8, value, "0") or std.mem.eql(u8, value, "off")) return .off;
+    if (std.mem.eql(u8, value, "down")) return .down;
+    if (std.mem.eql(u8, value, "up")) return .up;
+    if (std.mem.eql(u8, value, "1") or
+        std.mem.eql(u8, value, "all") or
+        std.mem.eql(u8, value, "both")) return .both;
+    return error.HyperHc8ModeInvalid;
 }
 
 test "the resident bytes are the codes plus one fp16 scale per 32 elements" {
@@ -1057,11 +1170,11 @@ test "residentFor claims a mix matrix and nothing beside it" {
     try std.testing.expect(residentFor(members[0..], down, 321) == null);
 }
 
-test "the whitelist claims the checkpoint's 97 down mix matrices" {
-    // The real manifest when it is there: 48 decoder layers x 2 blocks + the
-    // final mixer, one `down` matrix each, every one a whole number of 32-blocks
-    // and the byte arithmetic the arm is priced on (3,072,000 B saved a matrix -
-    // half of what claiming all 194 would have been).
+test "the whitelist claims the mode's half of the mix matrices" {
+    // The real manifest when it is there, for each mode the switch accepts: 97
+    // tensors for `down` or `up`, 194 for `both`, each a whole number of
+    // 32-blocks, and the byte arithmetic each is priced on (3,072,000 B saved a
+    // matrix).
     const allocator = std.testing.allocator;
     const directory = std.posix.getenv("INFERNO_MODEL_DIR") orelse {
         std.debug.print("SKIP: set INFERNO_MODEL_DIR for the hc8 whitelist\n", .{});
@@ -1075,52 +1188,76 @@ test "the whitelist claims the checkpoint's 97 down mix matrices" {
     var loaded = try manifest.build(scratch, directory);
     defer manifest.unload(&loaded);
 
-    const list = try collect(&loaded.manifest);
-    const items = list.items();
-    try std.testing.expectEqual(@as(usize, shipped_member_count), items.len);
+    const cases = [_]struct {
+        which: Mode,
+        members: usize,
+        down: u64,
+        up: u64,
+        source: u64,
+        resident: u64,
+    }{
+        .{ .which = .down, .members = half_member_count, .down = 97, .up = 0, .source = 635_699_200, .resident = 337_715_200 },
+        .{ .which = .up, .members = half_member_count, .down = 0, .up = 97, .source = 635_699_200, .resident = 337_715_200 },
+        .{ .which = .both, .members = shipped_member_count, .down = 97, .up = 97, .source = 1_271_398_400, .resident = 675_430_400 },
+    };
+    for (cases) |case| {
+        override_mode = case.which;
+        defer override_mode = null;
+        try std.testing.expectEqual(case.which, try mode());
 
-    var source_bytes: u64 = 0;
-    var resident_bytes: u64 = 0;
-    var down_seen: u64 = 0;
-    var up_seen: u64 = 0;
-    for (items) |member| {
-        member.check();
-        source_bytes += member.sourceBytes();
-        resident_bytes += residentSlice(
-            member.rows,
-            member.cols,
-        ).total();
-        switch (member.class) {
-            .attn_mix_down, .mlp_mix_down, .mixer_mix_down => {
-                try std.testing.expectEqual(@as(u32, 320), member.rows);
-                try std.testing.expectEqual(@as(u32, 10_240), member.cols);
-                down_seen += 1;
-            },
-            .attn_mix_up, .mlp_mix_up, .mixer_mix_up => {
-                try std.testing.expectEqual(@as(u32, 10_240), member.rows);
-                try std.testing.expectEqual(@as(u32, 320), member.cols);
-                up_seen += 1;
-            },
+        const list = try collect(&loaded.manifest);
+        const items = list.items();
+        try std.testing.expectEqual(case.members, items.len);
+
+        var source_bytes: u64 = 0;
+        var resident_bytes: u64 = 0;
+        var down_seen: u64 = 0;
+        var up_seen: u64 = 0;
+        for (items) |member| {
+            member.check();
+            source_bytes += member.sourceBytes();
+            resident_bytes += residentSlice(
+                member.rows,
+                member.cols,
+            ).total();
+            switch (member.class) {
+                .attn_mix_down, .mlp_mix_down, .mixer_mix_down => {
+                    try std.testing.expectEqual(@as(u32, 320), member.rows);
+                    try std.testing.expectEqual(@as(u32, 10_240), member.cols);
+                    down_seen += 1;
+                },
+                .attn_mix_up, .mlp_mix_up, .mixer_mix_up => {
+                    try std.testing.expectEqual(@as(u32, 10_240), member.rows);
+                    try std.testing.expectEqual(@as(u32, 320), member.cols);
+                    up_seen += 1;
+                },
+            }
+            // The mode is the whole of which half is claimed: a member of the
+            // `down` half is there because the mode claims `down`, and an `up`
+            // member because it claims `up`.
+            const is_down = member.class == .attn_mix_down or
+                member.class == .mlp_mix_down or
+                member.class == .mixer_mix_down;
+            try std.testing.expect(if (is_down) claimsDown(case.which) else claimsUp(case.which));
         }
+        try std.testing.expectEqual(case.down, down_seen);
+        try std.testing.expectEqual(case.up, up_seen);
+        try std.testing.expectEqual(case.source, source_bytes);
+        try std.testing.expectEqual(case.resident, resident_bytes);
+        try std.testing.expectEqual(case.source - case.resident, 3_072_000 * case.members);
+        std.debug.print(
+            "hc8 whitelist ({s}): {d} tensors, {d} B bf16 -> {d} B hc8 " ++
+                "({d} B saved a token window)\n",
+            .{
+                @tagName(case.which),
+                items.len,
+                source_bytes,
+                resident_bytes,
+                source_bytes - resident_bytes,
+            },
+        );
     }
-    // 48 layers x 2 blocks = 96 down, plus the final mixer's. The `up` half is
-    // claimed by nothing: it holds 75.5 % of the error energy for the same bytes.
-    try std.testing.expectEqual(@as(u64, 97), down_seen);
-    try std.testing.expectEqual(@as(u64, 0), up_seen);
-    try std.testing.expectEqual(@as(u64, 635_699_200), source_bytes);
-    try std.testing.expectEqual(@as(u64, 337_715_200), resident_bytes);
-    try std.testing.expectEqual(@as(u64, 297_984_000), source_bytes - resident_bytes);
     try std.testing.expectEqual(@as(u64, 3_072_000), 6_553_600 - 3_481_600);
-    std.debug.print(
-        "hc8 whitelist: {d} tensors (the down mix matrices), {d} B bf16 -> " ++
-            "{d} B hc8 ({d} B saved a token window)\n",
-        .{
-            items.len,
-            source_bytes,
-            resident_bytes,
-            source_bytes - resident_bytes,
-        },
-    );
 }
 
 test "the whitelist names the mix matrices and nothing else" {
@@ -1128,7 +1265,8 @@ test "the whitelist names the mix matrices and nothing else" {
     // is `mix_down [lowrank, hyper]` and `mix_up [hyper, lowrank]`, and the
     // norm and injection weights are `[streams, hyper]`, whose rows are not a
     // contraction width this format can claim.
-    try std.testing.expectEqual(@as(u32, 97), shipped_member_count);
+    try std.testing.expectEqual(@as(u32, 194), shipped_member_count);
+    try std.testing.expectEqual(@as(u32, 97), half_member_count);
     try std.testing.expectEqual(@as(u32, 6), class_count);
     for (all_classes) |class| {
         try std.testing.expect(className(class).len > 0);
