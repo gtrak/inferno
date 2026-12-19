@@ -1306,3 +1306,40 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   (investigation note only), server features.
 - TP4-INVEST steered to stop waiting for the lock and finish its note with the recorded
   all-reduce numbers (5.2–6.0 µs/layer batched → 247–292 µs/token).
+
+## 02:03 (12-19) — W11-HC8 closed (full hc8 dead), W12-TP4-INVEST closed (shelve TP4); notes merged f33a027, 98a4217
+
+### W11-HC8 — full hyper hc8 arm: DEAD in both regimes, default stays OFF
+| regime (100 chunks, 25,500 paired rows) | control | arm | Δ |
+|---|---:|---:|---:|
+| T=1 (decode path, no mirror) | 0.05410 (reproduces) | 0.05611 | **+0.002009** (SE rows 0.000470 → z +4.28; chunk SE 0.000507 → z +3.96; CI [+0.00106, +0.00303]) |
+| T=66 (prefill, through bf16 mirror) | 0.05482 (reproduces) | 0.05643 | **+0.001613** (SE 0.000500 → z +3.22; chunk SE 0.000445 → z +3.62; CI [+0.00063, +0.00259]) |
+
+- **The mirror is exonerated, the operands convicted**: decode path reads hc8 at f32 with no mirror and
+  pays as much (+0.0020) as T=66 through the mirror (+0.0016, overlapping CIs) — matches the k·Σerr²
+  calibration (~+0.0016 for full). Earlier "bf16 double rounding" reading corrected in note §4.2.
+- 4-chunk probe was a heavy-tail draw (−0.00063 for the same arm; first 4 chunks of 100-chunk run:
+  −0.0034/−0.0040/+0.0052/−0.0004). Second instance on this instrument after kld-cert-decode.
+- Speed unchanged: −0.760 ms/token (−3.81 %) vs control (1,276.890 → 1,228.219 ms/64 steps).
+- Verdict: full hc8 dead; no prefill kernel owed. Down-only subset (W12-BUYBACK) remains the recovery.
+
+### W12-TP4-INVEST — TP4+EP4 priced: SHELVE (paperwork only, no build)
+- **TP4+EP4 decode ≈ 14.5 ms/token (69 t/s), range 13.6–15.5** vs layer split's measured 19.94 → **1.4×, not 4×**
+  (brief's 4–6 ms was the byte term alone).
+  - bytes 6.29 ms (at 474.3 GB/s: ¼ dense 818 MB, hyper replicated 1,258, routed EP critical path 557,
+    router 126, gdn state 57, KV 25, indexer 39, PLE 16, misc — COMPUTED from W10 measured family bytes)
+  - head band 0.38 (MEASURED, parallel)
+  - launch ramp + gaps 4.3–6.2 (MEASURED fit 3.40+2.82; both modes pay 1,027 launches)
+  - **96 collectives × 27.8 µs = 2.67 ms** (MEASURED — the budgeted collective is 27.8 µs at 10,240 B/rank
+    4 ranks + 2 host barriers + reduction kernel; band gather 22.6 µs; 20,480 B → 37.2 µs; latency-bound)
+  - **EP critical path**: busiest rank's 4.20 of 10 experts (E[max] Binomial(10,¼)×4, 200k trials) → +0.48 ms vs 2.50 mean
+- All-reduce: 5.2–6.0 µs is the peer-copy phase (/tmp/do-gate*.log: 5,120 B batched 6.0/6.1/5.9, naive 17.2/16.6/16.7;
+  7,680 B batched 5.2, naive 17.9/18.0/17.8); the collective the tree built/gated is **27.8 µs** at 10,240 B/rank.
+- EP dispatch free under replicated residual; combine = 1 all-reduce/layer in place → 0.32 ms local combine
+  replaced by 1.33 ms at 27.8 µs.
+- Verdict: shelve TP4+EP4 build (not the 4× lever; layer split stays).
+
+### Queue
+- W12-BUYBACK holds the lock: T=66 100-chunk down-only hc8 arm running (~5 min in of ~45; /tmp/w12/kldT66-down),
+  then its gates; W11-Q8S (resumed) T=66 pair next; W13-GAP (resumed 5afb0f5a after two 502s) CPU prep then queue;
+  W13-QC prefill lane in slot-18.
