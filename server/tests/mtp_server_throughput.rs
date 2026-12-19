@@ -1,8 +1,8 @@
 //! **The drafted decode loop's end-to-end measurement over HTTP** (SRV-6,
-//! `PLAN-production-server-2026-12-18.md` §6): speculation off against the
-//! three drafted arms — MTP at `k = 2` (adaptive), the suffix drafter at
-//! `k = 4`, and `auto` — on prompt A, prompt B and the structured
-//! (repeated-JSON) prompt.
+//! `PLAN-production-server-2026-12-18.md` §6): speculation off against fixed
+//! MTP depths k = 1, 2, 3, 4, 8, the k = 2 adaptive arm, and the off control
+//! bracketed at the start, middle and end, on prompt A, prompt B and the
+//! structured (repeated-JSON) prompt.
 //!
 //! **What it measures.** One streamed greedy `/v1/chat/completions` per sample:
 //! `TTFT` is the wall from the request being written to the first content
@@ -10,6 +10,15 @@
 //! divided by the tokens it produced), and `tok/s` is the decode phase's rate.
 //! The end-to-end rate including the TTFT is reported beside it. Six samples
 //! and one warm-up an arm and prompt, medians quoted (rule 11).
+//!
+//! **The per-prompt counters are the timed samples' own.** The engine's
+//! speculation counters are snapshotted after the discarded warm-up request and
+//! again after the six timed samples, so the delta is steady state: rounds,
+//! drafts, accepted, emitted, mean depth, refills, draft/verify walls, and the
+//! conditional acceptance of each draft position (`pos1`..`pos8` tested and
+//! accepted). The position counters are what separate the chain's per-position
+//! acceptance from the aggregate acceptance and let `T(k) = 1 + sum prod p_i`
+//! be checked against the measured ids a round emitted.
 //!
 //! **What it gates.** Every arm is greedy on the same prompt, so every arm's
 //! text must equal the control's, byte for byte, and its token count must
@@ -37,7 +46,7 @@ use std::time::{Duration, Instant};
 use inferno_server::config::{
     Config, EngineKind, LogConfig, LogFormat, MetricsConfig, WarmupConfig,
 };
-use inferno_server::engine::drafter::{DrafterChoice, SpeculationConfig};
+use inferno_server::engine::drafter::{DrafterChoice, MAX_DRAFTS, SpeculationConfig};
 use inferno_server::engine::{Engine, LocalConfig, LocalEngine, Warmup};
 use inferno_server::server::{AppState, Server};
 use inferno_server::tokenizer::Tokenizer;
@@ -92,10 +101,23 @@ fn load_average() -> String {
         .unwrap_or_else(|| "?".to_owned())
 }
 
-/// The arms of the sweep: the control, the three drafted arms, and the control
-/// again at the end so a window's drift is visible inside the table (rule 16).
+/// A fixed-depth MTP arm: the module drafts `k` ids every round, no suffix.
+fn fixed_mtp(k: u32) -> SpeculationConfig {
+    SpeculationConfig {
+        enabled: true,
+        k,
+        adaptive: false,
+        drafter: DrafterChoice::Mtp,
+        suffix_depth: 4,
+        suffix_min_match: 3,
+    }
+}
+
+/// The arms of the depth sweep: the control, fixed MTP depths 1/2/3/4/8, the
+/// k = 2 adaptive arm, and the control again between and after them so the
+/// window's drift is visible twice (rule 16).
 fn arms() -> Vec<(&'static str, SpeculationConfig)> {
-    let mtp = SpeculationConfig {
+    let adaptive = SpeculationConfig {
         enabled: true,
         k: 2,
         adaptive: true,
@@ -105,23 +127,14 @@ fn arms() -> Vec<(&'static str, SpeculationConfig)> {
     };
     vec![
         ("off", SpeculationConfig::default()),
-        ("mtp k=2 adaptive", mtp),
-        (
-            "suffix k=4",
-            SpeculationConfig {
-                drafter: DrafterChoice::Suffix,
-                adaptive: false,
-                ..mtp
-            },
-        ),
-        (
-            "auto",
-            SpeculationConfig {
-                drafter: DrafterChoice::Auto,
-                ..mtp
-            },
-        ),
-        ("off (bracket)", SpeculationConfig::default()),
+        ("mtp k=1", fixed_mtp(1)),
+        ("mtp k=2", fixed_mtp(2)),
+        ("mtp k=2 adaptive", adaptive),
+        ("off (bracket A)", SpeculationConfig::default()),
+        ("mtp k=3", fixed_mtp(3)),
+        ("mtp k=4", fixed_mtp(4)),
+        ("mtp k=8", fixed_mtp(8)),
+        ("off (bracket B)", SpeculationConfig::default()),
     ]
 }
 
@@ -468,6 +481,22 @@ fn speculation_metrics(engine: &Arc<LocalEngine>) -> HashMap<String, f64> {
     out
 }
 
+/// One speculation counter, or zero before the engine has published it.
+fn metric(metrics: &HashMap<String, f64>, key: &str) -> f64 {
+    *metrics.get(key).unwrap_or(&0.0)
+}
+
+/// One counter's change between two snapshots: the timed samples' own count,
+/// with the discarded warm-up request removed.
+fn metric_delta(after: &HashMap<String, f64>, before: &HashMap<String, f64>, key: &str) -> f64 {
+    metric(after, key) - metric(before, key)
+}
+
+/// A draft-position counter's key (`pos1`..`pos8`), tested or accepted.
+fn position_key(position: usize, kind: &str) -> String {
+    format!("inferno_gpu_local_spec_pos{position}_{kind}")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_drafted_arms_serve_the_control_text_and_the_window_reports_their_walls() {
     if !shard_load_enabled() {
@@ -513,6 +542,8 @@ async fn the_drafted_arms_serve_the_control_text_and_the_window_reports_their_wa
                     prompt.name
                 );
             }
+            // The timed samples' own counters: the warm-up above is excluded.
+            let before_samples = speculation_metrics(&running.engine);
             let mut samples: Vec<Sample> = Vec::with_capacity(SAMPLES);
             for _ in 0..SAMPLES {
                 let sample = stream_one(running.address, body.clone()).await;
@@ -535,6 +566,7 @@ async fn the_drafted_arms_serve_the_control_text_and_the_window_reports_their_wa
                 }
                 samples.push(sample);
             }
+            let after_samples = speculation_metrics(&running.engine);
             let tokens = samples[0].tokens;
             let ttft = median(samples.iter().map(|s| s.ttft_ms).collect());
             let tpot = median(samples.iter().map(|s| s.tpot_ms).collect());
@@ -545,6 +577,102 @@ async fn the_drafted_arms_serve_the_control_text_and_the_window_reports_their_wa
                 prompt.name,
                 load_average(),
             );
+            let rounds = metric_delta(
+                &after_samples,
+                &before_samples,
+                "inferno_gpu_local_spec_rounds",
+            );
+            if rounds > 0.0 {
+                let drafts = metric_delta(
+                    &after_samples,
+                    &before_samples,
+                    "inferno_gpu_local_spec_drafts",
+                );
+                let accepted = metric_delta(
+                    &after_samples,
+                    &before_samples,
+                    "inferno_gpu_local_spec_accepted",
+                );
+                let emitted = metric_delta(
+                    &after_samples,
+                    &before_samples,
+                    "inferno_gpu_local_spec_emitted",
+                );
+                // The published depth is already a mean over all rounds, not a
+                // sum: differencing it cannot give the timed samples' mean, so
+                // the mean drafts a round is the drafts total over the round
+                // count (the same ratio the engine publishes arm-wide).
+                let depth = drafts / rounds;
+                let refills = metric_delta(
+                    &after_samples,
+                    &before_samples,
+                    "inferno_gpu_local_spec_refills",
+                );
+                let refill_ms = metric_delta(
+                    &after_samples,
+                    &before_samples,
+                    "inferno_gpu_local_spec_refill_ns",
+                ) / 1e6;
+                let draft_ms = metric_delta(
+                    &after_samples,
+                    &before_samples,
+                    "inferno_gpu_local_spec_draft_ns",
+                ) / 1e6;
+                let verify_ms = metric_delta(
+                    &after_samples,
+                    &before_samples,
+                    "inferno_gpu_local_spec_verify_ns",
+                ) / 1e6;
+                let prefill_ms = metric_delta(
+                    &after_samples,
+                    &before_samples,
+                    "inferno_gpu_local_spec_draft_prefill_ns",
+                ) / 1e6;
+                let rounds_per_request = rounds / SAMPLES as f64;
+                let streamed_tokens = f64::from(tokens.saturating_sub(1));
+                let t_stream = streamed_tokens / rounds_per_request;
+                let t_count = emitted / rounds;
+                let round_ms = tpot * t_stream;
+                let mut positions = String::new();
+                let mut chain = 0.0;
+                let mut reach = 1.0;
+                for position in 1..=MAX_DRAFTS {
+                    let tested = metric_delta(
+                        &after_samples,
+                        &before_samples,
+                        &position_key(position, "tested"),
+                    );
+                    let agreed = metric_delta(
+                        &after_samples,
+                        &before_samples,
+                        &position_key(position, "accepted"),
+                    );
+                    if tested > 0.0 {
+                        let p = agreed / tested;
+                        positions.push_str(&format!(" p{position}={agreed:.0}/{tested:.0}={p:.3}"));
+                        reach *= p;
+                        chain += reach;
+                    }
+                }
+                eprintln!(
+                    "  {label} {} timed counters: rounds {rounds:.0} ({rounds_per_request:.2}/req), \
+                     drafts {drafts:.0}, accepted {accepted:.0}, emitted {emitted:.0}, \
+                     accept {:.3}, depth {:.2}, T_stream {t_stream:.3}, T_count {t_count:.3}, \
+                     T_model {:.3}, round {round_ms:.2} ms, draft/rd {:.2} ms, verify/rd {:.2} ms, \
+                     refills {refills:.0} ({:.3} ms), draft prefill {prefill_ms:.1} ms; positions{positions}",
+                    prompt.name,
+                    if drafts > 0.0 { accepted / drafts } else { 0.0 },
+                    depth,
+                    1.0 + chain,
+                    draft_ms / rounds,
+                    verify_ms / rounds,
+                    if refills > 0.0 {
+                        refill_ms / refills
+                    } else {
+                        0.0
+                    },
+                );
+            }
         }
         let metrics = speculation_metrics(&running.engine);
         if !metrics.is_empty() {
