@@ -226,6 +226,176 @@ pub fn setScalesF16ForTest(value: ?bool) void {
     override_scales_f16 = value;
 }
 
+/// **Test-only placebo switches** (lane W13-PLACEBO, 2026-12-19). Neither is a
+/// product switch: both are absent on the shipped path, and `quantiseRow`
+/// produces the same bytes it always did when the variables are unset.
+///
+/// `INFERNO_Q8_SCALE_MANTISSA=<bits>` - the larger-E arm. Every block's
+/// **stored** scale is rounded round-to-nearest-even to `bits` mantissa bits
+/// while the codes stay on the shipped f32 grid: the W11-Q8S arm's
+/// coherent-scale perturbation (codes untouched, only the stored scale moves)
+/// on a coarser grid. The f16 arm is this rule at 10 mantissa bits; 7 bits is
+/// 8x its relative amplitude, 64x its weight energy.
+pub const scale_mantissa_variable = "INFERNO_Q8_SCALE_MANTISSA";
+/// `INFERNO_Q8_PLACEBO_ULP=<n>` with `INFERNO_Q8_PLACEBO_SIG=<32 hex chars>`
+/// - the near-zero-E arm. The single block 0 whose source row starts with the
+/// 16-byte signature has its stored scale moved by `+n` f16 ulps, codes
+/// untouched: one block of one tensor, E ~ 1e-9, everything else the control.
+pub const placebo_ulp_variable = "INFERNO_Q8_PLACEBO_ULP";
+pub const placebo_sig_variable = "INFERNO_Q8_PLACEBO_SIG";
+
+/// Test override for the coarse-scale placebo: `null` follows the environment,
+/// `0` forces the shipped scale, `1..=22` forces that mantissa width.
+var override_scale_mantissa: ?u8 = null;
+
+/// Test override for the single-block placebo: `null` follows the environment.
+var override_placebo_ulps: ?u8 = null;
+var override_placebo_sig: ?[16]u8 = null;
+
+/// One-time announcements so an arm's log records that the switch fired.
+var mantissa_announced = std.atomic.Value(bool).init(false);
+
+fn announceOnce(flag: *std.atomic.Value(bool)) bool {
+    return !flag.swap(true, .monotonic);
+}
+
+/// Overrides the coarse-scale placebo for tests; `null` follows the environment.
+pub fn setScaleMantissaForTest(value: ?u8) void {
+    override_scale_mantissa = value;
+}
+
+/// Overrides the single-block placebo for tests; `null` follows the environment.
+pub fn setPlaceboForTest(ulps: ?u8, signature: ?[16]u8) void {
+    override_placebo_ulps = ulps;
+    override_placebo_sig = signature;
+}
+
+/// The mantissa width the stored block scale is rounded to, or `null` for the
+/// shipped f32 `widest / 127`. Absent, empty or `0` is off; a bad value panics
+/// rather than silently running an arm that did nothing.
+pub fn scaleMantissa() ?u8 {
+    if (override_scale_mantissa) |value| {
+        if (value == 0) return null;
+        assert(value >= 1 and value <= 22);
+        return value;
+    }
+    const text = std.posix.getenv(scale_mantissa_variable) orelse return null;
+    return parseMantissaText(text);
+}
+
+/// The reading `scaleMantissa` gives the variable's text: absent, empty or `0`
+/// is off, a decimal `1..=22` is a width, and anything else panics so a typo
+/// cannot run an arm that silently did nothing.
+pub fn parseMantissaText(text: []const u8) ?u8 {
+    if (text.len == 0 or std.mem.eql(u8, text, "0")) return null;
+    var value: u32 = 0;
+    for (text) |character| {
+        if (character < '0' or character > '9') {
+            @panic("INFERNO_Q8_SCALE_MANTISSA must be a decimal 1..=22");
+        }
+        value = value * 10 + (character - '0');
+        if (value > 22) @panic("INFERNO_Q8_SCALE_MANTISSA must be a decimal 1..=22");
+    }
+    if (value < 1) @panic("INFERNO_Q8_SCALE_MANTISSA must be a decimal 1..=22");
+    return @intCast(value);
+}
+
+/// How many f16 ulps the single-block placebo shifts by: 0 is off.
+pub fn placeboUlps() u8 {
+    if (override_placebo_ulps) |value| return value;
+    const text = std.posix.getenv(placebo_ulp_variable) orelse return 0;
+    return parsePlaceboUlpText(text);
+}
+
+/// The reading `placeboUlps` gives the variable's text.
+pub fn parsePlaceboUlpText(text: []const u8) u8 {
+    if (text.len == 0 or std.mem.eql(u8, text, "0")) return 0;
+    var value: u32 = 0;
+    for (text) |character| {
+        if (character < '0' or character > '9') {
+            @panic("INFERNO_Q8_PLACEBO_ULP must be a decimal 1..=8");
+        }
+        value = value * 10 + (character - '0');
+        if (value > 8) @panic("INFERNO_Q8_PLACEBO_ULP must be a decimal 1..=8");
+    }
+    if (value < 1) @panic("INFERNO_Q8_PLACEBO_ULP must be a decimal 1..=8");
+    return @intCast(value);
+}
+
+fn hexNibble(character: u8) u8 {
+    if (character >= '0' and character <= '9') return character - '0';
+    if (character >= 'a' and character <= 'f') return character - 'a' + 10;
+    if (character >= 'A' and character <= 'F') return character - 'A' + 10;
+    @panic("INFERNO_Q8_PLACEBO_SIG must be 32 hexadecimal characters");
+}
+
+/// Decodes the 32 hex characters of `INFERNO_Q8_PLACEBO_SIG` to the 16 bytes
+/// they name.
+pub fn parseSignature(text: []const u8) [16]u8 {
+    if (text.len != 32) @panic("INFERNO_Q8_PLACEBO_SIG must be 32 hexadecimal characters");
+    var out: [16]u8 = undefined;
+    for (0..16) |index| {
+        out[index] = (hexNibble(text[2 * index]) << 4) | hexNibble(text[2 * index + 1]);
+    }
+    return out;
+}
+
+/// The 16-byte row-start signature the single-block placebo matches.
+fn placeboSignature() [16]u8 {
+    if (override_placebo_sig) |signature| return signature;
+    const text = std.posix.getenv(placebo_sig_variable) orelse
+        @panic("INFERNO_Q8_PLACEBO_SIG must name the 16 source bytes the arm perturbs");
+    return parseSignature(text);
+}
+
+fn rowMatchesPlaceboSig(source_row: []const u8, signature: [16]u8) bool {
+    assert(source_row.len >= 16);
+    return std.mem.eql(u8, source_row[0..16], &signature);
+}
+
+/// Rounds a positive finite f32 to the nearest value keeping `bits` mantissa
+/// bits, ties to even. The exponent is implicit in the bit pattern, so a
+/// mantissa carry propagates into it.
+pub fn roundScaleMantissa(scale: f32, bits: u8) f32 {
+    assert(scale > 0.0);
+    assert(std.math.isFinite(scale));
+    assert(bits >= 1 and bits <= 22);
+    const shift: u5 = @intCast(23 - @as(u32, bits));
+    const raw: u32 = @bitCast(scale);
+    const low_mask: u32 = (@as(u32, 1) << shift) - 1;
+    const half: u32 = @as(u32, 1) << (shift - 1);
+    const low: u32 = raw & low_mask;
+    var base: u32 = raw & ~low_mask;
+    if (low > half or (low == half and ((raw >> shift) & 1) == 1)) {
+        base += @as(u32, 1) << shift;
+    }
+    const rounded: f32 = @bitCast(base);
+    assert(rounded > 0.0);
+    assert(std.math.isFinite(rounded));
+    return rounded;
+}
+
+/// Moves `scale` by `ulps` f16 ulps: its round-to-nearest-even f16 bit pattern
+/// plus `ulps`, widened back to the f32 the f32 layout stores and the kernels
+/// read.
+pub fn shiftScaleF16Ulps(scale: f32, ulps: u8) f32 {
+    assert(scale > 0.0);
+    assert(std.math.isFinite(scale));
+    assert(ulps > 0);
+    var bits: u16 = quant.f32_to_fp16(scale);
+    assert(bits < 0x7c00);
+    if (bits == 0) bits = 1;
+    const max_finite: u16 = 0x7bff;
+    if (bits >= max_finite) return quant.fp16_to_f32(max_finite);
+    bits += ulps;
+    if (bits > max_finite) bits = max_finite;
+    const shifted = quant.fp16_to_f32(bits);
+    assert(shifted > 0.0);
+    assert(std.math.isFinite(shifted));
+    assert(shifted != scale);
+    return shifted;
+}
+
 /// Bytes one block scale occupies **in the layout this process is running**:
 /// 2 when `scalesF16Enabled`, 4 otherwise.
 ///
@@ -454,6 +624,27 @@ pub fn quantiseRow(
     assert(codes.len == cols);
     assert(scales.len == blocksPerRow(cols));
     assert(source_row.len == @as(usize, cols) * 2);
+    assert(source_row.len >= 16);
+
+    // Both test-only placebos are off unless their variables are set: a
+    // default process reads `null`/0 here and the bytes below are the shipped
+    // ones. `mantissa` rounds the stored scale (the codes still use the f32
+    // grid's scale); `placebo_hit` moves one matching row's block 0 scale by a
+    // few f16 ulps.
+    const mantissa = scaleMantissa();
+    if (mantissa) |bits| {
+        if (announceOnce(&mantissa_announced)) {
+            std.debug.print(
+                "dense_int8 placebo: stored block scales rounded to {d} mantissa bits (codes on the shipped f32 grid)\n",
+                .{bits},
+            );
+        }
+    }
+    const ulps = placeboUlps();
+    const placebo_hit = if (ulps > 0)
+        rowMatchesPlaceboSig(source_row, placeboSignature())
+    else
+        false;
 
     // One scale per group: a 32-element block in the shipped layout, the whole
     // row in the fold-free one. The quantiser below is the same arithmetic
@@ -472,10 +663,17 @@ pub fn quantiseRow(
         // half a step from both neighbours, so the extra ulp this can add at an
         // exact tie stays inside `bound_slack`.
         const inverse = 1.0 / scale;
-        scales[start / group] = scale;
+        scales[start / group] = if (mantissa) |bits| roundScaleMantissa(scale, bits) else scale;
         for (start..start + group) |column| {
             codes[column] = encodeQuotient(bf16At(source_row, column) * inverse);
         }
+    }
+    if (placebo_hit) {
+        scales[0] = shiftScaleF16Ulps(scales[0], ulps);
+        std.debug.print(
+            "dense_int8 placebo: matching row block 0 scale -> {d} (+{d} f16 ulp)\n",
+            .{ scales[0], ulps },
+        );
     }
     assert(scales.len == blocksPerRow(cols));
 }
@@ -1062,4 +1260,156 @@ test "narrowing a block scale moves the grid by at most 2^-11 and keeps the code
     );
     try std.testing.expect(worst <= narrowed_factor + bound_slack);
     try std.testing.expect(worst > 0.5);
+}
+
+/// A synthetic two-row, two-block-row source whose rows differ in their first
+/// 16 bytes: the shape the placebo tests need to tell one row from another.
+fn placeboTestSource(allocator: std.mem.Allocator, rows: u32, cols: u32) ![]u8 {
+    const source = try allocator.alloc(u8, @as(usize, rows) * cols * 2);
+    const bits = std.mem.bytesAsSlice(u16, source);
+    for (0..rows) |row| {
+        for (0..cols) |column| {
+            const magnitude: f32 = if (row == 0) 0.04 else 0.09;
+            const within: f32 = @as(f32, @floatFromInt(1 + (column % 5))) / 5.0;
+            const sign: f32 = if ((row + column) % 2 == 0) 1.0 else -1.0;
+            // A row-dependent offset keeps the two rows' leading bytes apart.
+            bits[row * cols + column] = quant.f32_to_bf16(sign * magnitude * within + @as(f32, @floatFromInt(row)) * 1.0e-3);
+        }
+    }
+    return source;
+}
+
+test "the coarse-mantissa placebo rounds the stored scale only and is off by default" {
+    const allocator = std.testing.allocator;
+    const cols: u32 = 64;
+    const rows: u32 = 2;
+    setFoldfreeForTest(false);
+    defer setFoldfreeForTest(null);
+    setScalesF16ForTest(null);
+    defer setScalesF16ForTest(null);
+    setScaleMantissaForTest(null);
+    defer setScaleMantissaForTest(null);
+    setPlaceboForTest(null, null);
+    defer setPlaceboForTest(null, null);
+
+    // Absent/empty/zero is off; a decimal is a width.
+    try std.testing.expectEqual(@as(?u8, null), parseMantissaText(""));
+    try std.testing.expectEqual(@as(?u8, null), parseMantissaText("0"));
+    try std.testing.expectEqual(@as(?u8, 7), parseMantissaText("7"));
+    try std.testing.expectEqual(@as(u8, 0), parsePlaceboUlpText("0"));
+    try std.testing.expectEqual(@as(u8, 1), parsePlaceboUlpText("1"));
+    try std.testing.expectEqual(@as(?u8, null), scaleMantissa());
+    try std.testing.expectEqual(@as(u8, 0), placeboUlps());
+
+    // roundScaleMantissa keeps the top N mantissa bits, ties to even, and a
+    // mantissa carry propagates into the exponent.
+    try std.testing.expectEqual(
+        @as(u32, 0x3f80_0000),
+        @as(u32, @bitCast(roundScaleMantissa(@bitCast(@as(u32, 0x3f80_8000)), 7))),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 0x3f82_0000),
+        @as(u32, @bitCast(roundScaleMantissa(@bitCast(@as(u32, 0x3f81_8000)), 7))),
+    );
+    try std.testing.expectEqual(@as(f32, 2.0), roundScaleMantissa(@bitCast(@as(u32, 0x3fff_ffff)), 7));
+
+    const source = try placeboTestSource(allocator, rows, cols);
+    defer allocator.free(source);
+    const blocks: usize = blockCount(cols);
+    const codes_default = try allocator.alloc(i8, @as(usize, rows) * cols);
+    defer allocator.free(codes_default);
+    const scales_default = try allocator.alloc(f32, @as(usize, rows) * blocks);
+    defer allocator.free(scales_default);
+    try quantiseRows(codes_default, scales_default, source, cols, rows);
+
+    setScaleMantissaForTest(7);
+    const codes_arm = try allocator.alloc(i8, @as(usize, rows) * cols);
+    defer allocator.free(codes_arm);
+    const scales_arm = try allocator.alloc(f32, @as(usize, rows) * blocks);
+    defer allocator.free(scales_arm);
+    try quantiseRows(codes_arm, scales_arm, source, cols, rows);
+
+    // Codes are the shipped f32 grid's: the arm moves the stored scale only.
+    try std.testing.expectEqualSlices(i8, codes_default, codes_arm);
+    var changed: usize = 0;
+    for (scales_default, scales_arm) |shipped, arm| {
+        try std.testing.expectEqual(roundScaleMantissa(shipped, 7), arm);
+        // The kept width is 7 mantissa bits: the low 16 bits are zero.
+        try std.testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(arm)) & 0xffff);
+        try std.testing.expect(@abs(arm - shipped) <= shipped * (1.0 / 128.0));
+        if (arm != shipped) changed += 1;
+    }
+    // Not vacuous: the synthetic scales are not already on the 7-bit grid.
+    try std.testing.expect(changed > 0);
+    setScaleMantissaForTest(0);
+    const codes_off = try allocator.alloc(i8, @as(usize, rows) * cols);
+    defer allocator.free(codes_off);
+    const scales_off = try allocator.alloc(f32, @as(usize, rows) * blocks);
+    defer allocator.free(scales_off);
+    try quantiseRows(codes_off, scales_off, source, cols, rows);
+    try std.testing.expectEqualSlices(i8, codes_default, codes_off);
+    try std.testing.expectEqualSlices(f32, scales_default, scales_off);
+}
+
+test "the single-block 1-ulp placebo shifts one matching row's block 0 and nothing else" {
+    const allocator = std.testing.allocator;
+    const cols: u32 = 64;
+    const rows: u32 = 2;
+    setFoldfreeForTest(false);
+    defer setFoldfreeForTest(null);
+    setScalesF16ForTest(null);
+    defer setScalesF16ForTest(null);
+    setScaleMantissaForTest(null);
+    defer setScaleMantissaForTest(null);
+    setPlaceboForTest(null, null);
+    defer setPlaceboForTest(null, null);
+
+    const source = try placeboTestSource(allocator, rows, cols);
+    defer allocator.free(source);
+    const blocks: usize = blockCount(cols);
+    const codes_default = try allocator.alloc(i8, @as(usize, rows) * cols);
+    defer allocator.free(codes_default);
+    const scales_default = try allocator.alloc(f32, @as(usize, rows) * blocks);
+    defer allocator.free(scales_default);
+    try quantiseRows(codes_default, scales_default, source, cols, rows);
+
+    // The signature is the first 16 source bytes of row 0: matching it fires
+    // the shift on row 0's block 0 only, with the codes untouched.
+    var signature: [16]u8 = undefined;
+    @memcpy(&signature, source[0..16]);
+    setPlaceboForTest(1, signature);
+    const codes_arm = try allocator.alloc(i8, @as(usize, rows) * cols);
+    defer allocator.free(codes_arm);
+    const scales_arm = try allocator.alloc(f32, @as(usize, rows) * blocks);
+    defer allocator.free(scales_arm);
+    try quantiseRows(codes_arm, scales_arm, source, cols, rows);
+    try std.testing.expectEqualSlices(i8, codes_default, codes_arm);
+    const shipped = scales_default[0];
+    const shifted = scales_arm[0];
+    try std.testing.expectEqual(shiftScaleF16Ulps(shipped, 1), shifted);
+    try std.testing.expect(shifted > shipped);
+    try std.testing.expectEqual(
+        quant.f32_to_fp16(shipped) + 1,
+        quant.f32_to_fp16(shifted),
+    );
+    // Row 0's block 1 and the whole of row 1 are the shipped bytes.
+    for (1..scales_default.len) |index| {
+        try std.testing.expectEqual(scales_default[index], scales_arm[index]);
+    }
+    // A signature that matches nothing leaves every byte as the shipped one.
+    var other = signature;
+    other[0] ^= 0x80;
+    setPlaceboForTest(1, other);
+    const codes_miss = try allocator.alloc(i8, @as(usize, rows) * cols);
+    defer allocator.free(codes_miss);
+    const scales_miss = try allocator.alloc(f32, @as(usize, rows) * blocks);
+    defer allocator.free(scales_miss);
+    try quantiseRows(codes_miss, scales_miss, source, cols, rows);
+    try std.testing.expectEqualSlices(i8, codes_default, codes_miss);
+    try std.testing.expectEqualSlices(f32, scales_default, scales_miss);
+    // The signature's hex spelling decodes to the same 16 bytes.
+    const hex = "8dba353c00bdef3be33b093c0ebcbe3c";
+    const decoded = parseSignature(hex);
+    try std.testing.expectEqual(@as(u8, 0x8d), decoded[0]);
+    try std.testing.expectEqual(@as(u8, 0x3c), decoded[15]);
 }
