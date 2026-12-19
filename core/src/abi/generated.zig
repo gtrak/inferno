@@ -703,8 +703,8 @@ pub fn verify() void {
     assert(@offsetOf(loaded.SequenceOpenReport, "next_value") == 36);
     assert(fieldIs(loaded.SequenceOpenReport, "next_value", "f32"));
 
-    // loaded.SequenceStepReport: 104 bytes, align 8.
-    assert(@sizeOf(loaded.SequenceStepReport) == 104);
+    // loaded.SequenceStepReport: 120 bytes, align 8.
+    assert(@sizeOf(loaded.SequenceStepReport) == 120);
     assert(@alignOf(loaded.SequenceStepReport) == 8);
     assert(@offsetOf(loaded.SequenceStepReport, "elapsed_ns") == 0);
     assert(fieldIs(loaded.SequenceStepReport, "elapsed_ns", "u64"));
@@ -740,6 +740,10 @@ pub fn verify() void {
     assert(fieldIs(loaded.SequenceStepReport, "fetch_exposed_ns", "u64"));
     assert(@offsetOf(loaded.SequenceStepReport, "fetch_overlapped_ns") == 96);
     assert(fieldIs(loaded.SequenceStepReport, "fetch_overlapped_ns", "u64"));
+    assert(@offsetOf(loaded.SequenceStepReport, "handoff_ns") == 104);
+    assert(fieldIs(loaded.SequenceStepReport, "handoff_ns", "u64"));
+    assert(@offsetOf(loaded.SequenceStepReport, "hop_wait_ns") == 112);
+    assert(fieldIs(loaded.SequenceStepReport, "hop_wait_ns", "u64"));
 
     // loaded.SequenceVerifyReport: 104 bytes, align 8.
     assert(@sizeOf(loaded.SequenceVerifyReport) == 104);

@@ -661,8 +661,8 @@ impl Counters {
             overlapped_ns: report.fetch_overlapped_ns,
             moe_ns: report.moe_ns,
             elapsed_ns: report.elapsed_ns,
-            handoff_ns: 0,
-            hop_wait_ns: 0,
+            handoff_ns: report.handoff_ns,
+            hop_wait_ns: report.hop_wait_ns,
         }
     }
 
@@ -1481,7 +1481,7 @@ impl CheckpointScenario {
                 "perfbench: {label} rank {rank}: burst {burst_ms:.1} ms = {:.3} ms/token, \
                  moe {:.3} ms/token, cold fetches {:.1}/token, fetch {:.3} GB at {rate:.2} GB/s \
                  over {span_ms:.3} ms span, assemble {:.3} ms, exposed {:.3} ms/token, \
-                 overlapped {:.3} ms/token",
+                 overlapped {:.3} ms/token, hop {:.3} ms/token (move {:.3}, wait {:.3})",
                 burst_ms / tokens,
                 counters.moe_ns as f64 / 1e6 / tokens,
                 counters.cold_fetches as f64 / tokens,
@@ -1489,8 +1489,48 @@ impl CheckpointScenario {
                 counters.assemble_ns as f64 / 1e6,
                 counters.exposed_ns as f64 / 1e6 / tokens,
                 counters.overlapped_ns as f64 / 1e6 / tokens,
+                (counters.handoff_ns + counters.hop_wait_ns) as f64 / 1e6 / tokens,
+                counters.handoff_ns as f64 / 1e6 / tokens,
+                counters.hop_wait_ns as f64 / 1e6 / tokens,
             );
         }
+    }
+
+    /// The **relay**: what a decode step spends outside all four ranks' own
+    /// forwards.
+    ///
+    /// A layer split is serial by data dependency — rank `r`'s forward waits
+    /// for `r - 1`'s residual, so the slowest rank's own `forward` sum is the
+    /// compute chain and `wall - that` is the **token boundary**: the tail's
+    /// argmax hand-back, the id relay to the other three ranks, the next
+    /// step's host uploads (positions, the embedding row), the FFI crossings,
+    /// and every per-forward line the core prints. W13-DS §2.4 priced that term
+    /// at **1.26 ms/token** on a 22.79 ms tree from a hand-subtracted pair of
+    /// numbers; this line is the readout that re-measures it every burst.
+    fn print_decode_relay(label: &str, wall: Duration, steps: u32, reports: &[(u32, Counters)]) {
+        if steps == 0 || reports.is_empty() {
+            return;
+        }
+        let tokens = f64::from(steps);
+        let wall_ms = wall.as_secs_f64() * 1e3 / tokens;
+        let slowest = reports
+            .iter()
+            .max_by_key(|(_, counters)| counters.elapsed_ns)
+            .map(|(rank, counters)| (*rank, counters.elapsed_ns as f64 / 1e6 / tokens));
+        let (rank, own_ms) = match slowest {
+            Some(pair) => pair,
+            None => return,
+        };
+        eprintln!(
+            "perfbench: {label} relay: burst wall {wall_ms:.3} ms/token, slowest rank {rank} \
+             own forward {own_ms:.3} ms/token, relay {:.3} ms/token ({:.1} % of the step)",
+            wall_ms - own_ms,
+            if wall_ms == 0.0 {
+                0.0
+            } else {
+                100.0 * (wall_ms - own_ms) / wall_ms
+            },
+        );
     }
 
     /// One **four-rank decode burst** with its own meter window and its own
@@ -1501,6 +1541,7 @@ impl CheckpointScenario {
 
         let (elapsed, reports) = self.four_rank_decode_burst(Some(meter))?;
         Self::print_decode_rank_reports("decode", &reports);
+        Self::print_decode_relay("decode", elapsed, self.steps, &reports);
         // The wall is the slowest rank's: every rank walks the same chain, so
         // the rank that waited longest carries the burst's per-token terms.
         let slowest = reports
@@ -1531,6 +1572,7 @@ impl CheckpointScenario {
         self.prefill_other_prompt()?;
         let (elapsed, post) = self.four_rank_decode_burst(Some(meter))?;
         Self::print_decode_rank_reports("post-prefill", &post);
+        Self::print_decode_relay("post-prefill", elapsed, self.steps, &post);
         let slowest = post
             .iter()
             .max_by_key(|(_, counters)| counters.elapsed_ns)

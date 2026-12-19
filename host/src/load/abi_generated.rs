@@ -438,9 +438,9 @@ abi_record!(crate::engine::loaded::OpenReport, 40, 8, {
     next_value: f32 = 36,
 });
 
-// loaded.SequenceStepReport: 104 bytes, align 8.
+// loaded.SequenceStepReport: 120 bytes, align 8.
 #[rustfmt::skip]
-abi_record!(crate::engine::loaded::StepReport, 104, 8, {
+abi_record!(crate::engine::loaded::StepReport, 120, 8, {
     elapsed_ns: u64 = 0,
     layer_finite: u64 = 8,
     position: u32 = 16,
@@ -458,6 +458,8 @@ abi_record!(crate::engine::loaded::StepReport, 104, 8, {
     fetch_span_ns: u64 = 80,
     fetch_exposed_ns: u64 = 88,
     fetch_overlapped_ns: u64 = 96,
+    handoff_ns: u64 = 104,
+    hop_wait_ns: u64 = 112,
 });
 
 // loaded.SequenceVerifyReport: 104 bytes, align 8.

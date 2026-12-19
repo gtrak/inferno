@@ -130,6 +130,13 @@ pub struct StepReport {
     pub fetch_span_ns: u64,
     pub fetch_exposed_ns: u64,
     pub fetch_overlapped_ns: u64,
+    /// The layer split's residual handoff over this step's forward: the host
+    /// wall time it spent moving one boundary (`handoff_ns`) and the part it
+    /// spent blocked on a ring slot or a peer's publish (`hop_wait_ns`). Both
+    /// are inside `elapsed_ns` and inside no other term. Zero on every
+    /// deployment that is not a layer split.
+    pub handoff_ns: u64,
+    pub hop_wait_ns: u64,
 }
 
 /// What one **verify** forward did: `rows` ids (1..=`k + 1`: 2..5 in a round,

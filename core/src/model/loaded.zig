@@ -650,6 +650,16 @@ pub const SequenceStepReport = extern struct {
     fetch_span_ns: u64,
     fetch_exposed_ns: u64,
     fetch_overlapped_ns: u64,
+    /// The layer split's residual handoff over this step's forward: the host
+    /// wall time it spent moving one boundary (`handoff_ns`) and the part it
+    /// spent blocked on a ring slot or a peer's publish (`hop_wait_ns`). Both
+    /// are inside `elapsed_ns` and inside no other term, so a decode burst can
+    /// split its step into the ranks' own forwards and the hop between them —
+    /// the two fields `ForwardReport` has carried since the depth table and
+    /// this record did not, which is why the burst's relay could not be read.
+    /// Zero on every deployment that is not a layer split.
+    handoff_ns: u64,
+    hop_wait_ns: u64,
 };
 
 /// What one **verify** forward did: `rows` ids (1..=`k + 1` — 2..9 in a round,
@@ -7802,32 +7812,39 @@ pub const Model = struct {
             };
             multi.ExpertTier.printFetchAttribution(tier);
             // **The arena's line, per rank and per forward.** Rank-tagged and
-            // unconditional on `INFERNO_FETCH_AUDIT`, because without a tag the
-            // four ranks' hit rates cannot be told apart (the load line prints
-            // in thread order, which is not rank order), and because the hit
-            // rate *is* the residency question the arena exists to answer. It
-            // prints only when the deployment has an arena, so the shipped path
-            // stays silent.
-            if (multi.ExpertTier.forwardCache(tier)) |arena| {
-                std.debug.print(
-                    "arena rank={d}: {d} slots x {d} B = {d} B pinned, " ++
-                        "{d} hits of {d} accesses ({d:.1} %), {d} fills ({d} evictions) " ++
-                        "in {d} ms of host assembly\n",
-                    .{
-                        self.rank,
-                        arena.slots,
-                        arena.stride_bytes,
-                        arena.arena_bytes,
-                        arena.hits,
-                        arena.hits + arena.misses,
-                        arena.hitRate() * 100.0,
-                        arena.misses,
-                        arena.evictions,
-                        arena.fill_ns / std.time.ns_per_ms,
-                    },
-                );
+            // gated on `INFERNO_ARENA_AUDIT` (W13-RELAY), because it is a
+            // stderr write per rank per forward and so sits in the decode
+            // step's **relay** — the time between the ranks' forwards and the
+            // largest single term of the non-kernel 2.82 ms (W13-DS §2.4).
+            // `printLineOnce` while it is on, so asking for the line cannot
+            // distort the measurement it is asked for during (`std.debug.print`
+            // writes each literal and each field separately: ~20 syscalls a
+            // line). The residency number the policy insists on is `tier`
+            // below, which stays unconditional and one write.
+            if (std.posix.getenv("INFERNO_ARENA_AUDIT") != null) {
+                if (multi.ExpertTier.forwardCache(tier)) |arena| {
+                    state_module.printLineOnce(
+                        "arena rank={d}: {d} slots x {d} B = {d} B pinned, " ++
+                            "{d} hits of {d} accesses ({d:.1} %), {d} fills ({d} evictions) " ++
+                            "in {d} ms of host assembly\n",
+                        .{
+                            self.rank,
+                            arena.slots,
+                            arena.stride_bytes,
+                            arena.arena_bytes,
+                            arena.hits,
+                            arena.hits + arena.misses,
+                            arena.hitRate() * 100.0,
+                            arena.misses,
+                            arena.evictions,
+                            arena.fill_ns / std.time.ns_per_ms,
+                        },
+                    );
+                } else {
+                    assert(tier.cache == null);
+                }
             } else {
-                assert(tier.cache == null);
+                assert(tier.fill_pool == null or tier.cache != null);
             }
             // **The residency term, per rank and per forward, on one line.**
             // Every wall this project has quoted rests on this number and none
@@ -8535,10 +8552,16 @@ pub const Model = struct {
         const position = slot.position;
         var ids = [_]u32{token};
         var forward: ForwardReport = undefined;
+        const handoff_before = self.exec_model.timings.handoff_ns;
+        const hop_wait_before = self.exec_model.timings.hop_wait_ns;
         self.runForwardIds(ids[0..], &forward, logits_out != null) catch |err| {
             self.invalidateSequence(slot);
             return err;
         };
+        assert(self.exec_model.timings.handoff_ns >= handoff_before);
+        assert(self.exec_model.timings.hop_wait_ns >= hop_wait_before);
+        const handoff_ns = self.exec_model.timings.handoff_ns - handoff_before;
+        const hop_wait_ns = self.exec_model.timings.hop_wait_ns - hop_wait_before;
         slot.position = position + 1;
         slot.kv_rows_valid = @max(slot.kv_rows_valid, slot.position);
         if (logits_out) |logits| {
@@ -8570,6 +8593,8 @@ pub const Model = struct {
             .fetch_span_ns = forward.fetch_span_ns,
             .fetch_exposed_ns = forward.fetch_exposed_ns,
             .fetch_overlapped_ns = forward.fetch_overlapped_ns,
+            .handoff_ns = handoff_ns,
+            .hop_wait_ns = hop_wait_ns,
         };
     }
 
