@@ -1459,3 +1459,37 @@ Clean control 20.415 (recorded 19.94; box +2.4 % this session, load 4.6).
 - When the rate limit clears: resume the lanes to read/commit/report (W12-BUYBACK first — its arm
   result ~03:40; W13-ROUTE's gates ~04:30; W11-Q8S ~05:30). If it persists until morning, read the
   logs directly: slot-20/.agents/notes/w12-buyback/kldT66-up.log, /tmp/w13-route/, slot-18/.agents/notes/w11-q8s/.
+
+## 11:40 (12-19) — overnight results: all T=66 byte arms FAIL; A1 digest green but lane-gate compile error
+
+The nohup'd queue ran to completion (03:47 up-only batch; 03:49–04:00 W13-ROUTE gates; ~05:26 W11-Q8S).
+
+### The byte arms: every one fails the 0.05568 T=66 bar
+| arm | T=66 KLD | Δ vs control 0.05482 | bar | speed (paired burst) |
+|---|---:|---:|---|---|
+| full hc8 (W11-HC8) | 0.05643 | +0.00161 | outside 0.00075 | −0.760 (T=1 64-step) |
+| down-only hc8 | 0.05604 | +0.00122 | outside 0.00036 | −0.436 (1293.6→1265.7 ms/64) |
+| up-only hc8 | **0.05695** | +0.00213 | outside 0.00127 | (not paired) |
+| W11-Q8S dense scales f16 | **0.05609** | +0.00127 | outside 0.00041 | **−0.563** (1288.4→1252.4 ms/64) |
+- W11-Q8S T=66 pair: control 0.05482 (reproduced), arm 0.05609 (top-1 92.34 %). Its 16-chunk T=1
+  probe had read +0.00065 (16-chunk noise); T=66 100-chunk is +0.00127 → **does not flip**.
+- up-only hc8: 0.05695 (worst of the three hc8 arms); non-additive (down 0.00122 + up 0.00213 vs
+  full 0.00161). **Hyper hc8 per-32 is closed.**
+- No byte lever inside the 0.00086 margin. Default stays at 19.94 ms (50.2 t/s).
+
+### W13-ROUTE A1 (device-side route, sync kept) — digest ×2 green, lane gate FAILED (test compile)
+- digest `0fbd2d6b82aea526` ×2 PASS; unit tests pass; decode bursts 1278.016 / 1278.556 / 1278.497
+  ms/64 (≈19.97 ms/token, no paired control this session — recorded 19.94; neutral as predicted).
+- **LANE GATE FAILED**: `test-multi-ranks` build 2 compile errors in tests — `gdn.zig:3603 expected
+  7 argument(s), found 6`, `glue.zig:2146 expected 12 argument(s), found 11` (missing shadow args in
+  test helpers). Needs fixing, then the lane gate re-run.
+- W13-ROUTE's A1 is the prerequisite for A2 (sync removal → the 1.06 ms route seams).
+
+### Leftover red in W12-BUYBACK's batch
+- host-lib: 203 passed, **7 failed** (all `config::tests::*` layering tests); test-attn-ew /
+  test-gpu-support logs inspected — see the lane. (These were the pre-existing gate debts the lane
+  took on; unrelated to the arm's verdict.)
+
+### Model policy
+- Operator 11:37: **use DeepSeek V4.1 Flash workers from the `opencode-go` provider going forward**
+  (model `opencode-go/deepseek-v4.1-flash`); synthetic 429s remain the reason the subagents died.
