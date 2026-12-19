@@ -1,0 +1,78 @@
+   Compiling inferno-host v0.1.0 (/home/gary/dev/inferno/.agents/worktrees/slot-18/host)
+warning: inferno-host@0.1.0: libinferno_core.a does not export the engine C ABI yet (issue I-15); building with the not-implemented fallbacks, so only `--engine mock` will serve
+    Finished `release` profile [optimized] target(s) in 6.78s
+     Running tests/real_determinism.rs (target/release/build/inferno-host/a0b41b619573be70/out/real_determinism-a0b41b619573be70)
+
+running 1 test
+determinism: 16384 ids from /home/gary/dev/inferno/.agents/worktrees/slot-18/host/../.agents/perf/ids-16384.txt, 8 distinct
+dense fp8: 301 tensors, 7090995200 B bf16 -> 3545497600 B e4m3 + 5220352 B scales (0.5007 of the source), peak 636692480 B, convert 15488.2 ms, hash 1809.6 ms, nothing written
+dense fp8:   self_attn.q_proj x12: 754974720 B bf16 -> 377487360 B e4m3 + 589824 B scales
+dense fp8:   self_attn.k_proj x12: 31457280 B bf16 -> 15728640 B e4m3 + 24576 B scales
+dense fp8:   self_attn.v_proj x12: 31457280 B bf16 -> 15728640 B e4m3 + 24576 B scales
+dense fp8:   self_attn.o_proj x12: 377487360 B bf16 -> 188743680 B e4m3 + 122880 B scales
+dense fp8:   linear_attn.in_proj_qkv x36: 1887436800 B bf16 -> 943718400 B e4m3 + 1474560 B scales
+dense fp8:   linear_attn.in_proj_z x36: 1132462080 B bf16 -> 566231040 B e4m3 + 884736 B scales
+dense fp8:   linear_attn.out_proj x36: 1132462080 B bf16 -> 566231040 B e4m3 + 368640 B scales
+dense fp8:   mlp.shared_expert.gate_proj x48: 157286400 B bf16 -> 78643200 B e4m3 + 122880 B scales
+dense fp8:   mlp.shared_expert.up_proj x48: 157286400 B bf16 -> 78643200 B e4m3 + 122880 B scales
+dense fp8:   mlp.shared_expert.down_proj x48: 157286400 B bf16 -> 78643200 B e4m3 + 491520 B scales
+dense fp8:   lm_head x1: 1271398400 B bf16 -> 635699200 B e4m3 + 993280 B scales
+dense fp8: hash 30a434fcbf59556fde6afba7807624f1f4c848a65130312fa68e1c1dfde9f23d
+shard plan: VRAM reserve 0 B a rank (0 MiB from INFERNO_VRAM_RESERVE_MIB, 320 by default, the peer engine's figure); no rank plans past free - reserve
+shard plan: INFERNO_CHUNK_TOKENS=16384 pins the chunk (ceiling 16384)
+shard plan: INFERNO_MICRO_BATCH=2048 sizes the forward arena to a 2048-token walk
+shard plan: INFERNO_HOP_DEPTH=2 - the layer split's producer may fill 2 slice(s) before waiting for a copy, at 1 extra residual buffer(s) per rank taken from the state reservation before the expert pool is sized (the per-rank line states the bytes)
+shard plan: the split reserves one token's route (480 slabs) for the fetch pool first and then up to one route (480) hot; a card that holds less than both keeps a 4th hot and the pool the rest
+shard plan: rank 0 vram 16514613248 B, modules 25165824 B
+shard plan: rank 1 vram 16514613248 B, modules 25165824 B
+shard plan: rank 2 vram 16514613248 B, modules 25165824 B
+shard plan: rank 3 vram 16514613248 B, modules 25165824 B
+shard plan: rank 0 hop ring 2 slot(s) = 83886080 B of the state reservation at the 2048-token walk, i.e. 30 slabs of the fetch pool not spent on experts
+shard plan: rank 1 hop ring 2 slot(s) = 83886080 B of the state reservation at the 2048-token walk, i.e. 30 slabs of the fetch pool not spent on experts
+shard plan: rank 2 hop ring 2 slot(s) = 83886080 B of the state reservation at the 2048-token walk, i.e. 30 slabs of the fetch pool not spent on experts
+shard plan: rank 3 hop ring 2 slot(s) = 83886080 B of the state reservation at the 2048-token walk, i.e. 30 slabs of the fetch pool not spent on experts
+test two_forwards_of_one_chunk_agree_to_the_byte has been running for over 60 seconds
+loaded: bound, arena 8445935616 B, state offset 6850760704 B, reserved 1595174912 B
+loaded: plan context 16384; arena carries kv 402653184 + state 1192521728 = 1595174912 B, 8068677632 B of plannable room free beside it (0 B reserved from the driver)
+loaded: forward arena: 919597056 B at a 2048-token walk of a 16384-token chunk (a micro-batch of a wider chunk, so the arena is the walk's; ceiling 16384), 401408 B/token, saturating: 97513472 B once; PLE block +179027968 B at this chunk -> 488824 B/token of forward scratch, of the 1595174912 B state carve
+loaded: forward open: 1595174912 of 1595174912 B carved, 8023244800 B free on the card against a 0 B VRAM reserve, 2048 token bound, 48 layer cache(s)
+loaded: PLE layer 1 open: 16 heads, 2500012 rows per shard, 128 shards, table scale 1.993179e-4, 2048 tokens per call
+determinism: chunk 16384, logits window 66, vocabulary 248320, 248320 values per row
+determinism: the walk is 2048 tokens of the 16384-token chunk
+loaded: fetch pool sees 7815626752 B plannable beside the arena (7815626752 B free less the 0 B VRAM reserve), 9830400 B of it one expert's staging
+loaded: split: 7815626752 B plannable beside the arena, 8388608 B kept for the tier's page mapping, 0 B reserved from the driver; the pool asks for 2819 slabs
+loaded: eviction mass from the live route counter (installed once the provider exists)
+loaded: slab index 24576 slabs x 400 B = 9830400 B in 5 ms (twelve extents and three scales per slab, read once)
+loaded: eviction mass installed from the live counter (24576 slabs)
+loaded: tier addresses 24576 = 48 layers x 512 experts (layers [0, 48)), hot 480 in the arena, cold 24096 from the mapping, pool 2819 slots, pinned 22151168 B, cold cache 0 slots (0 B)
+tier rank=0: hit=0.5 % (483 of 94836 selections) pcie=94353 slabs moved, 260.88 GB this forward; resident 480 hot + 2819 pool of 24576 tier slabs, miss rate 3347.0 % of the pool
+host thread: route readback 6692796 us per forward over 384 copies (17429 us each, 139433 us/layer over this rank's 48 layers x 8 slices: 3 copy + 17418 wait), moe lap 57704634 us, 1186 host copy barriers (72 per 1000 tokens)
+    copy site embedding_rows: 8 copies, 81920 KiB, 0 per 1000 tokens, 8 barriers, 1464 us a copy (7 copy + 1457 wait), 714 us blocked per 1000 tokens
+    copy site positions: 8 copies, 64 KiB, 0 per 1000 tokens, 8 barriers, 296 us a copy (3 copy + 293 wait), 144 us blocked per 1000 tokens
+    copy site finite_mask_seed: 8 copies, 0 KiB, 0 per 1000 tokens, 8 barriers, 27 us a copy (23 copy + 3 wait), 13 us blocked per 1000 tokens
+    copy site finite_mask_read: 8 copies, 0 KiB, 0 per 1000 tokens, 8 barriers, 2172 us a copy (3 copy + 2168 wait), 1060 us blocked per 1000 tokens
+    copy site route_ids: 384 copies, 30720 KiB, 23 per 1000 tokens, 384 barriers, 17422 us a copy (3 copy + 17418 wait), 408336 us blocked per 1000 tokens
+    copy site route_pairs: 384 copies, 61440 KiB, 23 per 1000 tokens, 384 barriers, 30 us a copy (3 copy + 26 wait), 722 us blocked per 1000 tokens
+    copy site grouped_schedule: 384 copies, 94080 KiB, 23 per 1000 tokens, 384 barriers, 40 us a copy (2 copy + 38 wait), 955 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 0 per 1000 tokens, 1 barriers, 20492 us a copy (3 copy + 20489 wait), 1250 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 0 per 1000 tokens, 1 barriers, 5 us a copy (2 copy + 3 wait), 0 us blocked per 1000 tokens
+    copy sites total 1186 copies, 1186 barriers, host blocked 6769858 us (4117 us in the copies, 6765741 us waiting) for 16384 tokens
+determinism: forward 58.044 s (16384 tokens), device top-1 279, ROW-DIGEST 0fbd2d6b82aea526
+tier rank=0: hit=0.5 % (483 of 94836 selections) pcie=94353 slabs moved, 260.88 GB this forward; resident 480 hot + 2819 pool of 24576 tier slabs, miss rate 3347.0 % of the pool
+host thread: route readback 6789437 us per forward over 384 copies (17680 us each, 141446 us/layer over this rank's 48 layers x 8 slices: 3 copy + 17671 wait), moe lap 43281137 us, 1186 host copy barriers (72 per 1000 tokens)
+    copy site embedding_rows: 8 copies, 81920 KiB, 0 per 1000 tokens, 8 barriers, 1460 us a copy (4 copy + 1455 wait), 713 us blocked per 1000 tokens
+    copy site positions: 8 copies, 64 KiB, 0 per 1000 tokens, 8 barriers, 305 us a copy (2 copy + 302 wait), 148 us blocked per 1000 tokens
+    copy site finite_mask_seed: 8 copies, 0 KiB, 0 per 1000 tokens, 8 barriers, 5 us a copy (2 copy + 3 wait), 2 us blocked per 1000 tokens
+    copy site finite_mask_read: 8 copies, 0 KiB, 0 per 1000 tokens, 8 barriers, 2481 us a copy (3 copy + 2478 wait), 1211 us blocked per 1000 tokens
+    copy site route_ids: 384 copies, 30720 KiB, 23 per 1000 tokens, 384 barriers, 17674 us a copy (3 copy + 17671 wait), 414253 us blocked per 1000 tokens
+    copy site route_pairs: 384 copies, 61440 KiB, 23 per 1000 tokens, 384 barriers, 30 us a copy (3 copy + 26 wait), 708 us blocked per 1000 tokens
+    copy site grouped_schedule: 384 copies, 94080 KiB, 23 per 1000 tokens, 384 barriers, 40 us a copy (2 copy + 38 wait), 952 us blocked per 1000 tokens
+    copy site argmax_index: 1 copies, 0 KiB, 0 per 1000 tokens, 1 barriers, 21436 us a copy (1 copy + 21434 wait), 1308 us blocked per 1000 tokens
+    copy site argmax_value: 1 copies, 0 KiB, 0 per 1000 tokens, 1 barriers, 5 us a copy (1 copy + 3 wait), 0 us blocked per 1000 tokens
+    copy sites total 1186 copies, 1186 barriers, host blocked 6869803 us (3414 us in the copies, 6866389 us waiting) for 16384 tokens
+determinism: forward 43.532 s (16384 tokens), device top-1 279, ROW-DIGEST 0fbd2d6b82aea526
+determinism: runs 0/1: 0 of 248320 logits values differ, max |d| 0.000000e0, first at None
+test two_forwards_of_one_chunk_agree_to_the_byte ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 191.21s
+

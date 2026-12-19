@@ -1,0 +1,7 @@
+chunks 4  rows 1020
+PPL 2.0473 +/- 0.1157   base PPL 2.0373   ln(PPL/base) 0.00486
+KLD mean 0.07690  median 0.00397  p99 1.0192  max 2.2022
+same top-1 94.71%   mean |dlogp| of the base top-1 0.11609
+KLD median 0.00397  p99 1.0192  max 2.2022   (T 1, 4 chunks of 512 ids, 1020 scored rows)
+wall 248 s (load 56 s; warm-up 0 forwards 0 s; scored 173 s at 43.29 s/chunk, of which prefill 171 s and KLD 0 s on 24 threads); 246500 cold expert fetches
+BELOW THE BAR: KLD mean 0.07690 against basalt's 0.05568 (0.02122 outside), same top-1 94.71% against 92.26%, ln(PPL/base) 0.00486 against their 0.00491 (PPL 2.0473 over base 2.0373, 4 chunks at T 1)

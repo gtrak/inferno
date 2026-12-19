@@ -2824,6 +2824,29 @@ gemv_nvfp4_f32_split_rows_tiled(const uint8_t *__restrict__ w_packed,
 static constexpr int q8_block_elems = 32;
 static constexpr int q8_units_per_block = q8_block_elems / 16;
 
+// **The block-scale element type is a template parameter of every q8 body.**
+// The shipped dense Q8_0 layout (llama.cpp's, and basalt's served pack) writes
+// one scale per 32 contracted elements as an **f32**, which is 36 B a block and
+// 1.125 B a parameter; the `INFERNO_Q8_SCALES_F16` arm writes that same scale
+// as an **f16**, which is 34 B and 1.0625 - the width the pack our 0.05568 KLD
+// bar was measured on actually uses. The codes and the arithmetic are one body
+// instantiated twice: only the scale read changes, and the f32 instantiation is
+// the shipped kernel line for line.
+//
+// Every scale is widened to the f32 the fold multiplies, so the only difference
+// between the two kernels is `q8_scale_value`'s widening against the load's own
+// (an f16 scale is exact in f32: `__half2float` is a shift, not a rounding).
+template <typename Scale>
+__device__ __forceinline__ float q8_scale_value(Scale scale);
+template <>
+__device__ __forceinline__ float q8_scale_value<float>(float scale) {
+    return scale;
+}
+template <>
+__device__ __forceinline__ float q8_scale_value<__half>(__half scale) {
+    return __half2float(scale);
+}
+
 // One signed byte of a packed code word, sign-extended, as the f32 the product
 // takes. Exact for every code (`|code| <= 127`), so this is the number
 // `dense_int8.decodeValue` forms and not an approximation of it.
@@ -2914,10 +2937,10 @@ __device__ __forceinline__ void gemv_inject_tail(
 
 // One q8 weight row set against one BF16 activation row: the body of both
 // row-batched BF16 entry points.
-template <typename Out>
+template <typename Out, typename Scale>
 __device__ __forceinline__ void gemv_q8_block(
     const int8_t *__restrict__ w,
-    const float *__restrict__ w_scale,
+    const Scale *__restrict__ w_scale,
     const __nv_bfloat16 *__restrict__ x,
     Out *__restrict__ y,
     int n, int k,
@@ -2932,7 +2955,7 @@ __device__ __forceinline__ void gemv_q8_block(
 
     const int8_t *w_row =
         w + static_cast<size_t>(slot.row) * static_cast<size_t>(k);
-    const float *s_row = w_scale + static_cast<size_t>(slot.row) *
+    const Scale *s_row = w_scale + static_cast<size_t>(slot.row) *
                                        static_cast<size_t>(k / q8_block_elems);
     const int units = k / 16;  // one uint4 == 16 int8 weights
     float acc = 0.0f;
@@ -2963,7 +2986,7 @@ __device__ __forceinline__ void gemv_q8_block(
         const uint4 xa = *reinterpret_cast<const uint4 *>(x + unit * 16);
         const uint4 xb = *reinterpret_cast<const uint4 *>(x + unit * 16 + 8);
         const float partial = dot_q8_16_bf16(codes, xa, xb);
-        acc = fmaf(partial, s_row[unit / q8_units_per_block], acc);
+        acc = fmaf(partial, q8_scale_value(s_row[unit / q8_units_per_block]), acc);
     }
 
     const float total = reduce_row_group(acc, slot.group_mask);
@@ -2973,6 +2996,48 @@ __device__ __forceinline__ void gemv_q8_block(
             inject_weight, residual, block_f32, streams, hidden,
             y_first + slot.row, __bfloat162float(__float2bfloat16(total)));
     }
+}
+
+// One row-batched launch's body: which activation row a `blockIdx.y` batch is
+// and where its product word lands, then the row body above. Both scale widths
+// and both output widths are instantiations of this one form.
+template <typename Out, typename Scale>
+__device__ __forceinline__ void q8_rows_entry(
+    const int8_t *__restrict__ w, const Scale *__restrict__ w_scale,
+    const __nv_bfloat16 *__restrict__ x, Out *__restrict__ y, int n, int k,
+    int m, const int *__restrict__ x_rows, const int *__restrict__ y_rows,
+    int y_row_stride, int y_first,
+    const float *__restrict__ inject_weight, float *__restrict__ residual,
+    float *__restrict__ block_f32, int streams, int hidden) {
+    const int batch = static_cast<int>(blockIdx.y);
+    if (batch >= m) {
+        return;
+    }
+
+    const int source = (x_rows != nullptr) ? x_rows[batch] : batch;
+    const size_t destination = (y_rows != nullptr)
+                                   ? static_cast<size_t>(y_rows[batch]) *
+                                         static_cast<size_t>(n)
+                                   : static_cast<size_t>(batch) *
+                                             static_cast<size_t>(y_row_stride) +
+                                         static_cast<size_t>(y_first);
+    gemv_q8_block<Out, Scale>(
+        w, w_scale,
+        x + static_cast<size_t>(source) * static_cast<size_t>(k),
+        y + destination, n, k, inject_weight, residual, block_f32, streams,
+        hidden, y_first);
+}
+
+// `q8_rows_entry` with no residual-injection tail, i.e. the head's f32 form.
+template <typename Scale>
+__device__ __forceinline__ void q8_rows_f32_entry(
+    const int8_t *__restrict__ w, const Scale *__restrict__ w_scale,
+    const __nv_bfloat16 *__restrict__ x, float *__restrict__ y, int n, int k,
+    int m, const int *__restrict__ x_rows, const int *__restrict__ y_rows,
+    int y_row_stride, int y_first) {
+    q8_rows_entry<float, Scale>(w, w_scale, x, y, n, k, m, x_rows, y_rows,
+                                y_row_stride, y_first, nullptr, nullptr, nullptr,
+                                0, 0);
 }
 
 // The **row-batched** BF16-activation form: `m` activation rows through one int8
@@ -2996,23 +3061,29 @@ gemv_q8_rows(const int8_t *__restrict__ w,
              float *__restrict__ residual,
              float *__restrict__ block_f32,
              int streams, int hidden) {
-    const int batch = static_cast<int>(blockIdx.y);
-    if (batch >= m) {
-        return;
-    }
+    q8_rows_entry<__nv_bfloat16, float>(
+        w, w_scale, x, y, n, k, m, x_rows, y_rows, y_row_stride, y_first,
+        inject_weight, residual, block_f32, streams, hidden);
+}
 
-    const int source = (x_rows != nullptr) ? x_rows[batch] : batch;
-    const size_t destination = (y_rows != nullptr)
-                                   ? static_cast<size_t>(y_rows[batch]) *
-                                         static_cast<size_t>(n)
-                                   : static_cast<size_t>(batch) *
-                                             static_cast<size_t>(y_row_stride) +
-                                         static_cast<size_t>(y_first);
-    gemv_q8_block(
-        w, w_scale,
-        x + static_cast<size_t>(source) * static_cast<size_t>(k),
-        y + destination, n, k, inject_weight, residual, block_f32, streams,
-        hidden, y_first);
+// The same kernel over **f16** block scales: the `INFERNO_Q8_SCALES_F16` arm's
+// entry, the identical argument list so `gemv.zig`'s marshalling is one body.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_rows_f16(const int8_t *__restrict__ w,
+                 const __half *__restrict__ w_scale,
+                 const __nv_bfloat16 *__restrict__ x,
+                 __nv_bfloat16 *__restrict__ y,
+                 int n, int k, int m,
+                 const int *__restrict__ x_rows,
+                 const int *__restrict__ y_rows,
+                 int y_row_stride, int y_first,
+                 const float *__restrict__ inject_weight,
+                 float *__restrict__ residual,
+                 float *__restrict__ block_f32,
+                 int streams, int hidden) {
+    q8_rows_entry<__nv_bfloat16, __half>(
+        w, w_scale, x, y, n, k, m, x_rows, y_rows, y_row_stride, y_first,
+        inject_weight, residual, block_f32, streams, hidden);
 }
 
 // The head's f32 form: the same product, rounded to BF16 and widened where it is
@@ -3026,31 +3097,30 @@ gemv_q8_rows_f32(const int8_t *__restrict__ w,
                  const int *__restrict__ x_rows,
                  const int *__restrict__ y_rows,
                  int y_row_stride, int y_first) {
-    const int batch = static_cast<int>(blockIdx.y);
-    if (batch >= m) {
-        return;
-    }
+    q8_rows_f32_entry<float>(w, w_scale, x, y, n, k, m, x_rows, y_rows,
+                             y_row_stride, y_first);
+}
 
-    const int source = (x_rows != nullptr) ? x_rows[batch] : batch;
-    const size_t destination = (y_rows != nullptr)
-                                   ? static_cast<size_t>(y_rows[batch]) *
-                                         static_cast<size_t>(n)
-                                   : static_cast<size_t>(batch) *
-                                             static_cast<size_t>(y_row_stride) +
-                                         static_cast<size_t>(y_first);
-    gemv_q8_block(
-        w, w_scale,
-        x + static_cast<size_t>(source) * static_cast<size_t>(k),
-        y + destination, n, k, nullptr, nullptr, nullptr, 0, 0, 0);
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_rows_f32_f16(const int8_t *__restrict__ w,
+                     const __half *__restrict__ w_scale,
+                     const __nv_bfloat16 *__restrict__ x,
+                     float *__restrict__ y,
+                     int n, int k, int m,
+                     const int *__restrict__ x_rows,
+                     const int *__restrict__ y_rows,
+                     int y_row_stride, int y_first) {
+    q8_rows_f32_entry<__half>(w, w_scale, x, y, n, k, m, x_rows, y_rows,
+                              y_row_stride, y_first);
 }
 
 // Body of both token-tiled BF16-activation entry points: the weight row set on the
 // grid and the token in the inner loop, so one decoded q8 weight serves
 // `gemv_tile_tokens` products instead of one.
-template <typename Out>
+template <typename Out, typename Scale>
 __device__ __forceinline__ void gemv_q8_rows_tiled_block(
     const int8_t *__restrict__ w,
-    const float *__restrict__ w_scale,
+    const Scale *__restrict__ w_scale,
     const __nv_bfloat16 *__restrict__ x,
     Out *__restrict__ y,
     int n, int k, int m,
@@ -3065,7 +3135,7 @@ __device__ __forceinline__ void gemv_q8_rows_tiled_block(
 
     const int8_t *w_row =
         w + static_cast<size_t>(slot.row) * static_cast<size_t>(k);
-    const float *s_row = w_scale + static_cast<size_t>(slot.row) *
+    const Scale *s_row = w_scale + static_cast<size_t>(slot.row) *
                                        static_cast<size_t>(k / q8_block_elems);
     const int units = k / 16;
     float acc[gemv_tile_tokens];
@@ -3078,7 +3148,8 @@ __device__ __forceinline__ void gemv_q8_rows_tiled_block(
         const uint4 packed = *reinterpret_cast<const uint4 *>(w_row + unit * 16);
         float weight[16];
         decode_q8_16(packed, weight);
-        const float block_scale = s_row[unit / q8_units_per_block];
+        const float block_scale =
+            q8_scale_value(s_row[unit / q8_units_per_block]);
 #pragma unroll
         for (int t = 0; t < gemv_tile_tokens; ++t) {
             const uint4 xa =
@@ -3111,6 +3182,23 @@ __device__ __forceinline__ void gemv_q8_rows_tiled_block(
     }
 }
 
+// The tiled entry's body: the token offsets of one pass, then the tiled row
+// body. Shared between the two scale widths.
+template <typename Out, typename Scale>
+__device__ __forceinline__ void q8_rows_tiled_entry(
+    const int8_t *__restrict__ w, const Scale *__restrict__ w_scale,
+    const __nv_bfloat16 *__restrict__ x, Out *__restrict__ y, int n, int k,
+    int m, const int *__restrict__ x_rows, const int *__restrict__ y_rows,
+    int y_row_stride, int y_first) {
+    __shared__ int offsets[gemv_tile_tokens];
+
+    fill_token_offsets(offsets, x_rows,
+                       static_cast<int>(blockIdx.x) * gemv_tile_tokens, m, k);
+    __syncthreads();
+    gemv_q8_rows_tiled_block<Out, Scale>(w, w_scale, x, y, n, k, m, offsets,
+                                         y_rows, y_row_stride, y_first);
+}
+
 // The prefill form: `ceil(m / gemv_tile_tokens)` passes over `gemv_tile_tokens`
 // activated rows each, the weight fetch amortised over the tile.
 extern "C" __global__ void __launch_bounds__(gemv_block_threads)
@@ -3122,13 +3210,21 @@ gemv_q8_rows_tiled(const int8_t *__restrict__ w,
                    const int *__restrict__ x_rows,
                    const int *__restrict__ y_rows,
                    int y_row_stride) {
-    __shared__ int offsets[gemv_tile_tokens];
+    q8_rows_tiled_entry<__nv_bfloat16, float>(
+        w, w_scale, x, y, n, k, m, x_rows, y_rows, y_row_stride, 0);
+}
 
-    fill_token_offsets(offsets, x_rows,
-                       static_cast<int>(blockIdx.x) * gemv_tile_tokens, m, k);
-    __syncthreads();
-    gemv_q8_rows_tiled_block(w, w_scale, x, y, n, k, m, offsets, y_rows,
-                             y_row_stride, 0);
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_rows_tiled_f16(const int8_t *__restrict__ w,
+                       const __half *__restrict__ w_scale,
+                       const __nv_bfloat16 *__restrict__ x,
+                       __nv_bfloat16 *__restrict__ y,
+                       int n, int k, int m,
+                       const int *__restrict__ x_rows,
+                       const int *__restrict__ y_rows,
+                       int y_row_stride) {
+    q8_rows_tiled_entry<__nv_bfloat16, __half>(
+        w, w_scale, x, y, n, k, m, x_rows, y_rows, y_row_stride, 0);
 }
 
 // The same tiling for the head's f32 product.
@@ -3141,13 +3237,21 @@ gemv_q8_rows_tiled_f32(const int8_t *__restrict__ w,
                        const int *__restrict__ x_rows,
                        const int *__restrict__ y_rows,
                        int y_row_stride, int y_first) {
-    __shared__ int offsets[gemv_tile_tokens];
+    q8_rows_tiled_entry<float, float>(w, w_scale, x, y, n, k, m, x_rows,
+                                      y_rows, y_row_stride, y_first);
+}
 
-    fill_token_offsets(offsets, x_rows,
-                       static_cast<int>(blockIdx.x) * gemv_tile_tokens, m, k);
-    __syncthreads();
-    gemv_q8_rows_tiled_block(w, w_scale, x, y, n, k, m, offsets, y_rows,
-                             y_row_stride, y_first);
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_rows_tiled_f32_f16(const int8_t *__restrict__ w,
+                           const __half *__restrict__ w_scale,
+                           const __nv_bfloat16 *__restrict__ x,
+                           float *__restrict__ y,
+                           int n, int k, int m,
+                           const int *__restrict__ x_rows,
+                           const int *__restrict__ y_rows,
+                           int y_row_stride, int y_first) {
+    q8_rows_tiled_entry<float, __half>(w, w_scale, x, y, n, k, m, x_rows,
+                                       y_rows, y_row_stride, y_first);
 }
 
 // The **band shared across a verify's rows**: one weight row set on the
@@ -3216,17 +3320,17 @@ __device__ __forceinline__ float q8_shared_unit<float>(const float *weight,
 
 // The lane's accumulation: one weight row streamed once, `gemv_shared_tokens_max`
 // accumulators, a slot past `m` a branch and not a multiply.
-template <typename X>
+template <typename X, typename Scale>
 __device__ __forceinline__ void gemv_q8_shared_accum(
     const int8_t *__restrict__ w,
-    const float *__restrict__ w_scale,
+    const Scale *__restrict__ w_scale,
     const X *__restrict__ x,
     int k, int m,
     const RowSlot &slot,
     float acc[gemv_shared_tokens_max]) {
     const int8_t *w_row =
         w + static_cast<size_t>(slot.row) * static_cast<size_t>(k);
-    const float *s_row = w_scale + static_cast<size_t>(slot.row) *
+    const Scale *s_row = w_scale + static_cast<size_t>(slot.row) *
                                        static_cast<size_t>(k / q8_block_elems);
     const int units = k / 16;
 #pragma unroll
@@ -3237,7 +3341,8 @@ __device__ __forceinline__ void gemv_q8_shared_accum(
         const uint4 packed = *reinterpret_cast<const uint4 *>(w_row + unit * 16);
         float weight[16];
         decode_q8_16(packed, weight);
-        const float block_scale = s_row[unit / q8_units_per_block];
+        const float block_scale =
+            q8_scale_value(s_row[unit / q8_units_per_block]);
 #pragma unroll
         for (int t = 0; t < gemv_shared_tokens_max; ++t) {
             if (t < m) {
@@ -3266,10 +3371,10 @@ __device__ __forceinline__ void gemv_q8_shared_store(Out *__restrict__ y,
     }
 }
 
-template <typename Out, typename X, bool rounded>
+template <typename Out, typename X, bool rounded, typename Scale>
 __device__ __forceinline__ void gemv_q8_rows_shared_block(
     const int8_t *__restrict__ w,
-    const float *__restrict__ w_scale,
+    const Scale *__restrict__ w_scale,
     const X *__restrict__ x,
     Out *__restrict__ y,
     int n, int k, int m,
@@ -3280,7 +3385,7 @@ __device__ __forceinline__ void gemv_q8_rows_shared_block(
         return;
     }
     float acc[gemv_shared_tokens_max];
-    gemv_q8_shared_accum(w, w_scale, x, k, m, slot, acc);
+    gemv_q8_shared_accum<X, Scale>(w, w_scale, x, k, m, slot, acc);
 #pragma unroll
     for (int t = 0; t < gemv_shared_tokens_max; ++t) {
         if (t < m) {
@@ -3306,7 +3411,18 @@ gemv_q8_rows_shared_f32(const int8_t *__restrict__ w,
                         float *__restrict__ y,
                         int n, int k, int m,
                         int y_row_stride, int y_first) {
-    gemv_q8_rows_shared_block<float, __nv_bfloat16, true>(
+    gemv_q8_rows_shared_block<float, __nv_bfloat16, true, float>(
+        w, w_scale, x, y, n, k, m, y_row_stride, y_first);
+}
+
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_rows_shared_f32_f16(const int8_t *__restrict__ w,
+                            const __half *__restrict__ w_scale,
+                            const __nv_bfloat16 *__restrict__ x,
+                            float *__restrict__ y,
+                            int n, int k, int m,
+                            int y_row_stride, int y_first) {
+    gemv_q8_rows_shared_block<float, __nv_bfloat16, true, __half>(
         w, w_scale, x, y, n, k, m, y_row_stride, y_first);
 }
 
@@ -3320,7 +3436,18 @@ gemv_q8_rows_shared(const int8_t *__restrict__ w,
                     __nv_bfloat16 *__restrict__ y,
                     int n, int k, int m,
                     int y_row_stride, int y_first) {
-    gemv_q8_rows_shared_block<__nv_bfloat16, __nv_bfloat16, true>(
+    gemv_q8_rows_shared_block<__nv_bfloat16, __nv_bfloat16, true, float>(
+        w, w_scale, x, y, n, k, m, y_row_stride, y_first);
+}
+
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_rows_shared_f16(const int8_t *__restrict__ w,
+                        const __half *__restrict__ w_scale,
+                        const __nv_bfloat16 *__restrict__ x,
+                        __nv_bfloat16 *__restrict__ y,
+                        int n, int k, int m,
+                        int y_row_stride, int y_first) {
+    gemv_q8_rows_shared_block<__nv_bfloat16, __nv_bfloat16, true, __half>(
         w, w_scale, x, y, n, k, m, y_row_stride, y_first);
 }
 
@@ -3328,21 +3455,19 @@ gemv_q8_rows_shared(const int8_t *__restrict__ w,
 // same accumulation as the shared-band forms above, and `gemv_q8_qsplit_f32x`'s
 // parity rule and two destinations (`blockIdx`-independent: this form puts the
 // weight rows on `blockIdx.y` and every row in an accumulator).
-extern "C" __global__ void __launch_bounds__(gemv_block_threads)
-gemv_q8_qsplit_f32x_shared(const int8_t *__restrict__ w,
-                           const float *__restrict__ w_scale,
-                           const float *__restrict__ x,
-                           float *__restrict__ y_query,
-                           float *__restrict__ y_gate,
-                           int n, int k, int head_dim, int m,
-                           int row_stride) {
+template <typename Scale>
+__device__ __forceinline__ void q8_qsplit_f32x_shared_entry(
+    const int8_t *__restrict__ w, const Scale *__restrict__ w_scale,
+    const float *__restrict__ x, float *__restrict__ y_query,
+    float *__restrict__ y_gate, int n, int k, int head_dim, int m,
+    int row_stride) {
     const RowSlot slot = row_slot_at(static_cast<int>(blockIdx.y),
                                      gemv_rows_per_block);
     if (slot.row >= n || m <= 0 || m > gemv_shared_tokens_max) {
         return;
     }
     float acc[gemv_shared_tokens_max];
-    gemv_q8_shared_accum(w, w_scale, x, k, m, slot, acc);
+    gemv_q8_shared_accum<float, Scale>(w, w_scale, x, k, m, slot, acc);
 #pragma unroll
     for (int t = 0; t < gemv_shared_tokens_max; ++t) {
         if (t < m) {
@@ -3363,13 +3488,38 @@ gemv_q8_qsplit_f32x_shared(const int8_t *__restrict__ w,
     }
 }
 
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_qsplit_f32x_shared(const int8_t *__restrict__ w,
+                           const float *__restrict__ w_scale,
+                           const float *__restrict__ x,
+                           float *__restrict__ y_query,
+                           float *__restrict__ y_gate,
+                           int n, int k, int head_dim, int m,
+                           int row_stride) {
+    q8_qsplit_f32x_shared_entry<float>(w, w_scale, x, y_query, y_gate, n, k,
+                                       head_dim, m, row_stride);
+}
+
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_qsplit_f32x_shared_f16(const int8_t *__restrict__ w,
+                               const __half *__restrict__ w_scale,
+                               const float *__restrict__ x,
+                               float *__restrict__ y_query,
+                               float *__restrict__ y_gate,
+                               int n, int k, int head_dim, int m,
+                               int row_stride) {
+    q8_qsplit_f32x_shared_entry<__half>(w, w_scale, x, y_query, y_gate, n, k,
+                                        head_dim, m, row_stride);
+}
+
 // One q8 row against one **f32** activation row: the f32-activation family's
 // accumulator, which is the shared expert's and every attention projection's.
 // `RowAccF32x` is that family's row state, so this returns the same type the
 // w8a16 kernels do and the entry points below cannot drift from it.
+template <typename Scale>
 __device__ __forceinline__ RowAccF32x gemv_q8_row_acc_f32x(
     const int8_t *__restrict__ w,
-    const float *__restrict__ w_scale,
+    const Scale *__restrict__ w_scale,
     const float *__restrict__ x,
     int n, int k) {
     const RowSlot slot = row_slot(gemv_rows_per_block);
@@ -3379,7 +3529,7 @@ __device__ __forceinline__ RowAccF32x gemv_q8_row_acc_f32x(
 
     const int8_t *w_row =
         w + static_cast<size_t>(slot.row) * static_cast<size_t>(k);
-    const float *s_row = w_scale + static_cast<size_t>(slot.row) *
+    const Scale *s_row = w_scale + static_cast<size_t>(slot.row) *
                                        static_cast<size_t>(k / q8_block_elems);
     const int units = k / 16;
     float acc = 0.0f;
@@ -3398,7 +3548,8 @@ __device__ __forceinline__ RowAccF32x gemv_q8_row_acc_f32x(
         }
         const uint4 codes = *reinterpret_cast<const uint4 *>(w_row + unit * 16);
         const float partial = dot_q8_16_f32x(codes, x + unit * 16);
-        acc = fmaf(partial, s_row[unit / q8_units_per_block], acc);
+        acc = fmaf(partial, q8_scale_value(s_row[unit / q8_units_per_block]),
+                   acc);
     }
 
     return RowAccF32x{slot, reduce_row_group(acc, slot.group_mask), true};
@@ -3410,26 +3561,21 @@ __device__ __forceinline__ RowAccF32x gemv_q8_row_acc_f32x(
 // The residual-injection tail is `gemv_q8_rows`'s: a one-token `out_proj` whose
 // destination row is already f32 passes the injection and the kernel adds it
 // after the store, so no `model_inject` follows the launch.
-extern "C" __global__ void __launch_bounds__(gemv_block_threads)
-gemv_q8_rows_f32x(const int8_t *__restrict__ w,
-                  const float *__restrict__ w_scale,
-                  const float *__restrict__ x,
-                  float *__restrict__ y,
-                  int n, int k, int m,
-                  const int *__restrict__ x_rows,
-                  const int *__restrict__ y_rows,
-                  int y_row_stride, int y_first,
-                  const float *__restrict__ inject_weight,
-                  float *__restrict__ residual,
-                  float *__restrict__ block_f32,
-                  int streams, int hidden) {
+template <typename Scale>
+__device__ __forceinline__ void q8_rows_f32x_entry(
+    const int8_t *__restrict__ w, const Scale *__restrict__ w_scale,
+    const float *__restrict__ x, float *__restrict__ y, int n, int k, int m,
+    const int *__restrict__ x_rows, const int *__restrict__ y_rows,
+    int y_row_stride, int y_first,
+    const float *__restrict__ inject_weight, float *__restrict__ residual,
+    float *__restrict__ block_f32, int streams, int hidden) {
     const int batch = static_cast<int>(blockIdx.y);
     if (batch >= m) {
         return;
     }
 
     const int source = (x_rows != nullptr) ? x_rows[batch] : batch;
-    const RowAccF32x row = gemv_q8_row_acc_f32x(
+    const RowAccF32x row = gemv_q8_row_acc_f32x<Scale>(
         w, w_scale,
         x + static_cast<size_t>(source) * static_cast<size_t>(k), n, k);
     if (!row.live) {
@@ -3446,6 +3592,90 @@ gemv_q8_rows_f32x(const int8_t *__restrict__ w,
         gemv_inject_tail(inject_weight, residual, block_f32, streams, hidden,
                          y_first + row.slot.row, row.total);
     }
+}
+
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_rows_f32x(const int8_t *__restrict__ w,
+                  const float *__restrict__ w_scale,
+                  const float *__restrict__ x,
+                  float *__restrict__ y,
+                  int n, int k, int m,
+                  const int *__restrict__ x_rows,
+                  const int *__restrict__ y_rows,
+                  int y_row_stride, int y_first,
+                  const float *__restrict__ inject_weight,
+                  float *__restrict__ residual,
+                  float *__restrict__ block_f32,
+                  int streams, int hidden) {
+    q8_rows_f32x_entry<float>(w, w_scale, x, y, n, k, m, x_rows, y_rows,
+                              y_row_stride, y_first, inject_weight, residual,
+                              block_f32, streams, hidden);
+}
+
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_rows_f32x_f16(const int8_t *__restrict__ w,
+                      const __half *__restrict__ w_scale,
+                      const float *__restrict__ x,
+                      float *__restrict__ y,
+                      int n, int k, int m,
+                      const int *__restrict__ x_rows,
+                      const int *__restrict__ y_rows,
+                      int y_row_stride, int y_first,
+                      const float *__restrict__ inject_weight,
+                      float *__restrict__ residual,
+                      float *__restrict__ block_f32,
+                      int streams, int hidden) {
+    q8_rows_f32x_entry<__half>(w, w_scale, x, y, n, k, m, x_rows, y_rows,
+                               y_row_stride, y_first, inject_weight, residual,
+                               block_f32, streams, hidden);
+}
+
+// The interleaved-block entry's body: one row's accumulator, then its parity
+// rule and destination. `Scale` is the only thing the two widths differ by.
+template <typename Scale>
+__device__ __forceinline__ void q8_qsplit_f32x_entry(
+    const int8_t *__restrict__ w, const Scale *__restrict__ w_scale,
+    const float *__restrict__ x, float *__restrict__ y_query,
+    float *__restrict__ y_gate, int n, int k, int head_dim) {
+    const RowAccF32x row = gemv_q8_row_acc_f32x<Scale>(w, w_scale, x, n, k);
+    if (!row.live) {
+        return;
+    }
+    if (row.slot.chunk_lane != 0) {
+        return;
+    }
+    // `n` is exactly `2 * heads * head_dim`, so the block index and the row
+    // within it are exact divisions and no row can land in a padding block.
+    const int block = row.slot.row / head_dim;
+    const int within = row.slot.row % head_dim;
+    float *target = ((block & 1) == 0) ? y_query : y_gate;
+    target[(block >> 1) * head_dim + within] = row.total;
+}
+
+template <typename Scale>
+__device__ __forceinline__ void q8_qsplit_f32x_rows_entry(
+    const int8_t *__restrict__ w, const Scale *__restrict__ w_scale,
+    const float *__restrict__ x, float *__restrict__ y_query,
+    float *__restrict__ y_gate, int n, int k, int head_dim, int m,
+    int row_stride) {
+    const int batch = static_cast<int>(blockIdx.y);
+    if (batch >= m) {
+        return;
+    }
+    const RowAccF32x row = gemv_q8_row_acc_f32x<Scale>(
+        w, w_scale,
+        x + static_cast<size_t>(batch) * static_cast<size_t>(k), n, k);
+    if (!row.live) {
+        return;
+    }
+    if (row.slot.chunk_lane != 0) {
+        return;
+    }
+    const int block = row.slot.row / head_dim;
+    const int within = row.slot.row % head_dim;
+    float *target = ((block & 1) == 0) ? y_query : y_gate;
+    target[static_cast<size_t>(batch) * static_cast<size_t>(row_stride) +
+           static_cast<size_t>((block >> 1) * head_dim + within)] = row.total;
 }
 
 // The **interleaved-block** form of the int8 f32-activation family: one launch
@@ -3473,19 +3703,19 @@ gemv_q8_qsplit_f32x(const int8_t *__restrict__ w,
                     float *__restrict__ y_query,
                     float *__restrict__ y_gate,
                     int n, int k, int head_dim) {
-    const RowAccF32x row = gemv_q8_row_acc_f32x(w, w_scale, x, n, k);
-    if (!row.live) {
-        return;
-    }
-    if (row.slot.chunk_lane != 0) {
-        return;
-    }
-    // `n` is exactly `2 * heads * head_dim`, so the block index and the row
-    // within it are exact divisions and no row can land in a padding block.
-    const int block = row.slot.row / head_dim;
-    const int within = row.slot.row % head_dim;
-    float *target = ((block & 1) == 0) ? y_query : y_gate;
-    target[(block >> 1) * head_dim + within] = row.total;
+    q8_qsplit_f32x_entry<float>(w, w_scale, x, y_query, y_gate, n, k,
+                                head_dim);
+}
+
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_qsplit_f32x_f16(const int8_t *__restrict__ w,
+                        const __half *__restrict__ w_scale,
+                        const float *__restrict__ x,
+                        float *__restrict__ y_query,
+                        float *__restrict__ y_gate,
+                        int n, int k, int head_dim) {
+    q8_qsplit_f32x_entry<__half>(w, w_scale, x, y_query, y_gate, n, k,
+                                 head_dim);
 }
 
 // The **row-batched** form of `gemv_q8_qsplit_f32x`: `m` f32 activation rows
@@ -3510,24 +3740,70 @@ gemv_q8_qsplit_f32x_rows(const int8_t *__restrict__ w,
                          float *__restrict__ y_query,
                          float *__restrict__ y_gate,
                          int n, int k, int head_dim, int m, int row_stride) {
-    const int batch = static_cast<int>(blockIdx.y);
-    if (batch >= m) {
-        return;
-    }
-    const RowAccF32x row = gemv_q8_row_acc_f32x(
-        w, w_scale,
-        x + static_cast<size_t>(batch) * static_cast<size_t>(k), n, k);
+    q8_qsplit_f32x_rows_entry<float>(w, w_scale, x, y_query, y_gate, n, k,
+                                     head_dim, m, row_stride);
+}
+
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_qsplit_f32x_rows_f16(const int8_t *__restrict__ w,
+                             const __half *__restrict__ w_scale,
+                             const float *__restrict__ x,
+                             float *__restrict__ y_query,
+                             float *__restrict__ y_gate,
+                             int n, int k, int head_dim, int m,
+                             int row_stride) {
+    q8_qsplit_f32x_rows_entry<__half>(w, w_scale, x, y_query, y_gate, n, k,
+                                      head_dim, m, row_stride);
+}
+
+// The pair entry's body: the half selector, the accumulator and the store, over
+// whichever scale width the layout carries.
+template <typename Scale>
+__device__ __forceinline__ void q8_pair_f32x_entry(
+    const int8_t *__restrict__ w_first, const Scale *__restrict__ s_first,
+    float *__restrict__ y_first, const int8_t *__restrict__ w_second,
+    const Scale *__restrict__ s_second, float *__restrict__ y_second,
+    __nv_bfloat16 *__restrict__ y_second_bf16, const float *__restrict__ x,
+    int n, int k) {
+    const bool second = blockIdx.y != 0;
+    const int8_t *w = second ? w_second : w_first;
+    const Scale *w_scale = second ? s_second : s_first;
+    float *y = second ? y_second : y_first;
+    const RowAccF32x row = gemv_q8_row_acc_f32x<Scale>(w, w_scale, x, n, k);
     if (!row.live) {
         return;
     }
-    if (row.slot.chunk_lane != 0) {
+    if (row.slot.chunk_lane == 0) {
+        y[row.slot.row] = row.total;
+        if (second && y_second_bf16 != nullptr) {
+            y_second_bf16[row.slot.row] = __float2bfloat16_rn(row.total);
+        }
+    }
+}
+
+template <typename Scale>
+__device__ __forceinline__ void q8_pair_f32x_rows_entry(
+    const int8_t *__restrict__ w_first, const Scale *__restrict__ s_first,
+    float *__restrict__ y_first, const int8_t *__restrict__ w_second,
+    const Scale *__restrict__ s_second, float *__restrict__ y_second,
+    const float *__restrict__ x, int n, int k, int m, int row_stride) {
+    const bool second = blockIdx.y != 0;
+    const int batch = static_cast<int>(blockIdx.z);
+    if (batch >= m) {
         return;
     }
-    const int block = row.slot.row / head_dim;
-    const int within = row.slot.row % head_dim;
-    float *target = ((block & 1) == 0) ? y_query : y_gate;
-    target[static_cast<size_t>(batch) * static_cast<size_t>(row_stride) +
-           static_cast<size_t>((block >> 1) * head_dim + within)] = row.total;
+    const int8_t *w = second ? w_second : w_first;
+    const Scale *w_scale = second ? s_second : s_first;
+    float *y = second ? y_second : y_first;
+    const RowAccF32x row = gemv_q8_row_acc_f32x<Scale>(
+        w, w_scale, x + static_cast<size_t>(batch) * static_cast<size_t>(k), n, k);
+    if (!row.live) {
+        return;
+    }
+    if (row.slot.chunk_lane == 0) {
+        y[static_cast<size_t>(batch) * static_cast<size_t>(row_stride) +
+          row.slot.row] = row.total;
+    }
 }
 
 // The **pair** form of the int8 f32-activation family: two different Q8 weight
@@ -3557,20 +3833,22 @@ gemv_q8_pair_f32x(const int8_t *__restrict__ w_first,
                   __nv_bfloat16 *__restrict__ y_second_bf16,
                   const float *__restrict__ x,
                   int n, int k) {
-    const bool second = blockIdx.y != 0;
-    const int8_t *w = second ? w_second : w_first;
-    const float *w_scale = second ? s_second : s_first;
-    float *y = second ? y_second : y_first;
-    const RowAccF32x row = gemv_q8_row_acc_f32x(w, w_scale, x, n, k);
-    if (!row.live) {
-        return;
-    }
-    if (row.slot.chunk_lane == 0) {
-        y[row.slot.row] = row.total;
-        if (second && y_second_bf16 != nullptr) {
-            y_second_bf16[row.slot.row] = __float2bfloat16_rn(row.total);
-        }
-    }
+    q8_pair_f32x_entry<float>(w_first, s_first, y_first, w_second, s_second,
+                              y_second, y_second_bf16, x, n, k);
+}
+
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_pair_f32x_f16(const int8_t *__restrict__ w_first,
+                      const __half *__restrict__ s_first,
+                      float *__restrict__ y_first,
+                      const int8_t *__restrict__ w_second,
+                      const __half *__restrict__ s_second,
+                      float *__restrict__ y_second,
+                      __nv_bfloat16 *__restrict__ y_second_bf16,
+                      const float *__restrict__ x,
+                      int n, int k) {
+    q8_pair_f32x_entry<__half>(w_first, s_first, y_first, w_second, s_second,
+                               y_second, y_second_bf16, x, n, k);
 }
 
 // The **row-batched** form of `gemv_q8_pair_f32x`: two equal-shape Q8
@@ -3596,31 +3874,32 @@ gemv_q8_pair_f32x_rows(const int8_t *__restrict__ w_first,
                        float *__restrict__ y_second,
                        const float *__restrict__ x,
                        int n, int k, int m, int row_stride) {
-    const bool second = blockIdx.y != 0;
-    const int batch = static_cast<int>(blockIdx.z);
-    if (batch >= m) {
-        return;
-    }
-    const int8_t *w = second ? w_second : w_first;
-    const float *w_scale = second ? s_second : s_first;
-    float *y = second ? y_second : y_first;
-    const RowAccF32x row = gemv_q8_row_acc_f32x(
-        w, w_scale, x + static_cast<size_t>(batch) * static_cast<size_t>(k), n, k);
-    if (!row.live) {
-        return;
-    }
-    if (row.slot.chunk_lane == 0) {
-        y[static_cast<size_t>(batch) * static_cast<size_t>(row_stride) +
-          row.slot.row] = row.total;
-    }
+    q8_pair_f32x_rows_entry<float>(w_first, s_first, y_first, w_second,
+                                   s_second, y_second, x, n, k, m,
+                                   row_stride);
+}
+
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_pair_f32x_rows_f16(const int8_t *__restrict__ w_first,
+                           const __half *__restrict__ s_first,
+                           float *__restrict__ y_first,
+                           const int8_t *__restrict__ w_second,
+                           const __half *__restrict__ s_second,
+                           float *__restrict__ y_second,
+                           const float *__restrict__ x,
+                           int n, int k, int m, int row_stride) {
+    q8_pair_f32x_rows_entry<__half>(w_first, s_first, y_first, w_second,
+                                    s_second, y_second, x, n, k, m,
+                                    row_stride);
 }
 
 // Body of the token-tiled f32-activation entry point: the weight row set on the
 // grid, the token in the inner loop, the block scale applied per unit as the
 // row-batched form does.
+template <typename Scale>
 __device__ __forceinline__ void gemv_q8_rows_tiled_block_f32x(
     const int8_t *__restrict__ w,
-    const float *__restrict__ w_scale,
+    const Scale *__restrict__ w_scale,
     const float *__restrict__ x,
     float *__restrict__ y,
     int n, int k, int m,
@@ -3635,7 +3914,7 @@ __device__ __forceinline__ void gemv_q8_rows_tiled_block_f32x(
 
     const int8_t *w_row =
         w + static_cast<size_t>(slot.row) * static_cast<size_t>(k);
-    const float *s_row = w_scale + static_cast<size_t>(slot.row) *
+    const Scale *s_row = w_scale + static_cast<size_t>(slot.row) *
                                        static_cast<size_t>(k / q8_block_elems);
     const int units = k / 16;
     float acc[gemv_tile_tokens];
@@ -3648,7 +3927,8 @@ __device__ __forceinline__ void gemv_q8_rows_tiled_block_f32x(
         const uint4 packed = *reinterpret_cast<const uint4 *>(w_row + unit * 16);
         float weight[16];
         decode_q8_16(packed, weight);
-        const float block_scale = s_row[unit / q8_units_per_block];
+        const float block_scale =
+            q8_scale_value(s_row[unit / q8_units_per_block]);
 #pragma unroll
         for (int t = 0; t < gemv_tile_tokens; ++t) {
             const float *column = x + offsets[t] + unit * 16;
@@ -3678,7 +3958,22 @@ __device__ __forceinline__ void gemv_q8_rows_tiled_block_f32x(
     }
 }
 
-// The prefill form of the f32-activation q8 family.
+// The prefill form of the f32-activation q8 family, and its f16-scale sibling.
+template <typename Scale>
+__device__ __forceinline__ void q8_rows_tiled_f32x_entry(
+    const int8_t *__restrict__ w, const Scale *__restrict__ w_scale,
+    const float *__restrict__ x, float *__restrict__ y, int n, int k, int m,
+    const int *__restrict__ x_rows, const int *__restrict__ y_rows,
+    int y_row_stride, int y_first) {
+    __shared__ int offsets[gemv_tile_tokens];
+
+    fill_token_offsets(offsets, x_rows,
+                       static_cast<int>(blockIdx.x) * gemv_tile_tokens, m, k);
+    __syncthreads();
+    gemv_q8_rows_tiled_block_f32x<Scale>(w, w_scale, x, y, n, k, m, offsets,
+                                         y_rows, y_row_stride, y_first);
+}
+
 extern "C" __global__ void __launch_bounds__(gemv_block_threads)
 gemv_q8_rows_tiled_f32x(const int8_t *__restrict__ w,
                         const float *__restrict__ w_scale,
@@ -3688,13 +3983,21 @@ gemv_q8_rows_tiled_f32x(const int8_t *__restrict__ w,
                         const int *__restrict__ x_rows,
                         const int *__restrict__ y_rows,
                         int y_row_stride, int y_first) {
-    __shared__ int offsets[gemv_tile_tokens];
+    q8_rows_tiled_f32x_entry<float>(w, w_scale, x, y, n, k, m, x_rows,
+                                    y_rows, y_row_stride, y_first);
+}
 
-    fill_token_offsets(offsets, x_rows,
-                       static_cast<int>(blockIdx.x) * gemv_tile_tokens, m, k);
-    __syncthreads();
-    gemv_q8_rows_tiled_block_f32x(w, w_scale, x, y, n, k, m, offsets, y_rows,
-                                  y_row_stride, y_first);
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_rows_tiled_f32x_f16(const int8_t *__restrict__ w,
+                            const __half *__restrict__ w_scale,
+                            const float *__restrict__ x,
+                            float *__restrict__ y,
+                            int n, int k, int m,
+                            const int *__restrict__ x_rows,
+                            const int *__restrict__ y_rows,
+                            int y_row_stride, int y_first) {
+    q8_rows_tiled_f32x_entry<__half>(w, w_scale, x, y, n, k, m, x_rows,
+                                     y_rows, y_row_stride, y_first);
 }
 
 // ---------------------------------------------------------------------------
@@ -3910,12 +4213,12 @@ __device__ __forceinline__ void q8_mma_store(__nv_bfloat16 *destination,
 /// a two-lane shuffle and the two lanes that share a row are adjacent inside one
 /// warp. A row past `rows_live` is staged as zeros with a zero scale, and its
 /// product is never written.
-template <typename Source>
+template <typename Source, typename Scale>
 __device__ __forceinline__ void q8_mma_stage(Q8MmaTiles &tiles,
                                              const Source *__restrict__ x,
                                              const int *rows, int rows_live,
                                              const int8_t *__restrict__ w,
-                                             const float *__restrict__ w_scale,
+                                             const Scale *__restrict__ w_scale,
                                              int n, int n0, int k, int block) {
     const int thread = static_cast<int>(threadIdx.x);
     const int tile_row = thread / 2;
@@ -3979,10 +4282,12 @@ __device__ __forceinline__ void q8_mma_stage(Q8MmaTiles &tiles,
     }
     if (half == 0) {
         tiles.weight_scales[tile_row] =
-            output_row < n ? w_scale[static_cast<long>(output_row) *
-                                         static_cast<long>(k / q8_block_elems) +
-                                     block]
-                           : 0.0f;
+            output_row < n
+                ? q8_scale_value(
+                      w_scale[static_cast<long>(output_row) *
+                                  static_cast<long>(k / q8_block_elems) +
+                              block])
+                : 0.0f;
     }
 }
 
@@ -3999,9 +4304,10 @@ __device__ __forceinline__ void q8_mma_stage(Q8MmaTiles &tiles,
 /// The weight side is the inline path's, unchanged and in the same order, so the
 /// two arms differ in exactly one operand's provenance and nothing else. A row
 /// past `rows_live` is staged as zeros with a zero scale, as there.
+template <typename Scale>
 __device__ __forceinline__ void q8_mma_plane_stage(
     Q8MmaTiles &tiles, const Q8MmaPlane *__restrict__ plane, const int *rows,
-    int rows_live, const int8_t *__restrict__ w, const float *__restrict__ w_scale,
+    int rows_live, const int8_t *__restrict__ w, const Scale *__restrict__ w_scale,
     int n, int n0, int k, int block) {
     const int thread = static_cast<int>(threadIdx.x);
     const int tile_row = thread / 2;
@@ -4049,10 +4355,12 @@ __device__ __forceinline__ void q8_mma_plane_stage(
     }
     if (half == 0) {
         tiles.weight_scales[tile_row] =
-            output_row < n ? w_scale[static_cast<long>(output_row) *
-                                         static_cast<long>(k / q8_block_elems) +
-                                     block]
-                           : 0.0f;
+            output_row < n
+                ? q8_scale_value(
+                      w_scale[static_cast<long>(output_row) *
+                                  static_cast<long>(k / q8_block_elems) +
+                              block])
+                : 0.0f;
     }
 }
 
@@ -4070,9 +4378,9 @@ __device__ __forceinline__ void q8_mma_plane_stage(
 /// accumulator's per-block flush and the epilogue are one body, and the two
 /// widths fill the same `block_sums` slots (a K-32 instruction covers two narrow
 /// row tiles).
-template <typename Source, typename Out, bool Wide = false>
+template <typename Source, typename Out, typename Scale, bool Wide = false>
 __device__ __forceinline__ void q8_mma_tile(const int8_t *__restrict__ w,
-                                            const float *__restrict__ w_scale,
+                                            const Scale *__restrict__ w_scale,
                                             const Source *__restrict__ x,
                                             Out *__restrict__ y, int n, int k,
                                             int m, const int *x_rows,
@@ -4119,10 +4427,10 @@ __device__ __forceinline__ void q8_mma_tile(const int8_t *__restrict__ w,
     const int blocks = k / q8_mma_stage_k;
     for (int block = 0; block < blocks; ++block) {
         if constexpr (std::is_same<Source, Q8MmaPlane>::value) {
-            q8_mma_plane_stage(tiles, x, activation_rows, rows_live, w, w_scale, n,
+            q8_mma_plane_stage<Scale>(tiles, x, activation_rows, rows_live, w, w_scale, n,
                                n0, k, block);
         } else {
-            q8_mma_stage<Source>(tiles, x, activation_rows, rows_live, w, w_scale,
+            q8_mma_stage<Source, Scale>(tiles, x, activation_rows, rows_live, w, w_scale,
                                  n, n0, k, block);
         }
         __syncthreads();
@@ -4264,8 +4572,20 @@ gemv_q8_rows_mma_f32x(const int8_t *__restrict__ w,
                       int k, int m, const int *__restrict__ x_rows,
                       const int *__restrict__ y_rows, int y_row_stride,
                       int y_first) {
-    q8_mma_tile<float, float>(w, w_scale, x, y, n, k, m, x_rows, y_rows,
-                              y_row_stride, y_first);
+    q8_mma_tile<float, float, float>(w, w_scale, x, y, n, k, m, x_rows, y_rows,
+                                     y_row_stride, y_first);
+}
+
+extern "C" __global__ void __launch_bounds__(q8_mma_threads)
+gemv_q8_rows_mma_f32x_f16(const int8_t *__restrict__ w,
+                          const __half *__restrict__ w_scale,
+                          const float *__restrict__ x, float *__restrict__ y,
+                          int n, int k, int m,
+                          const int *__restrict__ x_rows,
+                          const int *__restrict__ y_rows, int y_row_stride,
+                          int y_first) {
+    q8_mma_tile<float, float, __half>(w, w_scale, x, y, n, k, m, x_rows,
+                                      y_rows, y_row_stride, y_first);
 }
 
 /// Warps in the quantiser's block, and the threads that implies. One warp owns one
@@ -4375,8 +4695,24 @@ gemv_q8_rows_mma_staged_f32x(const int8_t *__restrict__ w,
                              const int *__restrict__ y_rows, int y_row_stride,
                              int y_first) {
     const Q8MmaPlane source{plane, plane_scale};
-    q8_mma_tile<Q8MmaPlane, float>(w, w_scale, &source, y, n, k, m, x_rows,
-                                   y_rows, y_row_stride, y_first);
+    q8_mma_tile<Q8MmaPlane, float, float>(w, w_scale, &source, y, n, k, m,
+                                          x_rows, y_rows, y_row_stride,
+                                          y_first);
+}
+
+extern "C" __global__ void __launch_bounds__(q8_mma_threads)
+gemv_q8_rows_mma_staged_f32x_f16(const int8_t *__restrict__ w,
+                                 const __half *__restrict__ w_scale,
+                                 const int8_t *__restrict__ plane,
+                                 const float *__restrict__ plane_scale,
+                                 float *__restrict__ y, int n, int k, int m,
+                                 const int *__restrict__ x_rows,
+                                 const int *__restrict__ y_rows,
+                                 int y_row_stride, int y_first) {
+    const Q8MmaPlane source{plane, plane_scale};
+    q8_mma_tile<Q8MmaPlane, float, __half>(w, w_scale, &source, y, n, k, m,
+                                           x_rows, y_rows, y_row_stride,
+                                           y_first);
 }
 
 // The two **K-32** entry points: `gemv_q8_rows_mma_staged_f32x` and
@@ -4398,8 +4734,24 @@ gemv_q8_rows_mma32_staged_f32x(const int8_t *__restrict__ w,
                                const int *__restrict__ y_rows,
                                int y_row_stride, int y_first) {
     const Q8MmaPlane source{plane, plane_scale};
-    q8_mma_tile<Q8MmaPlane, float, true>(w, w_scale, &source, y, n, k, m, x_rows,
-                                         y_rows, y_row_stride, y_first);
+    q8_mma_tile<Q8MmaPlane, float, float, true>(
+        w, w_scale, &source, y, n, k, m, x_rows, y_rows, y_row_stride,
+        y_first);
+}
+
+extern "C" __global__ void __launch_bounds__(q8_mma_threads)
+gemv_q8_rows_mma32_staged_f32x_f16(const int8_t *__restrict__ w,
+                                   const __half *__restrict__ w_scale,
+                                   const int8_t *__restrict__ plane,
+                                   const float *__restrict__ plane_scale,
+                                   float *__restrict__ y, int n, int k, int m,
+                                   const int *x_rows,
+                                   const int *__restrict__ y_rows,
+                                   int y_row_stride, int y_first) {
+    const Q8MmaPlane source{plane, plane_scale};
+    q8_mma_tile<Q8MmaPlane, float, __half, true>(
+        w, w_scale, &source, y, n, k, m, x_rows, y_rows, y_row_stride,
+        y_first);
 }
 
 extern "C" __global__ void __launch_bounds__(q8_mma_threads)
@@ -4411,9 +4763,22 @@ gemv_q8_rows_mma32_staged(const int8_t *__restrict__ w,
                           const int *x_rows, const int *__restrict__ y_rows,
                           int y_row_stride) {
     const Q8MmaPlane source{plane, plane_scale};
-    q8_mma_tile<Q8MmaPlane, __nv_bfloat16, true>(w, w_scale, &source, y, n, k, m,
-                                                 x_rows, y_rows, y_row_stride,
-                                                 0);
+    q8_mma_tile<Q8MmaPlane, __nv_bfloat16, float, true>(
+        w, w_scale, &source, y, n, k, m, x_rows, y_rows, y_row_stride, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(q8_mma_threads)
+gemv_q8_rows_mma32_staged_f16(const int8_t *__restrict__ w,
+                              const __half *__restrict__ w_scale,
+                              const int8_t *__restrict__ plane,
+                              const float *__restrict__ plane_scale,
+                              __nv_bfloat16 *__restrict__ y, int n, int k,
+                              int m, const int *x_rows,
+                              const int *__restrict__ y_rows,
+                              int y_row_stride) {
+    const Q8MmaPlane source{plane, plane_scale};
+    q8_mma_tile<Q8MmaPlane, __nv_bfloat16, __half, true>(
+        w, w_scale, &source, y, n, k, m, x_rows, y_rows, y_row_stride, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -4517,18 +4882,78 @@ __device__ __forceinline__ void q8_mma_data_stage(
     weight_codes[3] = static_cast<int>(packed.w);
 }
 
-/// One group of `q8_mma_scale_group` contraction blocks' scales for every row of
-/// the tile: 128 threads, one row each, two 16 B reads a row.
+/// One row of `q8_mma_scale_group` scales staged as the eight f32 the epilogue
+/// folds, at `destination[index * q8_mma_tokens]`.
 ///
-/// A row past `rows_live` (or an output row past `n`) is staged as zeros, which
-/// is the per-stage form's rule and what the fold multiplies by. A group the
-/// contraction does not fill falls back to one f32 a block, so a shape whose
-/// `k / 32` is not a multiple of eight costs a group of scalar reads rather than
-/// an out-of-bounds vector read.
+/// The vector path is a whole number of 16 B words a row: **two** for an f32 row
+/// (32 B, the sector the fetch exists to fill) and **one** for an f16 one - the
+/// 16 B word then carries all eight scales the group needs, so the f16 layout
+/// also halves the fetch's read traffic. A row stride that is not a multiple of
+/// that word, a group the contraction does not fill, or a pointer off 16 B falls
+/// back to one scalar read a block rather than faulting.
+template <typename Scale>
+__device__ __forceinline__ void q8_scale_group_row(
+    float *destination, const Scale *__restrict__ source, int first, int blocks,
+    int scale_columns, bool live) {
+    constexpr int word_scales = static_cast<int>(16 / sizeof(Scale));
+    if (live && first + q8_mma_scale_group <= blocks &&
+        scale_columns % word_scales == 0 &&
+        (reinterpret_cast<unsigned long long>(source + first) & 15ull) == 0ull) {
+        if constexpr (std::is_same<Scale, float>::value) {
+            // Two scopes rather than one array of two words: the fetch sits in a
+            // kernel that is at the occupancy boundary, and eight live registers
+            // here cost a resident block (the same trade `q8_mma_tile`'s comments
+            // record for its own staging).
+            {
+                const uint4 word =
+                    *reinterpret_cast<const uint4 *>(source + first);
+                destination[0 * q8_mma_tokens] = __uint_as_float(word.x);
+                destination[1 * q8_mma_tokens] = __uint_as_float(word.y);
+                destination[2 * q8_mma_tokens] = __uint_as_float(word.z);
+                destination[3 * q8_mma_tokens] = __uint_as_float(word.w);
+            }
+            {
+                const uint4 word =
+                    *reinterpret_cast<const uint4 *>(source + first + 4);
+                destination[4 * q8_mma_tokens] = __uint_as_float(word.x);
+                destination[5 * q8_mma_tokens] = __uint_as_float(word.y);
+                destination[6 * q8_mma_tokens] = __uint_as_float(word.z);
+                destination[7 * q8_mma_tokens] = __uint_as_float(word.w);
+            }
+        } else {
+            const uint4 word = *reinterpret_cast<const uint4 *>(source + first);
+            destination[0 * q8_mma_tokens] =
+                __half2float(__ushort_as_half(static_cast<unsigned short>(word.x & 0xffffu)));
+            destination[1 * q8_mma_tokens] =
+                __half2float(__ushort_as_half(static_cast<unsigned short>(word.x >> 16)));
+            destination[2 * q8_mma_tokens] =
+                __half2float(__ushort_as_half(static_cast<unsigned short>(word.y & 0xffffu)));
+            destination[3 * q8_mma_tokens] =
+                __half2float(__ushort_as_half(static_cast<unsigned short>(word.y >> 16)));
+            destination[4 * q8_mma_tokens] =
+                __half2float(__ushort_as_half(static_cast<unsigned short>(word.z & 0xffffu)));
+            destination[5 * q8_mma_tokens] =
+                __half2float(__ushort_as_half(static_cast<unsigned short>(word.z >> 16)));
+            destination[6 * q8_mma_tokens] =
+                __half2float(__ushort_as_half(static_cast<unsigned short>(word.w & 0xffffu)));
+            destination[7 * q8_mma_tokens] =
+                __half2float(__ushort_as_half(static_cast<unsigned short>(word.w >> 16)));
+        }
+        return;
+    }
+#pragma unroll
+    for (int index = 0; index < q8_mma_scale_group; ++index) {
+        const int block = first + index;
+        destination[index * q8_mma_tokens] =
+            (live && block < blocks) ? q8_scale_value(source[block]) : 0.0f;
+    }
+}
+
+template <typename Scale>
 __device__ __forceinline__ void q8_mma_scale_group_fetch(
     Q8MmaScaleGroup &scales, const Q8MmaPlane *__restrict__ plane,
     const int *__restrict__ rows, int rows_live,
-    const float *__restrict__ w_scale, int n, int n0, int k, int group,
+    const Scale *__restrict__ w_scale, int n, int n0, int k, int group,
     int blocks, int weight_row0, int scale_columns) {
     const int thread = static_cast<int>(threadIdx.x);
     const bool activation = thread < q8_mma_tokens;
@@ -4539,53 +4964,26 @@ __device__ __forceinline__ void q8_mma_scale_group_fetch(
     const bool live = row < live_rows;
     const long source_row = static_cast<long>(
         live ? (activation ? rows[row] : weight_row0 + n0 + row) : 0);
-    const float *source = (activation ? plane->scales : w_scale) +
-                          source_row * static_cast<long>(scale_columns);
-    float *destination = activation ? &scales.activation[0][row]
-                                    : &scales.weight[0][row];
     const int first = group * q8_mma_scale_group;
-
-    // The 16 B reads need a row stride that is a whole number of 16 B words: the
-    // shipped grid's 80 columns is, and a blocked grid whose `k / B` is not a
-    // multiple of four (256-wide blocks over k 2,560 -> 10) falls back to the
-    // scalar loop rather than faulting on an odd row.
-    if (live && first + q8_mma_scale_group <= blocks && scale_columns % 4 == 0) {
-        // Two scopes rather than one array of two words: the fetch sits in a
-        // kernel that is at the occupancy boundary, and eight live registers
-        // here cost a resident block (the same trade `q8_mma_tile`'s comments
-        // record for its own staging).
-        {
-            const uint4 word =
-                *reinterpret_cast<const uint4 *>(source + first);
-            destination[0 * q8_mma_tokens] = __uint_as_float(word.x);
-            destination[1 * q8_mma_tokens] = __uint_as_float(word.y);
-            destination[2 * q8_mma_tokens] = __uint_as_float(word.z);
-            destination[3 * q8_mma_tokens] = __uint_as_float(word.w);
-        }
-        {
-            const uint4 word =
-                *reinterpret_cast<const uint4 *>(source + first + 4);
-            destination[4 * q8_mma_tokens] = __uint_as_float(word.x);
-            destination[5 * q8_mma_tokens] = __uint_as_float(word.y);
-            destination[6 * q8_mma_tokens] = __uint_as_float(word.z);
-            destination[7 * q8_mma_tokens] = __uint_as_float(word.w);
-        }
-        return;
-    }
-#pragma unroll
-    for (int index = 0; index < q8_mma_scale_group; ++index) {
-        const int block = first + index;
-        destination[index * q8_mma_tokens] =
-            (live && block < blocks) ? source[block] : 0.0f;
+    if (activation) {
+        q8_scale_group_row(&scales.activation[0][row],
+                           plane->scales +
+                               source_row * static_cast<long>(scale_columns),
+                           first, blocks, scale_columns, live);
+    } else {
+        q8_scale_group_row(&scales.weight[0][row],
+                           w_scale +
+                               source_row * static_cast<long>(scale_columns),
+                           first, blocks, scale_columns, live);
     }
 }
 
 /// `q8_mma_tile<Q8MmaPlane, __nv_bfloat16, true>` with the scales batched. The
 /// fragments, the int32 per-block accumulator, the fold's order and the epilogue
 /// are that tile's, line for line.
-template <typename Out>
+template <typename Out, typename Scale>
 __device__ __forceinline__ void q8_mma_batch_tile(
-    const int8_t *__restrict__ w, const float *__restrict__ w_scale,
+    const int8_t *__restrict__ w, const Scale *__restrict__ w_scale,
     const Q8MmaPlane *__restrict__ plane, Out *__restrict__ y, int n, int k,
     int m, const int *__restrict__ x_rows, const int *__restrict__ y_rows,
     int y_row_stride, int y_first, int weight_row0) {
@@ -4739,8 +5137,23 @@ gemv_q8_rows_mma32_batched(const int8_t *__restrict__ w,
                            const int *x_rows, const int *__restrict__ y_rows,
                            int y_row_stride) {
     const Q8MmaPlane source{plane, plane_scale};
-    q8_mma_batch_tile<__nv_bfloat16>(w, w_scale, &source, y, n, k, m, x_rows,
-                                    y_rows, y_row_stride, 0, 0);
+    q8_mma_batch_tile<__nv_bfloat16, float>(w, w_scale, &source, y, n, k, m,
+                                            x_rows, y_rows, y_row_stride, 0, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(q8_mma_threads, 7)
+gemv_q8_rows_mma32_batched_f16(const int8_t *__restrict__ w,
+                               const __half *__restrict__ w_scale,
+                               const int8_t *__restrict__ plane,
+                               const float *__restrict__ plane_scale,
+                               __nv_bfloat16 *__restrict__ y, int n, int k,
+                               int m, const int *x_rows,
+                               const int *__restrict__ y_rows,
+                               int y_row_stride) {
+    const Q8MmaPlane source{plane, plane_scale};
+    q8_mma_batch_tile<__nv_bfloat16, __half>(w, w_scale, &source, y, n, k, m,
+                                             x_rows, y_rows, y_row_stride, 0,
+                                             0);
 }
 
 // The f32 product's form of the same tile: the dense projections and the shared
@@ -4755,8 +5168,22 @@ gemv_q8_rows_mma32_batched_f32x(const int8_t *__restrict__ w,
                                 const int *x_rows, const int *__restrict__ y_rows,
                                 int y_row_stride, int y_first) {
     const Q8MmaPlane source{plane, plane_scale};
-    q8_mma_batch_tile<float>(w, w_scale, &source, y, n, k, m, x_rows, y_rows,
-                             y_row_stride, y_first, 0);
+    q8_mma_batch_tile<float, float>(w, w_scale, &source, y, n, k, m, x_rows,
+                                    y_rows, y_row_stride, y_first, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(q8_mma_threads, 7)
+gemv_q8_rows_mma32_batched_f32x_f16(const int8_t *__restrict__ w,
+                                    const __half *__restrict__ w_scale,
+                                    const int8_t *__restrict__ plane,
+                                    const float *__restrict__ plane_scale,
+                                    float *__restrict__ y, int n, int k,
+                                    int m, const int *x_rows,
+                                    const int *__restrict__ y_rows,
+                                    int y_row_stride, int y_first) {
+    const Q8MmaPlane source{plane, plane_scale};
+    q8_mma_batch_tile<float, __half>(w, w_scale, &source, y, n, k, m, x_rows,
+                                     y_rows, y_row_stride, y_first, 0);
 }
 
 // `gemv_q8_rows_mma32_batched_f32x` over a **group of heads of one parity**:
@@ -4788,8 +5215,23 @@ gemv_q8_rows_mma32_headgroup_batched_f32x(
     const Q8MmaPlane source{plane, plane_scale};
     const int n0 = static_cast<int>(blockIdx.x) * q8_mma_rows;
     const int weight_row0 = (n0 / head_rows) * head_rows;
-    q8_mma_batch_tile<float>(w, w_scale, &source, y, n, k, m, x_rows, y_rows,
-                             y_row_stride, y_first, weight_row0);
+    q8_mma_batch_tile<float, float>(w, w_scale, &source, y, n, k, m, x_rows,
+                                    y_rows, y_row_stride, y_first, weight_row0);
+}
+
+extern "C" __global__ void __launch_bounds__(q8_mma_threads, 7)
+gemv_q8_rows_mma32_headgroup_batched_f32x_f16(
+    const int8_t *__restrict__ w, const __half *__restrict__ w_scale,
+    const int8_t *__restrict__ plane, const float *__restrict__ plane_scale,
+    float *__restrict__ y, int n, int k, int m, const int *x_rows,
+    const int *__restrict__ y_rows, int y_row_stride, int y_first,
+    int head_rows) {
+    const Q8MmaPlane source{plane, plane_scale};
+    const int n0 = static_cast<int>(blockIdx.x) * q8_mma_rows;
+    const int weight_row0 = (n0 / head_rows) * head_rows;
+    q8_mma_batch_tile<float, __half>(w, w_scale, &source, y, n, k, m, x_rows,
+                                     y_rows, y_row_stride, y_first,
+                                     weight_row0);
 }
 
 // ---------------------------------------------------------------------------
@@ -4902,9 +5344,9 @@ gemv_q8_quantize_rows_foldfree_bf16(const __nv_bfloat16 *__restrict__ source,
 /// together are the register wall the fold-free layout removes. The scales are
 /// loaded once, into shared, before the loop: one per token and one per output
 /// row.
-template <typename Out>
+template <typename Out, typename Scale>
 __device__ __forceinline__ void q8_foldfree_tile(
-    const int8_t *__restrict__ w, const float *__restrict__ w_scale,
+    const int8_t *__restrict__ w, const Scale *__restrict__ w_scale,
     const Q8MmaPlane *__restrict__ plane, Out *__restrict__ y, int n, int k,
     int m, const int *__restrict__ x_rows, const int *__restrict__ y_rows,
     int y_row_stride, int y_first) {
@@ -4940,7 +5382,8 @@ __device__ __forceinline__ void q8_foldfree_tile(
     } else {
         const int row = thread - q8_mma_tokens;
         const int output_row = n0 + row;
-        weight_scales[row] = (output_row < n) ? w_scale[output_row] : 0.0f;
+        weight_scales[row] =
+            (output_row < n) ? q8_scale_value(w_scale[output_row]) : 0.0f;
     }
     __syncthreads();
 
@@ -5038,8 +5481,22 @@ gemv_q8_rows_foldfree_batched(const int8_t *__restrict__ w,
                               const int *__restrict__ y_rows,
                               int y_row_stride) {
     const Q8MmaPlane source{plane, plane_scale};
-    q8_foldfree_tile<__nv_bfloat16>(w, w_scale, &source, y, n, k, m, x_rows,
-                                    y_rows, y_row_stride, 0);
+    q8_foldfree_tile<__nv_bfloat16, float>(w, w_scale, &source, y, n, k, m,
+                                           x_rows, y_rows, y_row_stride, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(q8_mma_threads)
+gemv_q8_rows_foldfree_batched_f16(const int8_t *__restrict__ w,
+                                  const __half *__restrict__ w_scale,
+                                  const int8_t *__restrict__ plane,
+                                  const float *__restrict__ plane_scale,
+                                  __nv_bfloat16 *__restrict__ y, int n, int k,
+                                  int m, const int *x_rows,
+                                  const int *__restrict__ y_rows,
+                                  int y_row_stride) {
+    const Q8MmaPlane source{plane, plane_scale};
+    q8_foldfree_tile<__nv_bfloat16, __half>(w, w_scale, &source, y, n, k, m,
+                                            x_rows, y_rows, y_row_stride, 0);
 }
 
 // The fold-free f32 product: the dense projections and the shared expert.
@@ -5053,8 +5510,22 @@ gemv_q8_rows_foldfree_batched_f32x(const int8_t *__restrict__ w,
                                    const int *__restrict__ y_rows,
                                    int y_row_stride, int y_first) {
     const Q8MmaPlane source{plane, plane_scale};
-    q8_foldfree_tile<float>(w, w_scale, &source, y, n, k, m, x_rows, y_rows,
-                            y_row_stride, y_first);
+    q8_foldfree_tile<float, float>(w, w_scale, &source, y, n, k, m, x_rows,
+                                   y_rows, y_row_stride, y_first);
+}
+
+extern "C" __global__ void __launch_bounds__(q8_mma_threads)
+gemv_q8_rows_foldfree_batched_f32x_f16(const int8_t *__restrict__ w,
+                                       const __half *__restrict__ w_scale,
+                                       const int8_t *__restrict__ plane,
+                                       const float *__restrict__ plane_scale,
+                                       float *__restrict__ y, int n, int k,
+                                       int m, const int *x_rows,
+                                       const int *__restrict__ y_rows,
+                                       int y_row_stride, int y_first) {
+    const Q8MmaPlane source{plane, plane_scale};
+    q8_foldfree_tile<float, __half>(w, w_scale, &source, y, n, k, m, x_rows,
+                                    y_rows, y_row_stride, y_first);
 }
 
 // ---------------------------------------------------------------------------
@@ -5334,8 +5805,20 @@ gemv_q8_rows_mma(const int8_t *__restrict__ w,
                  const __nv_bfloat16 *__restrict__ x, __nv_bfloat16 *__restrict__ y,
                  int n, int k, int m, const int *__restrict__ x_rows,
                  const int *__restrict__ y_rows, int y_row_stride) {
-    q8_mma_tile<__nv_bfloat16, __nv_bfloat16>(w, w_scale, x, y, n, k, m, x_rows,
-                                              y_rows, y_row_stride, 0);
+    q8_mma_tile<__nv_bfloat16, __nv_bfloat16, float>(w, w_scale, x, y, n, k, m,
+                                                     x_rows, y_rows,
+                                                     y_row_stride, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(q8_mma_threads)
+gemv_q8_rows_mma_f16(const int8_t *__restrict__ w,
+                     const __half *__restrict__ w_scale,
+                     const __nv_bfloat16 *__restrict__ x,
+                     __nv_bfloat16 *__restrict__ y, int n, int k, int m,
+                     const int *__restrict__ x_rows,
+                     const int *__restrict__ y_rows, int y_row_stride) {
+    q8_mma_tile<__nv_bfloat16, __nv_bfloat16, __half>(
+        w, w_scale, x, y, n, k, m, x_rows, y_rows, y_row_stride, 0);
 }
 
 // The **staged** BF16-activation entry point: `gemv_q8_rows_mma`'s product out of a
@@ -5350,8 +5833,23 @@ gemv_q8_rows_mma_staged(const int8_t *__restrict__ w,
                         const int *__restrict__ x_rows,
                         const int *__restrict__ y_rows, int y_row_stride) {
     const Q8MmaPlane source{plane, plane_scale};
-    q8_mma_tile<Q8MmaPlane, __nv_bfloat16>(w, w_scale, &source, y, n, k, m, x_rows,
-                                           y_rows, y_row_stride, 0);
+    q8_mma_tile<Q8MmaPlane, __nv_bfloat16, float>(w, w_scale, &source, y, n, k,
+                                                  m, x_rows, y_rows,
+                                                  y_row_stride, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(q8_mma_threads)
+gemv_q8_rows_mma_staged_f16(const int8_t *__restrict__ w,
+                            const __half *__restrict__ w_scale,
+                            const int8_t *__restrict__ plane,
+                            const float *__restrict__ plane_scale,
+                            __nv_bfloat16 *__restrict__ y, int n, int k, int m,
+                            const int *__restrict__ x_rows,
+                            const int *__restrict__ y_rows,
+                            int y_row_stride) {
+    const Q8MmaPlane source{plane, plane_scale};
+    q8_mma_tile<Q8MmaPlane, __nv_bfloat16, __half>(
+        w, w_scale, &source, y, n, k, m, x_rows, y_rows, y_row_stride, 0);
 }
 
 // Control run for the bandwidth harness: streams `bytes` of `src` with the same

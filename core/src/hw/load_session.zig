@@ -469,13 +469,18 @@ fn copyConverted(
 
 /// Fills one **int8 block-scaled** extent: every source row is quantised into
 /// `cols` int8 codes, which land at `dst_offset`, and its scales, which land
-/// after all the codes - `cols / 32` FP32 block scales a row in the shipped
-/// layout, one per row when `dense_int8.foldfreeEnabled`.
+/// after all the codes - `cols / 32` block scales a row in the shipped layout,
+/// one per row when `dense_int8.foldfreeEnabled`, each `dense_int8.scaleBytes`
+/// wide: an f32 unless `dense_int8.scalesF16Enabled`, which writes the same
+/// number as an f16.
 ///
 /// The arithmetic is `dense_int8.quantiseRows`'s, so a resident set built by this
 /// copy is byte-identical to the one the module's own tests measure — that
 /// identity is what makes the load's device comparison meaningful instead of a
-/// second opinion.
+/// second opinion. **The f16 arm narrows the scale and nothing else**: the codes
+/// come out of the same quantiser against the same f32 scale, so the two layouts'
+/// code bytes are identical and only the stored scale moves by at most `2^-11`
+/// relative.
 fn copyConvertedQ8(
     self: *Session,
     arena: cuda_context.DeviceBuffer,
@@ -497,7 +502,8 @@ fn copyConvertedQ8(
     const rows: u64 = extent.len / extent.row_bytes;
     const blocks: u64 = dense_int8.blocksPerRow(cols);
     const codes_bytes: u64 = rows * cols;
-    const scales_bytes: u64 = rows * blocks * @sizeOf(f32);
+    const scale_width: u64 = dense_int8.scaleBytes();
+    const scales_bytes: u64 = rows * blocks * scale_width;
     if (codes_bytes + scales_bytes != extent.dst_len) {
         return error.invalid_extent;
     } else {
@@ -509,7 +515,11 @@ fn copyConvertedQ8(
     const codes_room: usize = scale_offset;
     const scales_room: usize = @intCast(scale_room_bytes / @sizeOf(f32));
     if (codes_room == 0 or scales_room == 0) return error.invalid_extent;
+    // The quantiser writes f32 scales into the tail of the window whatever the
+    // layout; the f16 arm narrows them into its front in place (the f16 write
+    // never reaches a later f32 read - `dense_int8.narrowScales`).
     const scales: [*]f32 = @ptrCast(@alignCast(window.ptr + scale_offset));
+    const scales_f16: [*]f16 = @ptrCast(@alignCast(window.ptr + scale_offset));
 
     var done: u64 = 0;
     while (done < rows) {
@@ -540,14 +550,30 @@ fn copyConvertedQ8(
             &cuda_context.PinnedHostBuffer{ .pointer = window.ptr, .bytes = block_bytes },
             @intCast(block_bytes),
         );
-        const scale_bytes: usize = @intCast(block * blocks * @sizeOf(f32));
-        const scales_at = arena.pointer + extent.dst_offset + codes_bytes +
-            done * blocks * @sizeOf(f32);
-        try self.stream.copy_h_to_d(
-            &cuda_context.DeviceBuffer{ .pointer = scales_at, .bytes = scale_bytes },
-            &cuda_context.PinnedHostBuffer{ .pointer = @ptrCast(scales), .bytes = scale_bytes },
-            @intCast(scale_bytes),
-        );
+        const scale_at = arena.pointer + extent.dst_offset + codes_bytes +
+            done * blocks * scale_width;
+        if (dense_int8.scalesF16Enabled()) {
+            dense_int8.narrowScales(
+                scales_f16[0..@intCast(block * blocks)],
+                scales[0..@intCast(block * blocks)],
+            );
+            const narrow_bytes: u64 = block * blocks * @sizeOf(f16);
+            try self.stream.copy_h_to_d(
+                &cuda_context.DeviceBuffer{ .pointer = scale_at, .bytes = narrow_bytes },
+                &cuda_context.PinnedHostBuffer{
+                    .pointer = @ptrCast(scales_f16),
+                    .bytes = narrow_bytes,
+                },
+                @intCast(narrow_bytes),
+            );
+        } else {
+            const scale_bytes: usize = @intCast(block * blocks * @sizeOf(f32));
+            try self.stream.copy_h_to_d(
+                &cuda_context.DeviceBuffer{ .pointer = scale_at, .bytes = scale_bytes },
+                &cuda_context.PinnedHostBuffer{ .pointer = @ptrCast(scales), .bytes = scale_bytes },
+                @intCast(scale_bytes),
+            );
+        }
         done += block;
     }
     try self.stream.synchronize();

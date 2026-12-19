@@ -82,6 +82,28 @@ pub const block_elements: u32 = 32;
 /// registers, which is the occupancy cap the fold-free kernel removes).
 pub const foldfree_variable = "INFERNO_DENSE_INT8_FOLDFREE";
 
+/// Environment variable that selects **f16 block scales**: the same Q8_0 codes,
+/// the same per-32-element grid, with each block's scale stored as a 2-byte
+/// IEEE half instead of a 4-byte f32 (`.agents/tasks/w11-q8-scales-2026-12-18.md`).
+///
+/// **Off by default, and it is an arithmetic arm, not a speed switch.** A block
+/// scale moves from 36 bytes a block to 34, i.e. 1.125 -> 1.0625 byte a
+/// parameter, so the dense family loses **191.8 MB of the 3,452.3 MB it reads a
+/// 1-row token** (5.56 %) and the scale's own relative rounding is at most
+/// `2^-11 = 0.049 %` against the int8 grid's step of `1/254 = 0.39 %` at a
+/// block's widest element - the width llama.cpp's Q8_0 uses, which is the pack
+/// this project's 0.05568 KLD bar was measured on.
+///
+/// The **codes are the f32 layout's, byte for byte**: the quantiser still forms
+/// `scale = widest / 127` in f32 and encodes against it, and only the stored
+/// scale is narrowed - so this arm re-quantises nothing and its weight error is
+/// the grid's `scale / 2` plus `|code| * scale * 2^-11`, the second term two
+/// thousandths of the first.
+pub const scales_f16_variable = "INFERNO_Q8_SCALES_F16";
+
+/// Test override for the f16-scale layout; `null` follows `scales_f16_variable`.
+var override_scales_f16: ?bool = null;
+
 /// Largest magnitude the code grid holds, in both directions.
 pub const max_magnitude: f32 = 127.0;
 
@@ -90,6 +112,9 @@ const code_bytes: u32 = 1;
 
 /// Bytes of one block scale.
 const f32_bytes: u32 = 4;
+
+/// Bytes of one block scale in the f16 layout.
+const f16_bytes: u32 = 2;
 
 /// Slack on `scale / 2`, as a fraction of it, and it is arithmetic rather than
 /// grid. Three roundings sit inside the measurement and none of them is the
@@ -177,6 +202,46 @@ pub fn setFoldfreeForTest(value: ?bool) void {
     override_foldfree = value;
 }
 
+/// Whether the f16 block-scale layout is asked for.
+///
+/// Absent, empty or `0` is **off** - the shipped f32 layout, so a process that
+/// never sets the variable reads exactly the bytes and kernels it read before -
+/// and any other value is on, which is `foldfreeEnabled`'s reading. Read per
+/// call for the same reason: the flag is the arm, not a build option.
+pub fn scalesF16Enabled() bool {
+    assert(scales_f16_variable.len > 0);
+
+    if (override_scales_f16) |value| {
+        return value;
+    } else {
+        assert(override_scales_f16 == null);
+    }
+    const value = std.posix.getenv(scales_f16_variable) orelse return false;
+    return value.len > 0 and !std.mem.eql(u8, value, "0");
+}
+
+/// Overrides `scalesF16Enabled` for tests; pass `null` to follow the environment.
+pub fn setScalesF16ForTest(value: ?bool) void {
+    assert(@sizeOf(?bool) == 2);
+    override_scales_f16 = value;
+}
+
+/// Bytes one block scale occupies **in the layout this process is running**:
+/// 2 when `scalesF16Enabled`, 4 otherwise.
+///
+/// Every sizing, write and read of a q8 matrix's scales asks here, so the arena
+/// cannot be sized in one width and filled in the other - the same contract
+/// `blocksPerRow` carries for the scale's *count*.
+pub fn scaleBytes() u32 {
+    if (scalesF16Enabled()) {
+        assert(f16_bytes == 2);
+        return f16_bytes;
+    } else {
+        assert(f32_bytes == 4);
+        return f32_bytes;
+    }
+}
+
 /// FP32 scales one row of `cols` elements carries **in the layout this process
 /// is running**: one per `block_elements` block, or one for the whole row when
 /// `foldfreeEnabled`.
@@ -226,7 +291,7 @@ pub fn blockCount(cols: u32) u32 {
 pub const Resident = struct {
     /// int8 codes, one per element.
     codes: u64,
-    /// FP32 scales, `cols / 32` per output row.
+    /// Block scales, `cols / 32` per output row, `scaleBytes()` wide each.
     scales: u64,
 
     /// Both regions, in the order the load writes them.
@@ -246,7 +311,7 @@ pub fn residentSlice(rows: u64, cols: u32) Resident {
     const blocks: u64 = blocksPerRow(cols);
     return .{
         .codes = rows * cols * code_bytes,
-        .scales = rows * blocks * f32_bytes,
+        .scales = rows * blocks * scaleBytes(),
     };
 }
 
@@ -331,6 +396,38 @@ pub fn decodeValue(code: i8, scale: f32) f32 {
     assert(code >= -127 and code <= 127);
 
     return @as(f32, @floatFromInt(code)) * scale;
+}
+
+/// Narrows `count` f32 block scales to the f16 the `scalesF16Enabled` layout
+/// stores, round to nearest even - `@floatCast`'s rule, and the one the device's
+/// `__half2float` inverts exactly.
+///
+/// **The codes are not touched**: the quantiser formed them against the f32
+/// scale, and this is the one rounding the f16 layout adds. `destination` may
+/// alias `source`'s own bytes at a lower address (the load narrows the window it
+/// just filled), which is why the loop runs upwards with the f16 write never
+/// reaching a later f32 read.
+///
+/// **The bound is the format's, not `2^-11` everywhere.** An f16 scale is
+/// round-to-nearest to a 10-bit mantissa, so the error is at most half a step:
+/// `scale / 2048` while the scale is normal (`scale >= 2^-14`), and `2^-25`
+/// once it is subnormal - a block whose amax is below `127 * 2^-14 = 7.75e-3`
+/// narrows there, and its *relative* error can exceed `2^-11` while its
+/// contribution to any product stays bounded by `127 * 2^-25 = 3.8e-6` of a
+/// block whose own maximum is below `7.75e-3`.
+pub fn narrowScales(destination: []f16, source: []const f32) void {
+    assert(destination.len == source.len);
+    assert(destination.len > 0);
+
+    for (source, 0..) |scale, index| {
+        assert(std.math.isFinite(scale));
+        assert(scale >= 0.0);
+        const narrow: f16 = @floatCast(scale);
+        const restored: f32 = @floatCast(narrow);
+        const step: f32 = @max(scale / 2048.0, 1.0 / @as(f32, 33554432.0));
+        assert(@abs(restored - scale) <= step);
+        destination[index] = narrow;
+    }
 }
 
 /// Reads one BF16 weight from the mapping, by element index.
@@ -848,4 +945,121 @@ test "the fold-free layout is one scale a row and its grid still bounds the row"
             try std.testing.expect(@abs(restored[index] - original) <= bound);
         }
     }
+}
+
+test "the f16 scale layout halves the scale bytes and is off unless asked" {
+    setFoldfreeForTest(false);
+    defer setFoldfreeForTest(null);
+    setScalesF16ForTest(null);
+    defer setScalesF16ForTest(null);
+    // Absent is off: the shipped layout is the f32 one, so a silent flip of this
+    // default fails here rather than in a KLD arm.
+    try std.testing.expectEqual(false, scalesF16Enabled());
+
+    // `in_proj_qkv` [10240, 2560]: the same shape the shipped figure is quoted at.
+    const rows: u64 = 10_240;
+    const cols: u32 = 2_560;
+    const blocks: u64 = cols / block_elements;
+    const f32_layout = residentSlice(rows, cols);
+    try std.testing.expectEqual(rows * cols, f32_layout.codes);
+    try std.testing.expectEqual(rows * blocks * f32_bytes, f32_layout.scales);
+
+    setScalesF16ForTest(true);
+    const f16_layout = residentSlice(rows, cols);
+    try std.testing.expectEqual(f32_layout.codes, f16_layout.codes);
+    try std.testing.expectEqual(rows * blocks * f16_bytes, f16_layout.scales);
+    // 36 B a block against 34: exactly the scale's own half, and 5.56 % of the
+    // whole matrix - the figure the arm is priced at.
+    try std.testing.expectEqual(f32_layout.total() - f16_layout.total(), f32_layout.scales / 2);
+    const share: f64 = @as(f64, @floatFromInt(f32_layout.total() - f16_layout.total())) /
+        @as(f64, @floatFromInt(f32_layout.total()));
+    try std.testing.expect(share > 0.055 and share < 0.056);
+}
+
+test "narrowing a block scale moves the grid by at most 2^-11 and keeps the codes" {
+    const allocator = std.testing.allocator;
+    const cols: u32 = 256;
+    const rows: u32 = 4;
+    const source = try allocator.alloc(u8, @as(usize, rows) * cols * 2);
+    defer allocator.free(source);
+    const bits = std.mem.bytesAsSlice(u16, source);
+    // A row whose blocks span 4x in magnitude, so the scales are a spread of f16
+    // exponents rather than one value - and all of them normal (`>= 6.1e-5`),
+    // which is where the 2^-11 relative bound lives. The checkpoint's own block
+    // scales sit just above this floor: the minimum over 21.2 M blocks of
+    // `in_proj_qkv` and `lm_head` is 3.94e-5 (`in_proj_qkv` 23 blocks and
+    // `lm_head` 163 of 20.7 M are subnormal, none rounding to zero), so the
+    // subnormal case is a real one and gets the absolute bound below.
+    for (0..rows) |row| {
+        for (0..cols) |column| {
+            const block: f32 = @floatFromInt(1 + (column / block_elements) % 4);
+            // Interior values as well as the block's maximum, so the grid error
+            // is exercised rather than a row of exact top-of-grid codes.
+            const within: f32 = @as(f32, @floatFromInt(1 + (column % 5))) / 5.0;
+            const magnitude: f32 = 0.04 * block * within;
+            const sign: f32 = if ((row + column) % 2 == 0) 1.0 else -1.0;
+            bits[row * cols + column] = quant.f32_to_bf16(sign * magnitude);
+        }
+    }
+
+    var converted = Converted{};
+    try quantise(allocator, source, rows, cols, &converted);
+    defer converted.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, @as(usize, rows) * blockCount(cols)), converted.scales.len);
+
+    const narrow = try allocator.alloc(f16, converted.scales.len);
+    defer allocator.free(narrow);
+    narrowScales(narrow, converted.scales);
+
+    // Every narrowed scale is the f32 grid's value to 2^-11 relative (half an
+    // f16 step of a normal scale), and the dequantised weight stays inside the
+    // grid's own half step plus that term.
+    for (narrow, converted.scales) |short, wide| {
+        const restored: f32 = @floatCast(short);
+        const relative = @abs(restored - wide) / wide;
+        try std.testing.expect(relative <= 1.0 / 2048.0);
+        try std.testing.expect(restored > 0.0);
+    }
+    // The subnormal case, where the relative bound does not hold and the
+    // absolute one does: a block whose amax is below `127 * 2^-14`, so its scale
+    // lands under f16's smallest normal and keeps `2^-24` resolution.
+    {
+        // 1.0e-6 is 17 subnormal steps, so the absolute resolution is still
+        // `2^-24 = 5.96e-8` while the relative one is 6 % - the case the
+        // checkpoint's smallest block scales (3.94e-5, 661 steps) sit near and
+        // which no relative bound covers.
+        const tiny: f32 = 1.0e-6;
+        const short: f16 = @floatCast(tiny);
+        const restored: f32 = @floatCast(short);
+        try std.testing.expect(restored > 0.0);
+        try std.testing.expect(@abs(restored - tiny) <= 1.0 / 33554432.0);
+        try std.testing.expect(@abs(restored - tiny) / tiny > 1.0 / 2048.0);
+    }
+    const group: usize = groupElements(cols);
+    const blocks: usize = converted.blocks;
+    var worst: f32 = 0.0;
+    for (0..rows) |row| {
+        for (0..cols) |column| {
+            const index = row * cols + column;
+            const scale: f32 = @floatCast(narrow[row * blocks + column / group]);
+            const grid = elementBound(scale);
+            const restored = decodeValue(converted.weights[index], scale);
+            const original = bf16At(source, index);
+            const error_absolute = @abs(restored - original);
+            worst = @max(worst, error_absolute / grid);
+        }
+    }
+    try std.testing.expect(worst > 0.0);
+    // The bound is the f32 layout's half step **plus the narrowed scale's own
+    // rounding**, because the codes are the f32 layout's: an element's error is
+    // `|code| * |scale_f16 - scale_f32| + grid_error`, and the first term is at
+    // most `127 * scale / 2048` = `0.062 * scale` = 12.4 % of the second's
+    // `scale / 2`. Both together are what the KLD arm is measuring.
+    const narrowed_factor = 1.0 + max_magnitude * 2.0 / 2048.0;
+    std.debug.print(
+        "    f16 scales: worst element error {d:.4} of the grid's half step, bound {d:.4}\n",
+        .{ worst, narrowed_factor },
+    );
+    try std.testing.expect(worst <= narrowed_factor + bound_slack);
+    try std.testing.expect(worst > 0.5);
 }

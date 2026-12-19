@@ -1537,6 +1537,104 @@ fn foldfree_enabled() -> bool {
     )
 }
 
+/// Bytes one q8 block scale occupies in the layout the core is running: 4 for
+/// the shipped f32 scale, 2 under `INFERNO_Q8_SCALES_F16`
+/// (`core/src/weights/dense_int8.zig`'s `scaleBytes`).
+///
+/// The verifier sizes its scale offsets from here, so it cannot read a
+/// four-byte scale out of a region the copy filled with two-byte ones.
+pub fn q8_scale_bytes() -> usize {
+    if q8_scales_f16() { 2 } else { 4 }
+}
+
+/// The f16 block-scale switch, read the way `dense_int8.scalesF16Enabled` reads
+/// it: absent, empty or `0` is off, anything else is on.
+pub fn q8_scales_f16() -> bool {
+    matches!(
+        std::env::var("INFERNO_Q8_SCALES_F16"),
+        Ok(value) if !value.is_empty() && value != "0"
+    )
+}
+
+/// The scale region's bytes for the f32 scales the core's quantiser returns:
+/// their little-endian f32 words in the shipped layout, or their little-endian
+/// **f16** halves under the arm - the same `@floatCast` rounding the core
+/// narrows with (`dense_int8.narrowScales`).
+///
+pub fn q8_scale_region(scales: &[f32]) -> Vec<u8> {
+    if q8_scales_f16() {
+        scales
+            .iter()
+            .flat_map(|scale| f32_to_f16_bits(*scale).to_le_bytes())
+            .collect()
+    } else {
+        scales
+            .iter()
+            .flat_map(|scale| scale.to_bits().to_le_bytes())
+            .collect()
+    }
+}
+
+/// IEEE binary32 -> binary16 bits, round to nearest even - the rule the core's
+/// `@floatCast(f16)` applies and the device's `__half2float` inverts exactly.
+///
+/// Written out rather than called because `f16` is not stable in this toolchain;
+/// it is a verifier's conversion, so a disagreement with the producer fails the
+/// load rather than passing quietly.
+pub fn f32_to_f16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32;
+    let mantissa = bits & 0x007f_ffff;
+    if exponent == 0xff {
+        let payload = (mantissa >> 13) as u16;
+        if mantissa == 0 {
+            return sign | 0x7c00;
+        }
+        return sign | 0x7c00 | payload | 0x0200;
+    }
+    let unbiased = exponent - 127;
+    if unbiased > 15 {
+        return sign | 0x7c00;
+    }
+    if unbiased < -25 {
+        return sign;
+    }
+    let significand = 0x0080_0000u32 | mantissa;
+    if unbiased < -14 {
+        // A subnormal: `significand * 2^(unbiased + 1)` units of 2^-24, and 1024
+        // of them is the smallest normal, which this bit pattern already spells.
+        let shift = (-unbiased - 1) as u32;
+        return sign | round_shift(significand, shift) as u16;
+    }
+    let rounded = round_shift(significand, 13);
+    let (field, carry) = if rounded == 0x800 {
+        (0x400u32, 1u32)
+    } else {
+        (rounded, 0u32)
+    };
+    let mut biased = (unbiased + 15) as u32 + carry;
+    if biased >= 31 {
+        return sign | 0x7c00;
+    }
+    biased <<= 10;
+    sign | (biased | (field & 0x3ff)) as u16
+}
+
+/// `value >> shift` with the discarded bits rounded to nearest, ties to even.
+fn round_shift(value: u32, shift: u32) -> u32 {
+    assert!(shift > 0 && shift < 32);
+
+    let quotient = value >> shift;
+    let remainder = value & ((1u32 << shift) - 1);
+    let half = 1u32 << (shift - 1);
+    if remainder > half || (remainder == half && (quotient & 1) == 1) {
+        quotient + 1
+    } else {
+        quotient
+    }
+}
+
 /// Contracted elements sharing one int8 block scale (`dense_int8.block_elements`).
 pub const Q8_BLOCK_ELEMENTS: usize = 32;
 
@@ -2181,5 +2279,48 @@ mod tests {
         assert!(matches!(refused, Err(LoadError::InvalidArgument)));
         let missing = Session::open(Path::new("/nonexistent-inferno-checkpoint"), 4096);
         assert!(matches!(missing, Err(LoadError::NoCheckpoint)));
+    }
+
+    #[test]
+    fn the_f16_scale_narrowing_is_round_to_nearest_even() {
+        // The values a q8 block scale actually takes: `widest / 127` for a dense
+        // weight row, so positive and small. Every case is checked against the
+        // bit pattern the narrowing must produce, and the ties are the ones that
+        // tell nearest-even from nearest-away.
+        assert_eq!(0x0000, f32_to_f16_bits(0.0));
+        assert_eq!(0x8000, f32_to_f16_bits(-0.0));
+        assert_eq!(0x3c00, f32_to_f16_bits(1.0));
+        assert_eq!(0xbc00, f32_to_f16_bits(-1.0));
+        assert_eq!(0x3800, f32_to_f16_bits(0.5));
+        // 1 + 2^-11 is exactly representable; 1 + 2^-11 + 2^-12 is a tie and goes
+        // to the even neighbour (the lower one).
+        assert_eq!(0x3c01, f32_to_f16_bits(1.0 + 1.0 / 1024.0));
+        assert_eq!(0x3c00, f32_to_f16_bits(1.0 + 1.0 / 2048.0));
+        // 1 + 3 * 2^-11 goes up to the next grid point.
+        assert_eq!(0x3c02, f32_to_f16_bits(1.0 + 3.0 / 2048.0));
+        // The smallest normal, and one subnormal step below it.
+        assert_eq!(0x0400, f32_to_f16_bits(2f32.powi(-14)));
+        assert_eq!(0x03ff, f32_to_f16_bits(1023.0 * 2f32.powi(-24)));
+        // 2^-25 is a tie between zero and the smallest subnormal; even wins.
+        assert_eq!(0x0000, f32_to_f16_bits(2f32.powi(-25)));
+        assert_eq!(0x0001, f32_to_f16_bits(1.5 * 2f32.powi(-25)));
+        // Above the f16 range the value saturates to infinity rather than wrapping.
+        assert_eq!(0x7c00, f32_to_f16_bits(65536.0));
+        assert_eq!(0xfc00, f32_to_f16_bits(-65536.0));
+        assert_eq!(0x7bff, f32_to_f16_bits(65504.0));
+        // A scale is never zero in the shipped layout, and the narrowing's own
+        // rounding bound is the whole of the arm's arithmetic claim.
+        for value in [1.2e-4f32, 0.0039, 0.0078, 0.0625, 0.281, 1.0, 3.7] {
+            let bits = f32_to_f16_bits(value);
+            let exponent = ((bits >> 10) & 0x1f) as i32;
+            let mantissa = (bits & 0x3ff) as f32;
+            let restored = if exponent == 0 {
+                mantissa * 2f32.powi(-24)
+            } else {
+                (1.0 + mantissa / 1024.0) * 2f32.powi(exponent - 15)
+            };
+            assert!(restored > 0.0);
+            assert!((restored - value).abs() <= value / 2048.0);
+        }
     }
 }
