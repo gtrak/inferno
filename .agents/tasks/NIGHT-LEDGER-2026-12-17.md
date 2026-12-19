@@ -1435,3 +1435,15 @@ Clean control 20.415 (recorded 19.94; box +2.4 % this session, load 4.6).
 - bytes: Q8S f16 scales (T=66 pair queued) −0.588; up-only hc8 (−0.436 if gate passes) — smoke 4-chunk read 0.07407?? (4-chunk probes unreliable; the 100-chunk arm decides);
 - gaps: route seams 1.06 + selection 0.18 (A2); device transitions 0.65 (folding boxed 0.1); MoE-internal 0.85 suspect;
 - graph: ≤0.70 ceiling, needs device-bound probe.
+
+## 03:12 (12-19) — provider 429 on W13-ROUTE resume; its lock waiter keeps the gate batch queued
+
+- **W13-ROUTE** (resumed `98541903`) died with a synthetic **429 rate limit** ("exceeded your
+  subscription rate limits"). Its code commit 77f3114 (S1/A1) is in slot-16 and its nohup'd lock
+  waiter (pid 2321896, `tools/gpu-lock.sh bash /tmp/w13-route/gpu_batch.sh`) is ALIVE and queued
+  behind W12-BUYBACK — the gate batch will run automatically when the lock frees (~03:40). Resume
+  the lane afterwards to analyse + commit results; do NOT restart the batch by hand.
+- **W12-BUYBACK** resumed (`4f3e01f7`, 4-h timeout) after its previous subagent timed out at 4 h;
+  its up-only hc8 T=66 arm is at chunk 30/100 (~24 s/chunk → ~03:40).
+- **W11-Q8S** (56d4ebba) steered: arm leg only for the T=66 gate (control = recorded 0.05482);
+  plus a short paired decode burst if the arm clears.
