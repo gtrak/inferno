@@ -1823,3 +1823,21 @@ Goal stays basalt production 100+ t/s (measured 101.8 / 161–184 / 104–121). 
   registered (70 entries), `cargo test --release -p inferno-host --lib config` now 15 passed (874bb77).
 - W13-ROWCOST (slot-20): its `mtp_measure` lock batch finished 23:33 (lock released); attribution
   note/analysis in progress.
+
+## 23:55 (12-19) — W13-ROWCOST done: verify-row attribution; D1-rows + DRAFTFP8 dispatched
+
+- Verify-row decomposition (6.7–8.4 solved): row slope **5.35 ms** (2→5 rows: 26.21/31.27/42.22 ms;
+  matches the recorded 4.92), verify-form intercept 1.82 ms ÷ depth (1.07–1.21), structured
+  long-context qsa_attn +2.0 per depth (ctx 199–231), host gap 0.47–1.0 ÷ depth. Per-round A budget
+  closes: raw 19.10 + draft 3.0–3.2 + verify excess 9.64 + host 0.47 = 32.43 ms.
+  Verify excess by family: routed 3.62, hyper 1.67, gdn 1.41, qsa_proj 0.77, indexer 0.55,
+  qsa_attn 0.47, shared 0.31, ple 0.29, rest 0.28, bracket −0.54, gaps 0.80.
+  **Key finding**: the stack's raw gains (A1/MOESEAM −1.0–1.5 ms) apply to `tokens == 1` only; the
+  verify rows (tokens 2–9) still take the eager route path (`routeTermsHold` refuses != 1) → lifts
+  (verify−raw)/depth by ~0.7 ms/row.
+- **Priced levers**: (1) **D1-rows** — rows-form device resolver + indexer staged rows for rows 1..9:
+  1.5–2.0 ms/round → +3.3–4.4 t/s A/B, +2.3–3.0 structured; (2) **grouped FP8 draft MoE** (draft
+  pass launch-bound: 0.80–0.89 ms/pass, ~110 launches): 0.8–1.0 ms/round → +1.7–2.2 t/s; (3) KLD-armed
+  qsa_proj bf16-activation ~+1.3 t/s (quality decision).
+- Dispatched **W13-D1ROWS** (slot-20 `4bc9a1f9`) and **W13-DRAFTFP8** (slot-16 `43028844`), both
+  off trunk f280131 (lane/w13-kdepth merged into trunk), bit-identical gates.
