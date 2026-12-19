@@ -1020,10 +1020,14 @@ const HcWeights = struct {
         assert(self.mix_down.cols() == hyper);
         assert(self.mix_up.rows() == hyper);
         assert(self.mix_up.cols() == config.hc_lowrank);
-        // One launch reads both matrices in one format: a down in hc8 and an
-        // up in bf16 would be a whitelist that converted half a block.
-        assert(@intFromEnum(self.mix_down.dtype()) ==
-            @intFromEnum(self.mix_up.dtype()));
+        // The two matrices are independent formats: `INFERNO_HYPER_HC8`
+        // converts the `down` matrices and leaves the `up` matrices bf16, and
+        // the decode split's two weight-carrying phases dispatch separately. A
+        // `down` in hc8 beside an `up` in bf16 is the arm, not an error;
+        // `HcMix` is a union of the two formats, so there is no third state to
+        // refuse here, and each matrix's own `check` asserts its scales.
+        self.mix_down.check();
+        self.mix_up.check();
     }
 };
 
@@ -3466,20 +3470,23 @@ pub const Model = struct {
         assert(self.hc8_mirror.bytes >= bytes);
     }
 
-    /// Widens a block's two hc8 mix matrices into `hc8_mirror` and points
-    /// `tensors` at the bf16 words, which is what the prefill forms read.
+    /// Widens a block's hc8 mix matrices into `hc8_mirror` and points `tensors`
+    /// at the bf16 words, which is what the prefill forms read.
     ///
-    /// One `ew_hyper_hc8_dequant_bf16` launch a matrix, on the same stream
+    /// One `ew_hyper_hc8_dequant_bf16` launch an hc8 matrix, on the same stream
     /// before the prefill launch, so the mirror is live for the launch that
-    /// reads it and dead the moment the next block's widen overwrites it.
+    /// reads it and dead the moment the next block's widen overwrites it. A
+    /// matrix that is still bf16 is pointed at its own words and not widened:
+    /// `INFERNO_HYPER_HC8` converts the `down` matrices only, so on this arm
+    /// the mirror holds one matrix and the `up` matrix is read where it lies.
     fn widenHyperMixHc8(
         self: *Model,
         weights: HcWeights,
         tensors: *elementwise.HyperTensors,
     ) !void {
-        assert(weights.mix_down == .hc8);
-        assert(weights.mix_up == .hc8);
-        assert(tensors.weights == .hc8);
+        assert(weights.mix_down == .hc8 or weights.mix_up == .hc8);
+        assert(tensors.mix_down_weights == .hc8 or
+            tensors.mix_up_weights == .hc8);
 
         if (self.hc8_mirror.pointer == 0) {
             // The mirror is sized at init from the same switch the load's
@@ -3487,36 +3494,50 @@ pub const Model = struct {
             // disagreed, which is a refusal rather than an allocation here.
             return error.Hc8MirrorMissing;
         }
-        const down = weights.mix_down.hc8;
-        const up = weights.mix_up.hc8;
-        const words: u64 = @as(u64, down.rows) * down.cols;
-        assert(@as(u64, up.rows) * up.cols == words);
-        assert(words * bf16_bytes * 2 <= self.hc8_mirror.bytes);
-        assert(words <= std.math.maxInt(u32));
+        const words_down: u64 = @as(u64, weights.mix_down.rows()) *
+            weights.mix_down.cols();
+        const words_up: u64 = @as(u64, weights.mix_up.rows()) *
+            weights.mix_up.cols();
+        assert(words_down > 0 and words_up > 0);
+        assert((words_down + words_up) * bf16_bytes <= self.hc8_mirror.bytes);
+        assert(words_down <= std.math.maxInt(u32));
+        assert(words_up <= std.math.maxInt(u32));
         const stream = self.ple.stream.handle;
         const down_at = self.hc8_mirror.pointer;
-        const up_at = down_at + words * bf16_bytes;
-        try elementwise.launchHyperHc8Dequant(
-            &self.elementwise_kernels,
-            stream,
-            down.codes.pointer,
-            down.scales.pointer,
-            down_at,
-            @intCast(words),
-        );
-        try elementwise.launchHyperHc8Dequant(
-            &self.elementwise_kernels,
-            stream,
-            up.codes.pointer,
-            up.scales.pointer,
-            up_at,
-            @intCast(words),
-        );
-        tensors.mix_down = down_at;
-        tensors.mix_up = up_at;
-        tensors.mix_down_scales = 0;
-        tensors.mix_up_scales = 0;
-        tensors.weights = .bf16;
+        const up_at = down_at + words_down * bf16_bytes;
+        if (weights.mix_down == .hc8) {
+            const down = weights.mix_down.hc8;
+            try elementwise.launchHyperHc8Dequant(
+                &self.elementwise_kernels,
+                stream,
+                down.codes.pointer,
+                down.scales.pointer,
+                down_at,
+                @intCast(words_down),
+            );
+            tensors.mix_down = down_at;
+            tensors.mix_down_scales = 0;
+            tensors.mix_down_weights = .bf16;
+        } else {
+            assert(tensors.mix_down_scales == 0);
+        }
+        if (weights.mix_up == .hc8) {
+            const up = weights.mix_up.hc8;
+            try elementwise.launchHyperHc8Dequant(
+                &self.elementwise_kernels,
+                stream,
+                up.codes.pointer,
+                up.scales.pointer,
+                up_at,
+                @intCast(words_up),
+            );
+            tensors.mix_up = up_at;
+            tensors.mix_up_scales = 0;
+            tensors.mix_up_weights = .bf16;
+        } else {
+            assert(tensors.mix_up_scales == 0);
+        }
+        assert(tensors.bothBf16());
     }
 
     /// The draft (MTP) module's scratch, on the rank that holds the module.
@@ -5254,7 +5275,8 @@ pub const Model = struct {
                 .inject_weight = inject_weight,
                 .mixed = mixed.pointer,
                 .injection = injection,
-                .weights = .f32,
+                .mix_down_weights = .f32,
+                .mix_up_weights = .f32,
             },
             self.hyperShape(tokens),
             self.config.rms_norm_eps,
@@ -5373,9 +5395,11 @@ pub const Model = struct {
             .inject_weight = inject_pointer,
             .mixed = mixed.pointer,
             .injection = injection_pointer,
-            // Both mix matrices are one format (`HcWeights.check`), and the
-            // decode split's launchers read either where it lies.
-            .weights = weights.mix_down.dtype(),
+            // Each matrix is read in its own format: the decode split runs the
+            // two weight-carrying phases separately, and `INFERNO_HYPER_HC8`
+            // converts the `down` matrices while the `up` matrices stay bf16.
+            .mix_down_weights = weights.mix_down.dtype(),
+            .mix_up_weights = weights.mix_up.dtype(),
             .mix_down_scales = weights.mix_down.scales(),
             .mix_up_scales = weights.mix_up.scales(),
             // Only the decode split writes the bf16 copy; the forms below
@@ -5417,7 +5441,7 @@ pub const Model = struct {
                 },
             );
         } else {
-            if (weights.mix_down == .hc8) {
+            if (weights.mix_down == .hc8 or weights.mix_up == .hc8) {
                 // The prefill forms keep their bf16 kernels and read the two
                 // matrices where they lie, so a converted mix is widened into
                 // the model's mirror once per launch: the operands are then the

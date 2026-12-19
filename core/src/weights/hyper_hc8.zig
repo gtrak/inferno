@@ -214,9 +214,11 @@ pub const Member = struct {
     }
 };
 
-/// The whitelist of the shipped text graph: 48 layers × 2 blocks × 2 mix
-/// matrices, plus the final mixer's two.
-pub const shipped_member_count = 48 * 2 * 2 + 2;
+/// The whitelist of the shipped text graph **as this arm claims it**: the
+/// `down` mix matrix of 48 layers × 2 blocks plus the final mixer's `down`, i.e.
+/// 97 of the 194 mix matrices (see `collect` for why the `up` half is left
+/// bf16).
+pub const shipped_member_count = 48 * 2 + 1;
 
 /// Buffer one `collect` call fills; `shipped_member_count` for the shipped
 /// config, and the extra room is headroom for a config with more layers.
@@ -293,8 +295,21 @@ pub const MemberList = struct {
     }
 };
 
-/// Collects the whitelist from the typed checkpoint: both hyper-connection
-/// blocks of every decoder layer and the model's final mixer.
+/// Collects the whitelist from the typed checkpoint: the **`down`** mix matrix
+/// of both hyper-connection blocks of every decoder layer, plus the final
+/// mixer's `down`.
+///
+/// **The `up` matrices are deliberately not claimed.** They are the same shape
+/// and the same byte count as the `down` matrices (6,553,600 B bf16 a matrix),
+/// but they carry **75.5 % of the hyper matrices' quantisation error energy**
+/// against the `down` pair's 24.5 % — measured on the real checkpoint weights,
+/// per kind: `mlp_up` 49.1 %, `attn_up` 26.4 %, `attn_down` 13.4 %,
+/// `mlp_down` 11.1 % (`.agents/tasks/w12-buyback-2026-12-18.md` §2). Both the
+/// bytes and the error energy are additive over the matrices, so the byte per
+/// unit of KLD is best on the `down` half: converting the 97 `down` matrices is
+/// **−297,984,000 B a token window for +0.00039 KLD predicted** (T=66), where
+/// the full 194 is −595,968,000 B for +0.00161 — which is outside the 0.05568
+/// bar (W11-HC8's measured 0.05643).
 ///
 /// The **draft (MTP) module's** hyper tensors are deliberately not here. They
 /// are a different module with its own three mixers (`shard.walkMtp` tags them
@@ -318,23 +333,12 @@ pub fn collect(m: *const manifest.Manifest) !MemberList {
             layer.attn_hyper_connection.mix_down,
         );
         try list.add(
-            .attn_mix_up,
-            layer.index,
-            layer.attn_hyper_connection.mix_up,
-        );
-        try list.add(
             .mlp_mix_down,
             layer.index,
             layer.mlp_hyper_connection.mix_down,
         );
-        try list.add(
-            .mlp_mix_up,
-            layer.index,
-            layer.mlp_hyper_connection.mix_up,
-        );
     }
     try list.add(.mixer_mix_down, null, m.final_mixer.mix_down);
-    try list.add(.mixer_mix_up, null, m.final_mixer.mix_up);
     assert(list.count > 1);
     return list;
 }
@@ -1053,11 +1057,11 @@ test "residentFor claims a mix matrix and nothing beside it" {
     try std.testing.expect(residentFor(members[0..], down, 321) == null);
 }
 
-test "the whitelist claims the checkpoint's 194 mix matrices" {
-    // The real manifest when it is there: 48 decoder layers x 2 blocks x 2 mix
-    // matrices plus the final mixer's two, each a whole number of 32-blocks, and
-    // the byte arithmetic the arm is priced on (-148 MB a rank in a layer split
-    // = 50 matrices x 3,072,000 B saved each).
+test "the whitelist claims the checkpoint's 97 down mix matrices" {
+    // The real manifest when it is there: 48 decoder layers x 2 blocks + the
+    // final mixer, one `down` matrix each, every one a whole number of 32-blocks
+    // and the byte arithmetic the arm is priced on (3,072,000 B saved a matrix -
+    // half of what claiming all 194 would have been).
     const allocator = std.testing.allocator;
     const directory = std.posix.getenv("INFERNO_MODEL_DIR") orelse {
         std.debug.print("SKIP: set INFERNO_MODEL_DIR for the hc8 whitelist\n", .{});
@@ -1099,24 +1103,22 @@ test "the whitelist claims the checkpoint's 194 mix matrices" {
             },
         }
     }
-    // 48 layers x 2 blocks = 96 of each, plus the final mixer's two.
+    // 48 layers x 2 blocks = 96 down, plus the final mixer's. The `up` half is
+    // claimed by nothing: it holds 75.5 % of the error energy for the same bytes.
     try std.testing.expectEqual(@as(u64, 97), down_seen);
-    try std.testing.expectEqual(@as(u64, 97), up_seen);
-    try std.testing.expectEqual(@as(u64, 1_271_398_400), source_bytes);
-    try std.testing.expectEqual(@as(u64, 675_430_400), resident_bytes);
-    // The whole-model saving, and the per-rank one of a 12-layer stage with the
-    // final mixer (50 matrices).
-    try std.testing.expectEqual(@as(u64, 595_968_000), source_bytes - resident_bytes);
-    try std.testing.expectEqual(@as(u64, 153_600_000), 50 * (6_553_600 - 3_481_600));
+    try std.testing.expectEqual(@as(u64, 0), up_seen);
+    try std.testing.expectEqual(@as(u64, 635_699_200), source_bytes);
+    try std.testing.expectEqual(@as(u64, 337_715_200), resident_bytes);
+    try std.testing.expectEqual(@as(u64, 297_984_000), source_bytes - resident_bytes);
+    try std.testing.expectEqual(@as(u64, 3_072_000), 6_553_600 - 3_481_600);
     std.debug.print(
-        "hc8 whitelist: {d} tensors, {d} B bf16 -> {d} B hc8 ({d} B saved; " ++
-            "{d} B a rank in a layer split)\n",
+        "hc8 whitelist: {d} tensors (the down mix matrices), {d} B bf16 -> " ++
+            "{d} B hc8 ({d} B saved a token window)\n",
         .{
             items.len,
             source_bytes,
             resident_bytes,
             source_bytes - resident_bytes,
-            153_600_000,
         },
     );
 }
@@ -1126,7 +1128,7 @@ test "the whitelist names the mix matrices and nothing else" {
     // is `mix_down [lowrank, hyper]` and `mix_up [hyper, lowrank]`, and the
     // norm and injection weights are `[streams, hyper]`, whose rows are not a
     // contraction width this format can claim.
-    try std.testing.expectEqual(@as(u32, 194), shipped_member_count);
+    try std.testing.expectEqual(@as(u32, 97), shipped_member_count);
     try std.testing.expectEqual(@as(u32, 6), class_count);
     for (all_classes) |class| {
         try std.testing.expect(className(class).len > 0);
