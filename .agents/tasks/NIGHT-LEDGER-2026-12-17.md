@@ -1343,3 +1343,13 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
 - W12-BUYBACK holds the lock: T=66 100-chunk down-only hc8 arm running (~5 min in of ~45; /tmp/w12/kldT66-down),
   then its gates; W11-Q8S (resumed) T=66 pair next; W13-GAP (resumed 5afb0f5a after two 502s) CPU prep then queue;
   W13-QC prefill lane in slot-18.
+
+## 02:10 (12-19) — dispatch note: lane worker model + raw-decode plan
+
+- **Subagent model gotcha**: freshly spawned/resumed workers default to a local model that is
+  502-ing right now; launch/resume with explicit model `synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1214:xhigh`
+  (resume inherits the persisted child model). W13-GAP was re-dispatched fresh (`c6f8dcca`, slot-15)
+  after three 502 deaths; the crashed local-model W13-DS was stopped and re-spawned (`5f8d516a`, slot-19).
+- **Queue tonight**: W12-BUYBACK holds the lock (T=66 down-only arm at chunk 23/100 at 02:07, then its
+  gates); W11-Q8S (56d4ebba) next with its T=66 pair; W13-GAP (c6f8dcca) then the census; W13-DS
+  (5f8d516a, CPU-only) designs the 2.82 ms non-kernel removal (device-side route + persistent graph).
