@@ -1,0 +1,21 @@
+gpu-lock: acquired whole box (2026-12-18T23:00:55+00:00, busiest card 2 MiB)
+=== T=1 100-chunk ARM  Fri Dec 18 11:00:55 PM UTC 2026
+arm exit=0 Sat Dec 19 12:06:39 AM UTC 2026
+KLD mean 0.05611  median 0.01187  p99 0.6539  max 16.9765
+same top-1 92.38%   mean |dlogp| of the base top-1 0.11349
+wall 3939 s (load 62 s; warm-up 0 forwards 0 s; scored 3856 s at 38.56 s/chunk, of which prefill 3812 s and KLD 5 s on 24 threads); 5862878 cold expert fetches
+BELOW THE BAR: KLD mean 0.05611 against basalt's 0.05568 (0.00043 outside), same top-1 92.38% against 92.26%, ln(PPL/base) 0.00505 against their 0.00491 (PPL 3.2898 over base 3.2733, 100 chunks at T 1)
+=== T=1 100-chunk CONTROL  Sat Dec 19 12:06:39 AM UTC 2026
+control exit=0 Sat Dec 19 01:13:18 AM UTC 2026
+KLD mean 0.05410  median 0.01169  p99 0.6195  max 13.5418
+same top-1 92.33%   mean |dlogp| of the base top-1 0.11016
+wall 3993 s (load 57 s; warm-up 0 forwards 0 s; scored 3916 s at 39.16 s/chunk, of which prefill 3871 s and KLD 5 s on 24 threads); 6191505 cold expert fetches
+AT OR ABOVE THE BAR: KLD mean 0.05410 against basalt's 0.05568 (0.00158 inside), same top-1 92.33% against 92.26%, ln(PPL/base) 0.00202 against their 0.00491 (PPL 3.2799 over base 3.2733, 100 chunks at T 1)
+=== T=66 100-chunk CONTROL  Sat Dec 19 01:13:18 AM UTC 2026
+control exit=0 Sat Dec 19 01:53:53 AM UTC 2026
+KLD mean 0.05482  median 0.01192  p99 0.6509  max 8.0626
+same top-1 92.17%   mean |dlogp| of the base top-1 0.11146
+wall 2428 s (load 60 s; warm-up 0 forwards 0 s; scored 2346 s at 23.46 s/chunk, of which prefill 2303 s and KLD 5 s on 24 threads); 5311846 cold expert fetches
+AT OR ABOVE THE BAR: KLD mean 0.05482 against basalt's 0.05568 (0.00086 inside), same top-1 92.17% against 92.26%, ln(PPL/base) 0.00491 against their 0.00491 (PPL 3.2894 over base 3.2733, 100 chunks at T 66)
+=== ALL DONE Sat Dec 19 01:53:53 AM UTC 2026
+gpu-lock: released (status 0)

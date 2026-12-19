@@ -1,0 +1,12 @@
+rows 25500  chunks 100
+arm  KLD mean 0.05643
+ctl  KLD mean 0.05482
+delta mean +0.001613  median +4.223e-06
+SE rows 0.000500 (z +3.22)  95% CI [+0.000632, +0.002593]
+SE chunks 0.000445 (z +3.62)  bootstrap 95% CI [+0.000760, +0.002451]
+per-row sd 0.0799  mean |d| 0.02461
+rows |d|>1e-3 16860  >1e-2 8737  >0.1 1499
+chunks worse 66  better 34
+trimmed mean 0.5%: +0.001346  1%: +0.001241  2.5%: +0.001007  5%: +0.000797
+largest five +2.582 +2.482 +1.941 +1.435 +1.347
+smallest five -1.852 -1.742 -1.391 -1.330 -1.322
