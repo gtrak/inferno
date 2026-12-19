@@ -1628,3 +1628,19 @@ ids, lane-gate.
   (0.05508–0.05564, margins 0.00004–0.00060), net ~278 MB — thin and the deepest build.
 - Quantiser scan: clipping α<1 monotonically worse; RN vs cover −0.15 %; per-row mean offset −2.5 % E
   (+2 MB); per-block affine −38.5 % E.
+
+## 14:50 (12-19) — "how does basalt manage the kld then?" — the hyper arithmetic: two-term fp16 hi+lo on EVERY layer
+
+- Basalt's DQ8 attribution (`docs/precision/qwen38-flash-next.md` via basalt-quality-attributions-2026-12-16.md):
+  every kernel-arithmetic row is ≤0.001 and inside CI (hc8 −0.0002 [−0.0014,+0.0011]; int8 acts −0.0004;
+  W4A8 +0.0002; int8 KV +0.0000) — their 0.05568 is its weight formats.
+- **What they actually do differently in the hyper block**: the up product is **two-term fp16 (hi+lo) MMA
+  with fp32 activations/sums** — while our shipped default is **one-term bf16 on layers 6–47** (two-term
+  only on 0–5). Our own measured ladder (T=66, code comment exec.zig:5074): all-one-term **0.05613**;
+  two-term 0..5 **0.05495** (shipped); 0..11 **0.05461**; T=512 quarter map: 12..23 +0.00001, 24..35
+  +0.00052, 36..47 +0.00030 → full two-term buys ~0.0008 more.
+- So hc8's +0.00161 was measured on top of our *one-term* default: basalt pairs hc8 with the two-term
+  arithmetic; our hc8 arms never had that precision back.
+- Cheap test dispatched (**W13-HC8TWO**, slot-20): hc8 full (`INFERNO_HYPER_HC8=both`) + two-term all
+  (`INFERNO_HYPER_SINGLE=0`) at T=66 100-chunk (predicted ~0.0553–0.0556, thin — needs the measured number),
+  plus the decode-burst price of two-term (the ms cost).
