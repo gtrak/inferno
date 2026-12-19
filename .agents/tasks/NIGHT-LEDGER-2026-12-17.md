@@ -1698,3 +1698,15 @@ ids, lane-gate.
   graded response; (a) then write the basalt-style noise-aware rule (paired same-session control,
   chunk-clustered SE + bootstrap CI; "lossless" iff CI includes 0) and re-adjudicate the existing
   arms (Q8S z 1.83 / B-RN z 1.72 / down z ~1.9 / full z 3.62 / up z ~3.16).
+
+## 17:40 (12-19) — W13-HC8TWO: hc8-both + two-term-everywhere = 0.05667 (outside 0.00099) — the two-term buy-back is refuted
+
+- T=66 100-chunk with `INFERNO_HYPER_HC8=both INFERNO_HYPER_SINGLE=0`: **KLD mean 0.05667**, top-1 92.07 %,
+  PPL 3.2854 (bar 0.05568 → 0.00099 outside; reference control 0.05482). hc8-both alone was 0.05643;
+  two-term everywhere alone anchored at 0.05475 → the combination is no better than hc8 alone (slightly
+  worse: +0.00024 vs hc8-both). **The "basalt's two-term arithmetic pays for hc8" hypothesis is refuted.**
+- Paired 3×3 bursts (16:43–17:31): default 1286.85–1287.50 ms/64 (20.11–20.12 ms/tok) · two-term all
+  1286.93–1289.34 (same, **two-term costs ~0 in decode**) · two-term+hc8 1229.77–1232.82
+  (**−0.876 ms/token vs default**).
+- W13-PLACEBO running: T=66 arm started 17:35 (4:48 in at 17:39) — the floor test decides whether the
+  T=66 +0.001 tax invalidates these point-estimate gates.
