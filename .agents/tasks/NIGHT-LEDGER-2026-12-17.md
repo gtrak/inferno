@@ -1291,3 +1291,18 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   the note.
 - **W12-TP4-INVEST** (slot-16, `f47b4df5`) running: pricing TP4+EP4 decode (design note
   `W12-TP4-INVEST-2026-12-18.md` drafted), investigation only.
+
+## 01:50 (12-19) — operator direction (final): beat basalt with **layer split, raw decode first**; speculation and any TP4 build parked until raw decode beats their raw decode (~62–65 t/s / 15.3–16.1 ms/token)
+
+- Target restated: basalt no-spec prose 65.2 / conv 64.7 / code 62.2 t/s (0.3.0 spec-on/off table);
+  ours 19.94 ms/token = 50.2 t/s → need ≈ −4 ms/token on the layer split.
+- Raw-decode budget (W10-BASE): 20.10 = 13.88 bytes at 474.3 GB/s + 3.40 ramp/drain (1,027
+  launches × 3.3 µs) + 2.82 inter-launch gaps (1,027 × 2.7 µs).
+- Priority order now: (1) the two byte arms' T=66 gates → flip defaults if ≤ 0.05568 (Q8S f16
+  scales −0.588 ms; down-only hc8 −0.36 ms, predicted 0.05521); (2) the gap/ramp census (2.82 ms
+  gaps: reconcile G1's 0.5–1.2 ms host-exposed vs W10-BASE 2.82; 3.40 ms ramp/drain per-shape) →
+  graphs / kernel shapes if it yields; (3) if < ~3 ms, per-layer precision (rule 35) on the Q8
+  dense (3.45 GB = 51 % of bytes). Parked: speculation (MTP/suffix/adaptive-k), TP4 build
+  (investigation note only), server features.
+- TP4-INVEST steered to stop waiting for the lock and finish its note with the recorded
+  all-reduce numbers (5.2–6.0 µs/layer batched → 247–292 µs/token).
