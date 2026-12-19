@@ -1806,3 +1806,20 @@ Goal stays basalt production 100+ t/s (measured 101.8 / 161–184 / 104–121). 
 - **W13-ROWCOST** (slot-20 `9ba2c558`): attribute the served marginal verify row 6.7–8.4 ms (vs 4.92
   recorded / 2.80 basalt) + draft wall into families (attention/indexer, MoE expert union, GDN,
   hyper, dense, head, copies, host gap), explain the discrepancy, name/attack the biggest term.
+
+## 23:45 (12-19) — W13-KDEPTH done (depth NOT the lever); fixed the FOREIGN_VARIABLES regression (874bb77)
+
+- **W13-KDEPTH** (lane/w13-kdepth 3338db8/8b6bc29/6d6a272): served k sweep — off 52.57/52.80/50.39;
+  k=1 61.30/60.94/58.07; k=2 64.23/**80.67**/55.61; k=3 69.10/67.66/**59.63**; k=4 58.18/57.86/51.25;
+  k=8 46.55/46.17/33.90; adaptive **71.38**/68.12/55.76 (A/B/structured).
+  **Depth is not the lever to 100**: best any config 80.67 (B k=2), A 71.38, struct 59.63. Chain
+  acceptance does not collapse (p2..p4 0.50–1.00) but aggregate acceptance falls and round wall grows
+  +7.7–8.6 ms/depth. AdaptiveDepth fit verdict: the 4.92 vs served 6.35–7.08 row gap is real but
+  recalibrating the fit makes the rule shallower & slower — no retune landed. B under-draft is the
+  per-request rolling-estimator warm-up (≤ +1.75 avg vs fixed k=2). Served marginal verify row
+  6.35/6.36/7.08 ms, all-in per depth 7.70/7.78/8.58.
+- Fixed the host-lib regression the stack merge exposed: **INFERNO_LAYER_GAPS** (kernel_family.zig)
+  was missing from config.rs FOREIGN_VARIABLES → config test failed (210 passed / 1 failed on trunk);
+  registered (70 entries), `cargo test --release -p inferno-host --lib config` now 15 passed (874bb77).
+- W13-ROWCOST (slot-20): its `mtp_measure` lock batch finished 23:33 (lock released); attribution
+  note/analysis in progress.
