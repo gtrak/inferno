@@ -1,0 +1,50 @@
+# W13-BUY B-RN gate summary (2026-12-19)
+# commit 205050e; binaries qualitygate 84706e64... perfbench ce9d5814...
+
+== T=66 100-chunk arm, INFERNO_Q8_SCALES_F16=1 (B-RN)
+PPL 3.2898 +/- 0.0432   base PPL 3.2733   ln(PPL/base) 0.00503
+KLD mean 0.05581  median 0.01213  p99 0.6574  max 12.1328
+same top-1 92.15%   mean |dlogp| of the base top-1 0.11332
+KLD median 0.01213  p99 0.6574  max 12.1328   (T 66, 100 chunks of 512 ids, 25500 scored rows)
+wall 2445 s (load 63 s; warm-up 0 forwards 0 s; scored 2363 s at 23.63 s/chunk, of which prefill 2321 s and KLD 5 s on 24 threads); 5312353 cold expert fetches
+BELOW THE BAR: KLD mean 0.05581 against basalt's 0.05568 (0.00013 outside), same top-1 92.15% against 92.26%, ln(PPL/base) 0.00503 against their 0.00491 (PPL 3.2898 over base 3.2733, 100 chunks at T 66)
+
+== paired vs recorded control (rows-ctl.tsv.gz, md5 d52fc75a...)
+rows 25500 chunks 100
+arm KLD mean 0.05581  ctl 0.05482
+delta mean +0.000991  median +1.37e-06
+SE rows 0.000504 (z +1.97)  SE chunks 0.000578 (z +1.72)
+trimmed 5% +0.000470  chunks worse 47/100
+bootstrap 95% CI [-0.000084, +0.002151]
+same top-1 arm 92.15% ctl 92.17%
+mean |dlogp| arm 0.11332 ctl 0.11146
+max arm 12.1328 ctl 8.0626
+VERDICT: arm 0.05581 vs bar 0.05568 -> inside by -0.00013; vs ctl delta +0.000991
+
+== paired 64-step decode bursts (6 samples + 1 warm-up each, same lock)
+control: decode: median 1291.030 ms, p10 1290.165 ms, p90 1297.397 ms over 6 samples
+arm:     decode: median 1255.310 ms, p10 1254.046 ms, p90 1258.233 ms over 6 samples
+delta:   -35.720 ms / 64 steps = -0.558 ms/token (-2.767%)
+65-id chain (identical in burst-control, burst-arm and recorded default):
+burst-control.log distinct 65-id chains: 1 | first: 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,24804
+burst-arm.log distinct 65-id chains: 1 | first: 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,24804
+
+== default-path digest x2 (16384)
+determinism: forward 56.324 s (16384 tokens), device top-1 279, ROW-DIGEST 0fbd2d6b82aea526
+determinism: forward 44.349 s (16384 tokens), device top-1 279, ROW-DIGEST 0fbd2d6b82aea526
+determinism: runs 0/1: 0 of 248320 logits values differ, max |d| 0.000000e0, first at None
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 591.85s
+
+== gemm-gemv suite (updated f16 test)
+  f16 scales 256x640: bf16 rows worst 0.852 of its bound
+  f16 scales 256x640: f32x worst 0.000 of its bound; 256/256 words closer to the f16-layout product
+  f16 scales 256x512: bf16 rows worst 0.763 of its bound
+  f16 scales 256x512: f32x worst 0.000 of its bound; 256/256 words closer to the f16-layout product
+
+== T=66 control leg (default, same lock)
+PPL 3.2894 +/- 0.0433   base PPL 3.2733   ln(PPL/base) 0.00491
+KLD mean 0.05482  median 0.01192  p99 0.6509  max 8.0626
+KLD median 0.01192  p99 0.6509  max 8.0626   (T 66, 100 chunks of 512 ids, 25500 scored rows)
+wall 2659 s (load 280 s; warm-up 0 forwards 0 s; scored 2360 s at 23.60 s/chunk, of which prefill 2316 s and KLD 5 s on 24 threads); 5311846 cold expert fetches
+AT OR ABOVE THE BAR: KLD mean 0.05482 against basalt's 0.05568 (0.00086 inside), same top-1 92.17% against 92.26%, ln(PPL/base) 0.00491 against their 0.00491 (PPL 3.2894 over base 3.2733, 100 chunks at T 66)
+control rows md5 d52fc75ac2ca297237716e7ad104bf9c == recorded rows-ctl.tsv.gz md5
