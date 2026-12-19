@@ -1687,3 +1687,14 @@ ids, lane-gate.
 - Consequence: the bar margin is 0.00086 < the floor → **no weight re-quantisation arm can pass the
   T=66 gate as it stands**; the earlier rejections (Q8S +0.00127, hc8 full/down/up) may be floor, not E.
   Needs a placebo/no-op re-quantisation arm to separate instrument artifact from real common cost.
+
+## 16:45 (12-19) — operator: "b then a" → W13-PLACEBO dispatched; W13-HC8TWO running
+
+- W13-HC8TWO's earlier waiter had expired (INFERNO_GPU_WAIT=3600 refused at 16:42:54); relaunched at
+  16:42:58 and acquired the free lock immediately — `INFERNO_HYPER_HC8=both INFERNO_HYPER_SINGLE=0`
+  T=66 + paired bursts running now.
+- **W13-PLACEBO** (slot-19 `8abeb03c`, deepseek-flash): (b) placebo test of the +0.001 T=66 tax —
+  a near-zero-E arm (one block scale ulp) and (if time) a 10–100× E arm, to separate floor from
+  graded response; (a) then write the basalt-style noise-aware rule (paired same-session control,
+  chunk-clustered SE + bootstrap CI; "lossless" iff CI includes 0) and re-adjudicate the existing
+  arms (Q8S z 1.83 / B-RN z 1.72 / down z ~1.9 / full z 3.62 / up z ~3.16).
