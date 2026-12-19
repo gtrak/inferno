@@ -1749,3 +1749,25 @@ Stack arithmetic from 19.94 (50.2 t/s): A1 −0.247 → 19.69; MOESEAM −0.574 
 lane/w13-route-4x (A1+OMEAS), lane/w13-moeseam (A+B), cherry-pick the B-RN dense fix from lane/w13-buy
 and flip `INFERNO_Q8_SCALES_F16` default ON, merge lane/w13-a2-4x (A2 default off); gate (digest ×2,
 ids, lane-gate) and measure 3-way paired bursts: trunk vs stack vs stack+A2.
+
+## 20:30 (12-19) — W13-STACK built + measured + merged to trunk (44ed3df): control 20.104 → stack 18.984 → +A2 18.563 ms/token
+
+(the W13-STACK subagent died repeatedly on opencode-go 502s; the orchestrator assembled + gated the
+stack directly.) Branch lane/w13-stack off 183ba9c: merge lane/w13-route-4x (A1 + OMEAS), merge
+lane/w13-moeseam (A+B), cherry-pick B-RN (205050e) + INFERNO_Q8_SCALES_F16 default ON + Rust verifier
+default (q8_scales_f16 absent = ON; without it the load fails ConvertedMismatch) + four dense tests
+updated for the f16 default, merge lane/w13-a2-4x (A2 default OFF).
+
+**Paired decode bursts** (interleaved, 64 steps × 6 samples + warm-up, context 4096):
+| run | median ms/64 | ms/token | t/s |
+|---|---:|---:|---:|
+| control (trunk 183ba9c) | 1286.649 | 20.104 | 49.7 |
+| **stack** (A1+MOESEAM+B-RN default) | **1214.993** | **18.984** | **52.7** |
+| **stack + A2** | **1188.013** | **18.563** | **53.9** |
+Δ vs control: stack **−1.120 ms/token**; stack+A2 **−1.541 ms/token** (A2 adds −0.42 on the stack —
+MOESEAM B overlaps it).
+Gates: digest ×2 **dc85c99fe0092e4d** (new, B-RN weights; 0 of 248,320 logits differ); 64-step ids:
+one 65-id chain across all 9 burst logs; zig build test-cpu exit 0; release build green.
+Against basalt raw: 18.56–18.98 vs served 16.78–17.03 (58.7–59.6) / expert tier 16.32–16.57 (60.4–60.9)
+→ remaining gap ~1.2–1.5 ms (stack) / ~0.8–1.1 ms (stack+A2). KLD: B-RN 0.05581 (parity within CI);
+A1/MOESEAM/A2 bit-identical.
