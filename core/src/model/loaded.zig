@@ -5919,6 +5919,21 @@ pub const Model = struct {
         /// `exec.Model` does the arithmetic. The stage-L measurement run sets
         /// it, and every oracle field below is empty otherwise.
         measure: bool,
+        /// **The device route directory** (W13-DS mechanism (a)): the three
+        /// device tables the resolver kernel reads and the status record it
+        /// writes, with the tier's two device regions as constants. `null` when
+        /// this tier cannot serve the device route path (a stream, the prefetch
+        /// ring), which is what `exec.Model.deviceRouteEligible` reads.
+        ///
+        /// The tables live here because residency is the tier's: `init` fills
+        /// the directory from the tier as it stands and `prepare` rewrites an
+        /// entry for every move it plans, so the device reads the residency the
+        /// host just decided instead of a second copy of it.
+        route: ?exec.Model.RouteProvider = null,
+        /// The directory's host shadow: the same `[layers * owners]` words the
+        /// device holds, kept because a move changes one entry and a device row
+        /// is written whole. Owned beside `route` and empty when it is null.
+        route_host: []u32 = &.{},
         /// The routing profile (`INFERNO_ROUTE_PROFILE`), when the operator
         /// asked for one: every (layer, expert) this rank routed, counted at
         /// the one site that sees a batch before it is fetched. Null is the
@@ -6112,8 +6127,153 @@ pub const Model = struct {
                 assert(ring_depth == 0);
                 assert(!provider.stream);
             }
+            // **The device route directory** (W13-DS §5.2). Four page-scale
+            // side allocations beside the arena, sized from this tier's own
+            // layer range and expert width so a layout that over-indexes
+            // cannot be built:
+            //
+            //   dir      u32 [layers * owners]     slot number, or `no_slot`
+            //   scale2   f32 [layers * owners * 2] gate/up and down `scale_2`
+            //   extents  u64 [layers * 12]         the layer's twelve extents
+            //   status   u32 [1 + top_k]           the resolver's miss flag
+            //                                      then its resolved slots
+            //
+            // A tier that cannot answer a directory - a stream, whose slots
+            // are arithmetic and whose walk copies every slab, and the prefetch
+            // ring, which issues copies the resolver's launch does not wait for
+            // - publishes none, and `exec.Model.deviceRouteEligible` then reads
+            // the eager path.
+            if (!provider.stream and ring_depth == 0) {
+                assert(model.slab_index != null);
+                provider.route = try provider.openRouteDirectory(tier, owners);
+            } else {
+                assert(provider.route == null);
+            }
             assert(provider.pool_slots > 0);
             return provider;
+        }
+
+        /// Allocates the device route directory and fills it from the tier and
+        /// the slab index as they stand: residency from `residentSlot`, the
+        /// scales and extents from the index, which is immutable.
+        ///
+        /// One walk of the tier's own address space per process (7,168 entries
+        /// at a layer split), once, at open. The three fills are three copies
+        /// under three barriers: this is the open path, not the token path.
+        fn openRouteDirectory(
+            provider: *TierProvider,
+            tier: *const multi.ExpertTier,
+            owners: u32,
+        ) !exec.Model.RouteProvider {
+            const layers: u32 = provider.layers;
+            assert(layers > 0 and owners > 0);
+            const config = provider.oracle_config;
+            const top_k: u32 = config.num_experts_per_tok;
+            assert(top_k > 0);
+            const entries: u64 = @as(u64, layers) * owners;
+            const extents_per_layer: u32 = shard.slab_record_max;
+            var route = exec.Model.RouteProvider{
+                .dir = try cuda_context.DeviceBuffer.allocate(
+                    std.mem.alignForward(u64, entries * 4, placement.page_bytes),
+                ),
+                .scale2 = undefined,
+                .extents = undefined,
+                .status = undefined,
+                .hot_base = tier.hot.pointer,
+                .pool_base = tier.pool.pointer,
+                .slot_stride = tier.geometry.slab_stride_bytes,
+                .hot_slots = tier.hot_slot_count,
+                .first_layer = provider.first_layer,
+                .layers = layers,
+                .owners = owners,
+                .resolved = resolved,
+            };
+            errdefer route.dir.free();
+            route.scale2 = try cuda_context.DeviceBuffer.allocate(
+                std.mem.alignForward(u64, entries * 8, placement.page_bytes),
+            );
+            errdefer route.scale2.free();
+            route.extents = try cuda_context.DeviceBuffer.allocate(
+                std.mem.alignForward(
+                    u64,
+                    @as(u64, layers) * extents_per_layer * 8,
+                    placement.page_bytes,
+                ),
+            );
+            errdefer route.extents.free();
+            route.status = try cuda_context.DeviceBuffer.allocate(
+                placement.page_bytes,
+            );
+            errdefer route.status.free();
+            assert((@as(u64, top_k) + 1) * 4 <= route.status.bytes);
+            assert(route.dir.bytes >= entries * 4);
+            assert(route.scale2.bytes >= entries * 8);
+            assert(route.extents.bytes >=
+                @as(u64, layers) * extents_per_layer * 8);
+            // The two regions `deviceSlot` reads are two allocations; a slot
+            // number is only an address beside both of them and the stride.
+            assert(route.slot_stride == tier.geometry.slab_stride_bytes);
+            assert(route.hot_slots == tier.hot_slot_count);
+            assert(route.hot_slots == 0 or route.hot_base != 0);
+
+            const allocator = std.heap.page_allocator;
+            const dir = try allocator.alloc(u32, @intCast(entries));
+            errdefer allocator.free(dir);
+            provider.route_host = dir;
+            const scale2 = try allocator.alloc(f32, @intCast(entries * 2));
+            defer allocator.free(scale2);
+            const extent_rows = try allocator.alloc(
+                u64,
+                @as(usize, layers) * extents_per_layer,
+            );
+            defer allocator.free(extent_rows);
+            const index = provider.model.slab_index orelse
+                return BindError.MissingTensor;
+            assert(index.layers == layers);
+            assert(index.owners == owners);
+            assert(index.first_layer == provider.first_layer);
+            for (0..layers) |layer_index| {
+                const layer: u32 = @intCast(layer_index);
+                // **One extent row a layer.** Every expert of a layer has the
+                // same in-image layout (`shard.requireSameLayout` refuses a
+                // manifest that disagrees), and the claim is re-checked here
+                // for every expert rather than trusted: this table is what the
+                // resolver's pointer arithmetic reads.
+                const first = index.meta(layer, 0);
+                for (first.extents, 0..) |extent, at| {
+                    extent_rows[layer_index * extents_per_layer + at] =
+                        extent.offset;
+                }
+                for (0..owners) |expert_index| {
+                    const expert: u32 = @intCast(expert_index);
+                    const at = layer_index * owners + expert_index;
+                    const meta = index.meta(layer, expert);
+                    for (meta.extents, 0..) |extent, k| {
+                        assert(extent.offset ==
+                            extent_rows[layer_index * extents_per_layer + k]);
+                    }
+                    assert(meta.scales[0] == meta.scales[1]);
+                    scale2[at * 2] = meta.scales[0];
+                    scale2[at * 2 + 1] = meta.scales[2];
+                    const address =
+                        multi.SlabAddress.layerMajor(layer, expert, owners);
+                    assert(address.index() == at);
+                    dir[at] = tier.residentSlot(address) orelse multi.no_slot;
+                }
+            }
+            const state = &provider.model.exec_model.state;
+            try state.uploadRawAt(&route.dir, std.mem.sliceAsBytes(dir), .other);
+            try state.uploadRawAt(&route.scale2, std.mem.sliceAsBytes(scale2), .other);
+            try state.uploadRawAt(
+                &route.extents,
+                std.mem.sliceAsBytes(extent_rows),
+                .other,
+            );
+            // The directory's residency bit is the slot number: `multi.no_slot`
+            // and `moe.route_no_slot` are one value, and the kernel's constant
+            // is that one.
+            assert(multi.no_slot == @import("../kernels/moe.zig").route_no_slot);
+            return route;
         }
 
         /// Allocates the oracle accounting beside the same fetch path: the
@@ -6270,6 +6430,18 @@ pub const Model = struct {
                 assert(provider.ring_lane.len == 0);
             }
             provider.image.free();
+            if (provider.route) |*route| {
+                assert(provider.route_host.len > 0);
+                allocator.free(provider.route_host);
+                provider.route_host = &.{};
+                route.dir.free();
+                route.scale2.free();
+                route.extents.free();
+                route.status.free();
+                provider.route = null;
+            } else {
+                assert(provider.route_host.len == 0);
+            }
             if (provider.profile) |*profile| {
                 profile.deinit(allocator);
                 provider.profile = null;
@@ -6324,6 +6496,7 @@ pub const Model = struct {
                 .noteReads = noteReads,
                 .fetch = refuseStagedFetch,
                 .slab = slab,
+                .route = provider.route,
                 .observe = refuseStagedObserve,
             };
         }
@@ -6343,6 +6516,9 @@ pub const Model = struct {
                 .noteReads = noteReads,
                 .fetch = fetch,
                 .slab = refuseSlab,
+                // A staged provider dequantises on the host: it has no packed
+                // slab to resolve a route against.
+                .route = null,
                 .observe = observe,
             };
         }
@@ -6666,6 +6842,13 @@ pub const Model = struct {
                     &self.model.exec_model.ple.stream,
                     layer,
                 );
+                // **The directory follows the move.** The resolver reads these
+                // entries on the device, so an entry naming a slot the tier has
+                // since evicted is a wrong answer and not a slow one. The tier's
+                // own state is the authority for what is written
+                // (`residentSlot` after the move): the two cannot disagree about
+                // which slot a slab landed in.
+                try self.writeRouteMoves(moves[0..planned]);
                 for (moves[0..planned], 0..) |move, index| {
                     self.pending[index] = .{
                         .address = move.fetch_slab,
@@ -7043,6 +7226,145 @@ pub const Model = struct {
                     try self.tier.noteSlotRead(slot, stream);
                 } else {
                     assert(!self.stream and slot < self.tier.hot_slot_count);
+                }
+            }
+        }
+
+        /// Rewrites the device route directory for one batch's planned moves:
+        /// the slab each move fetches, and - when it displaced one - the slab
+        /// it evicted.
+        ///
+        /// **One copy and one barrier per changed layer**, not per entry: the
+        /// host keeps the directory's shadow (`route_host`), a move changes one
+        /// word of it, and the row of every layer it touched goes up whole
+        /// (`owners * 4` bytes, 2 KiB under a layer split). The steady state
+        /// plans no move and writes nothing at all; a chunk pays this beside the
+        /// two per-layer uploads it already issues (`moe_route`,
+        /// `moe_grouped_schedule`), which is why it is a row and not an entry -
+        /// a barrier per planned slab would be ten a layer.
+        fn writeRouteMoves(self: *TierProvider, moves: []const multi.Move) !void {
+            const route = &(self.route orelse return);
+            assert(moves.len > 0);
+            const owners = route.owners;
+            assert(owners > 0);
+            assert(route.layers <= 64);
+            assert(self.route_host.len == @as(usize, route.layers) * owners);
+            var touched: u64 = 0;
+            for (moves) |move| {
+                const fetched = move.fetch_slab;
+                assert(fetched != multi.SlabAddress.none);
+                const slot = self.tier.residentSlot(fetched) orelse
+                    return error.ExpertNotResident;
+                touched |= self.setRouteEntry(route, fetched, slot);
+                if (move.displaced_slab != multi.SlabAddress.none) {
+                    // An evicted slab holds no slot, and its entry has to say
+                    // so: a directory that still named the slot would have the
+                    // next layer's resolver read the bytes the fetch just
+                    // dropped there.
+                    const evicted = self.tier.residentSlot(
+                        move.displaced_slab,
+                    ) orelse multi.no_slot;
+                    touched |= self.setRouteEntry(route, move.displaced_slab, evicted);
+                } else {
+                    assert(move.displaced_slab == multi.SlabAddress.none);
+                }
+            }
+            const state = &self.model.exec_model.state;
+            for (0..route.layers) |layer_index| {
+                const bit: u64 = @as(u64, 1) << @intCast(layer_index);
+                if (touched & bit == 0) continue;
+                const row = state_module.view(
+                    &route.dir,
+                    @as(u64, layer_index) * owners * 4,
+                    @as(u64, owners) * 4,
+                );
+                try state.uploadRawAt(
+                    &row,
+                    std.mem.sliceAsBytes(
+                        self.route_host[layer_index * owners ..][0..owners],
+                    ),
+                    .other,
+                );
+            }
+        }
+
+        /// One directory entry in the host shadow: the slot `address` is
+        /// resident in, or `multi.no_slot` when the tier does not hold it.
+        /// Returns the bit of the local layer it changed, which is the row the
+        /// caller has to upload.
+        fn setRouteEntry(
+            self: *TierProvider,
+            route: *const exec.Model.RouteProvider,
+            address: multi.SlabAddress,
+            slot: u32,
+        ) u64 {
+            assert(address != multi.SlabAddress.none);
+            assert(route.owners > 0);
+            const local_layer = address.layerOf(route.owners);
+            const expert = address.expertOf(route.owners);
+            assert(local_layer < route.layers);
+            assert(local_layer < 64);
+            assert(expert < route.owners);
+            const entry: usize = @as(usize, local_layer) * route.owners + expert;
+            assert(entry < self.route_host.len);
+            self.route_host[entry] = slot;
+            return @as(u64, 1) << @intCast(local_layer);
+        }
+
+        /// **The device route path's booking**: one layer whose route the
+        /// resolver wrote, from the slot numbers it returned.
+        ///
+        /// `prepare` is what keeps these counters on the eager path, and the
+        /// device path never calls it - a route with every expert resident
+        /// plans no move, so there is no batch to prepare. What `prepare` still
+        /// owns is the accounting: the route mass the eviction policy reads
+        /// (`mass`), the per-layer route bitset, the hot/cold split the tier
+        /// line prints, the route profile. Each is a function of the
+        /// (layer, expert) pair, and a resident slot names exactly one such
+        /// pair (`swap.slab_of_device_slot` is that bijection), so the booking
+        /// derives the address from the slot and counts what `prepare` counts.
+        ///
+        /// The read markers are `noteReads`', at the same point in the layer:
+        /// after the products that read the slot are queued on the compute
+        /// stream and before the next `prepare` can plan an eviction.
+        fn resolved(
+            user: *anyopaque,
+            layer: u32,
+            slots: []const u32,
+        ) anyerror!void {
+            const self: *TierProvider = @ptrCast(@alignCast(user));
+            assert(slots.len > 0);
+            assert(slots.len <= self.batch_slots);
+            assert(layer < placement.layer_count);
+            const route = self.route orelse
+                return error.ProviderPurposeMismatch;
+            assert(layer >= route.first_layer and
+                layer < route.first_layer + route.layers);
+            assert(route.owners == self.owners);
+            assert(route.hot_slots == self.tier.hot_slot_count);
+            const local_layer = layer - route.first_layer;
+            const stream = &self.model.exec_model.ple.stream;
+            for (slots) |slot| {
+                assert(slot != multi.no_slot);
+                assert(slot < self.tier.device_slot_count);
+                // The slot the resolver read the directory for is the slot the
+                // tier holds; a disagreement would mean the directory and the
+                // swap set were stale relative to each other.
+                const address = self.tier.swap.slab_of_device_slot[slot];
+                assert(address != multi.SlabAddress.none);
+                assert(address.layerOf(self.owners) == local_layer);
+                const expert = self.first_expert +
+                    address.expertOf(self.owners);
+                assert(address.index() < self.mass.len);
+                self.mass[address.index()] += 1;
+                if (self.profile) |*profile| profile.record(layer, expert);
+                self.recordRouted(layer, expert);
+                if (slot >= self.tier.hot_slot_count) {
+                    self.cold_selected += 1;
+                    try self.tier.noteSlotRead(slot, stream);
+                } else {
+                    assert(slot < self.tier.hot_slot_count);
+                    self.hot_selected += 1;
                 }
             }
         }
@@ -8005,17 +8327,31 @@ pub const Model = struct {
         // The host's post-readback work on a single-token step
         // (`INFERNO_HOST_GAP`): a no-op unless the variable asked for it.
         self.exec_model.printHostGap(tokens);
+        // The MoE block's boundary-only device span (`INFERNO_MOE_SPAN`): a
+        // no-op unless the variable asked for it.
+        self.exec_model.printMoeSpan(tokens);
         // The per-layer cost table (`INFERNO_LAYER_COST`): the rows, then the
         // footer that closes the forward's wall against them.
         if (self.exec_model.cost.enabled) {
             const hop_ns = (self.exec_model.timings.handoff_ns - handoff_before) +
                 (self.exec_model.timings.hop_wait_ns - hop_wait_before);
-            self.printLayerCostRows(
-                &self.exec_model.cost,
-                if (self.tier) |*tier| tier else null,
-                if (self.forward_provider) |*provider| provider else null,
-                tokens,
-            );
+            // **The family arm prints its rows on the one recorded forward
+            // only.** `INFERNO_LAYER_FAMILY` brackets one forward of the burst
+            // and attributes its rows; printing the per-layer rows of the other
+            // forwards is a 48-line-per-rank-per-forward storm (W13-GAP §5.4:
+            // +4.9 ms/token on the burst median, 7.8 MB a log). The
+            // per-layer arm alone (`INFERNO_LAYER_COST=1`, family off) is
+            // unchanged and still prints every forward's rows.
+            if (!self.exec_model.cost_family.enabled or
+                self.exec_model.cost_family.attributable())
+            {
+                self.printLayerCostRows(
+                    &self.exec_model.cost,
+                    if (self.tier) |*tier| tier else null,
+                    if (self.forward_provider) |*provider| provider else null,
+                    tokens,
+                );
+            }
             self.printLayerCostTotal(
                 &self.exec_model.cost,
                 tokens,

@@ -2169,6 +2169,9 @@ test "the row-batched decode prologue is bit-identical to one launch a row" {
         v_head,
         q_scale,
         eps,
+        // No per-row conv-ring restore point on this path: the shadow is the
+        // verify's own, and an inactive one is the shipped behaviour.
+        .{},
     );
 
     const kinds = [_]struct {

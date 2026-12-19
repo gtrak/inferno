@@ -1185,6 +1185,10 @@ pub const Kernels = struct {
     shared_gemm_split: kernel.Function,
     router_topk: kernel.Function,
     router_row_topk: kernel.Function,
+    /// `moe_route_resolve`: one layer's selected experts resolved to the
+    /// grouped decode GEMV's records and a residency flag. See
+    /// `launchRouteResolve`.
+    route_resolve: kernel.Function,
     permute: kernel.Function,
     build_tiles: kernel.Function,
     quantize_gathered: kernel.Function,
@@ -1223,6 +1227,7 @@ pub const Kernels = struct {
             .shared_gemm_split = try module.function("moe_shared_gemm_bf16_split"),
             .router_topk = try module.function("moe_router_topk"),
             .router_row_topk = try module.function("moe_router_row_topk"),
+            .route_resolve = try module.function("moe_route_resolve"),
             .permute = try module.function("moe_permute"),
             .build_tiles = try module.function("moe_build_tiles"),
             .quantize_gathered = try module.function("moe_quantize_gathered"),
@@ -1568,6 +1573,165 @@ pub fn launchRouterRowTopk(
     try kernels.router_row_topk.launch(
         grid,
         .{ dense_row_staged_threads, 1, 1 },
+        0,
+        stream.handle,
+        &arguments,
+    );
+}
+
+/// Everything `moe_route_resolve` reads and writes for one decode layer.
+///
+/// The five tables and the three pointers are the caller's; the tier's two
+/// device regions (`hot_base`, `pool_base`, `slot_stride`, `hot_slots`) are
+/// what turns a slot number into an address, exactly as
+/// `multi.ExpertTier.deviceSlot` does on the host.
+pub const RouteResolve = struct {
+    /// u32 `[top_k]`: the selected expert ids, written by the router's top-k.
+    indices: *const cuda_context.DeviceBuffer,
+    /// u32 `[layers * owners]`: the tier's residency directory, `no_slot` where
+    /// this rank holds nothing. `no_slot` is `route_no_slot`.
+    dir: *const cuda_context.DeviceBuffer,
+    /// f32 `[layers * owners * 2]`: gate/up and down `weight_scale_2`.
+    scale2: *const cuda_context.DeviceBuffer,
+    /// u64 `[layers * route_extents]`: the twelve intra-slab extents of the
+    /// layer's layout.
+    extents: *const cuda_context.DeviceBuffer,
+    hot_base: u64,
+    pool_base: u64,
+    slot_stride: u64,
+    hot_slots: u32,
+    /// The layer's offset inside the tier's own layer range.
+    local_layer: u32,
+    /// Experts per layer the directory is addressed by.
+    owners: u32,
+    /// f32 `[hidden]`: the layer's activation row (`stream_in` at one token).
+    x: *const cuda_context.DeviceBuffer,
+    /// f32 `[top_k, intermediate]`: the fused gate/up product.
+    act: *const cuda_context.DeviceBuffer,
+    /// f32 `[rows, hidden]`: the down product, at `dst_row`.
+    expert_out: *const cuda_context.DeviceBuffer,
+    /// `[top_k]` `F32GroupPair` records: the fused gate/up table.
+    pairs: *const cuda_context.DeviceBuffer,
+    /// `[top_k]` `F32Group` records: the down table.
+    groups: *const cuda_context.DeviceBuffer,
+    /// u32 `[1 + top_k]`: `miss_flag` then the resolved slot per router slot.
+    status: *const cuda_context.DeviceBuffer,
+    hidden: u32,
+    intermediate: u32,
+    top_k: u32,
+    /// `.expert` (`true`) addresses the down product by expert id, `.slot`
+    /// (`false`) by router slot: `CombineLayout`'s own choice, which the
+    /// caller reads off the state rather than deciding here.
+    expert_layout: bool,
+};
+
+/// Threads `moe_route_resolve` may run: one block, one thread per selected
+/// expert, which is the router's own top-k bound.
+pub const route_resolve_max_topk: u32 = router_row_topk_max;
+
+/// Records a slot the directory holds nothing for: the same value
+/// `multi.no_slot` holds, which is the residency bit the resolver tests.
+pub const route_no_slot: u32 = 0xFFFF_FFFF;
+
+/// Twelve extents one layer's slab image carries: `weights/shard.zig`'s
+/// `slab_record_max` (`SlabMeta.extents.len`). The resolver reads six of them -
+/// gate, up and down, each its packed weights and its block scales - and the
+/// table is one row a layer because every expert of a layer has the same
+/// in-image layout (`shard.requireSameLayout`).
+pub const route_extents: u32 = 12;
+
+/// Launches `moe_route_resolve`: one block of `top_k` threads that resolves
+/// one decode layer's route to the grouped decode GEMV's two tables and a
+/// residency flag.
+///
+/// **What it replaces.** The eager path reads the 40-byte route back to the
+/// host, sorts it there (`planRoutedPairs`), walks the tier's metadata ten
+/// times (`provider.slab`), builds these same records in pinned host memory
+/// and copies both tables to the device. The resolver writes the records the
+/// grouped GEMV would have been handed, so the host neither builds a table nor
+/// copies one: what it reads back is a 4-byte residency flag (beside the
+/// `top_k` slot numbers the accounting and the read markers need).
+///
+/// **Not the router.** The ids are an input (`indices`), so the router, its
+/// top-k and the expert set are unchanged; this is a table build, not a second
+/// routing.
+pub fn launchRouteResolve(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    args: RouteResolve,
+) KernelError!void {
+    assert(args.top_k > 0 and args.top_k <= route_resolve_max_topk);
+    assert(args.owners > 0);
+    assert(args.hidden > 0 and args.intermediate > 0);
+    assert(args.slot_stride > 0);
+    assert(args.indices.bytes >= @as(u64, args.top_k) * 4);
+    assert(args.dir.bytes >=
+        @as(u64, args.local_layer + 1) * args.owners * 4);
+    assert(args.scale2.bytes >=
+        @as(u64, args.local_layer + 1) * args.owners * 2 * 4);
+    assert(args.extents.bytes >=
+        @as(u64, args.local_layer + 1) * route_extents * 8);
+    assert(args.x.bytes >= @as(u64, args.hidden) * 4);
+    assert(args.act.bytes >=
+        @as(u64, args.top_k) * args.intermediate * 4);
+    const combine_rows: u64 = if (args.expert_layout)
+        args.owners
+    else
+        args.top_k;
+    assert(args.expert_out.bytes >= combine_rows * args.hidden * 4);
+    assert(args.pairs.bytes >= @as(u64, args.top_k) * gemv.f32_group_pair_bytes);
+    assert(args.pairs.pointer % @alignOf(gemv.F32GroupPair) == 0);
+    assert(args.groups.bytes >= @as(u64, args.top_k) * gemv.f32_group_bytes);
+    assert(args.groups.pointer % @alignOf(gemv.F32Group) == 0);
+    assert(args.status.bytes >= (@as(u64, args.top_k) + 1) * 4);
+    assert(@intFromPtr(stream.handle) != 0);
+
+    var indices = args.indices.pointer;
+    var dir = args.dir.pointer;
+    var scale2 = args.scale2.pointer;
+    var extents = args.extents.pointer;
+    var hot_base = args.hot_base;
+    var pool_base = args.pool_base;
+    var slot_stride = args.slot_stride;
+    var hot_slots: c_int = @intCast(args.hot_slots);
+    var local_layer: c_int = @intCast(args.local_layer);
+    var owners: c_int = @intCast(args.owners);
+    var x = args.x.pointer;
+    var act = args.act.pointer;
+    var expert_out = args.expert_out.pointer;
+    var pairs = args.pairs.pointer;
+    var groups = args.groups.pointer;
+    var status = args.status.pointer;
+    var hidden: c_int = @intCast(args.hidden);
+    var intermediate: c_int = @intCast(args.intermediate);
+    var top_k: c_int = @intCast(args.top_k);
+    var expert_layout: c_int = if (args.expert_layout) 1 else 0;
+    var arguments = [_]?*anyopaque{
+        &indices,
+        &dir,
+        &scale2,
+        &extents,
+        &hot_base,
+        &pool_base,
+        &slot_stride,
+        &hot_slots,
+        &local_layer,
+        &owners,
+        &x,
+        &act,
+        &expert_out,
+        &pairs,
+        &groups,
+        &status,
+        &hidden,
+        &intermediate,
+        &top_k,
+        &expert_layout,
+    };
+    assert(arguments.len == 20);
+    try kernels.route_resolve.launch(
+        .{ 1, 1, 1 },
+        .{ args.top_k, 1, 1 },
         0,
         stream.handle,
         &arguments,
@@ -9460,4 +9624,519 @@ test "the second activation term buys back what the first rounding loses" {
     // scale, or in the wrong tile.
     try std.testing.expect(input_two.relative * 4.0 < input_one.relative);
     try std.testing.expect(down_two.relative * 4.0 < down_one.relative);
+}
+
+// ---------------------------------------------------------------------------
+// The device route resolver (W13-DS mechanism (a)): `moe_route_resolve`.
+//
+// The kernel writes the two tables `exec.routedExpertSlabGrouped` builds on the
+// host, from the same extents, the same per-tensor scales and the same
+// addresses, and a residency flag the host reads instead of the ids. What is
+// checked here is the contract that makes it a drop-in for the eager table: the
+// records are the host's words, a missing expert is a flag and not a fault, and
+// the flag belongs to the launch that wrote it.
+// ---------------------------------------------------------------------------
+
+/// A weight's per-tensor scale, the order the checkpoint ships it at.
+const route_scale_base: f32 = 1.0 / (6.0 * 448.0);
+
+/// The checkpoint's NVFP4 expert-slab image, as the twelve byte extents one
+/// layer carries (gate, up, down; each weight, block scales, `weight_scale_2`
+/// and `input_scale` - `shard.SlabRecord`'s walk order). At the real decode
+/// shape that is 819,200 + 102,400 B per 640x2560 matrix, 2,764,824 B a slab:
+/// the 2.76 MB the tier note quotes.
+const RouteLayout = struct {
+    offsets: [route_extents]u64,
+    bytes: u64,
+};
+
+fn routeLayout(hidden: u32, intermediate: u32) RouteLayout {
+    assert(hidden > 0 and intermediate > 0);
+    const alignment: u64 = 16;
+    const shapes = [_][2]u32{
+        .{ intermediate, hidden }, // gate
+        .{ intermediate, hidden }, // up
+        .{ hidden, intermediate }, // down
+    };
+    var offsets: [route_extents]u64 = @splat(0);
+    var cursor: u64 = 0;
+    for (shapes, 0..) |shape, matrix| {
+        const rows: u64 = shape[0];
+        const cols: u64 = shape[1];
+        const at: usize = matrix * 4;
+        assert(at + 3 < route_extents);
+        offsets[at] = cursor;
+        cursor += rows * cols / 2;
+        offsets[at + 1] = cursor;
+        cursor += rows * (cols / 16);
+        offsets[at + 2] = cursor;
+        cursor += 4;
+        offsets[at + 3] = cursor;
+        cursor += 4;
+        cursor = std.mem.alignForward(u64, cursor, alignment);
+    }
+    return .{ .offsets = offsets, .bytes = cursor };
+}
+
+/// The experts of each layer this fixture keeps resident, ascending, so the
+/// router's order and the host's `plan.experts` order are the same list and the
+/// two tables can be compared row for row.
+const route_resident = [_]u32{ 3, 12, 40, 77, 100, 200, 300, 400, 500, 511 };
+
+/// One synthetic rank's route directory over the real decode shape: two layers
+/// of 512 experts, a hot region of two slots and a pool of eight, ten resident
+/// experts a layer and a directory entry for every (layer, expert).
+const RouteFixture = struct {
+    hidden: u32 = 2560,
+    intermediate: u32 = 640,
+    top_k: u32 = 10,
+    owners: u32 = 512,
+    layers: u32 = 2,
+    hot_slots: u32 = 2,
+    pool_slots: u32 = 8,
+    layout: RouteLayout = undefined,
+    stride: u64 = 0,
+    /// The tier's two device regions, one allocation each, addressed exactly as
+    /// `multi.ExpertTier.deviceSlot` addresses them.
+    hot: cuda_context.DeviceBuffer = undefined,
+    pool: cuda_context.DeviceBuffer = undefined,
+    dir: cuda_context.DeviceBuffer = undefined,
+    scale2: cuda_context.DeviceBuffer = undefined,
+    extents: cuda_context.DeviceBuffer = undefined,
+    status: cuda_context.DeviceBuffer = undefined,
+    indices: cuda_context.DeviceBuffer = undefined,
+    x: cuda_context.DeviceBuffer = undefined,
+    act: cuda_context.DeviceBuffer = undefined,
+    expert_out: cuda_context.DeviceBuffer = undefined,
+    pairs: cuda_context.DeviceBuffer = undefined,
+    groups: cuda_context.DeviceBuffer = undefined,
+    /// The directory and the scales as the host wrote them, so the expected
+    /// table is built from the same numbers the device was given.
+    dir_host: []u32 = &.{},
+    scale2_host: []f32 = &.{},
+
+    fn init(stream: *const cuda_context.Stream) !RouteFixture {
+        var fixture = RouteFixture{ .layout = routeLayout(2560, 640) };
+        fixture.stride = std.mem.alignForward(u64, fixture.layout.bytes, 16);
+        const allocator = std.testing.allocator;
+        const entries: usize = @as(usize, fixture.layers) * fixture.owners;
+        fixture.dir_host = try allocator.alloc(u32, entries);
+        errdefer allocator.free(fixture.dir_host);
+        @memset(fixture.dir_host, route_no_slot);
+        fixture.scale2_host = try allocator.alloc(f32, entries * 2);
+        errdefer allocator.free(fixture.scale2_host);
+        @memset(fixture.scale2_host, route_scale_base);
+        for (0..fixture.layers) |layer_index| {
+            const layer: u32 = @intCast(layer_index);
+            for (route_resident, 0..) |expert, index| {
+                // Layer 0 fills the hot region first and layer 1 the pool, so
+                // both of the kernel's two address forms are exercised.
+                const slot: u32 = @intCast(index);
+                const at: usize = @as(usize, layer) * fixture.owners + expert;
+                fixture.dir_host[at] = slot;
+                // One scale per (layer, expert), distinct, so a record that
+                // read another expert's scale is caught by the bytes.
+                const rank: f32 = @floatFromInt(at % 97);
+                fixture.scale2_host[at * 2] = route_scale_base * (1.0 + 0.25 * rank);
+                fixture.scale2_host[at * 2 + 1] =
+                    route_scale_base * (2.0 + 0.5 * rank);
+            }
+        }
+        const extent_rows = try allocator.alloc(u64, entries / fixture.owners * route_extents);
+        defer allocator.free(extent_rows);
+        for (0..fixture.layers) |layer_index| {
+            for (fixture.layout.offsets, 0..) |offset, at| {
+                extent_rows[layer_index * route_extents + at] = offset;
+            }
+        }
+
+        fixture.hot = try allocate(@as(u64, fixture.hot_slots) * fixture.stride);
+        errdefer fixture.hot.free();
+        fixture.pool = try allocate(@as(u64, fixture.pool_slots) * fixture.stride);
+        errdefer fixture.pool.free();
+        fixture.dir = try allocate(@as(u64, entries) * 4);
+        errdefer fixture.dir.free();
+        fixture.scale2 = try allocate(@as(u64, entries) * 8);
+        errdefer fixture.scale2.free();
+        fixture.extents = try allocate(
+            @as(u64, fixture.layers) * route_extents * 8,
+        );
+        errdefer fixture.extents.free();
+        fixture.status = try allocate(64);
+        errdefer fixture.status.free();
+        fixture.indices = try allocate(@as(u64, fixture.top_k) * 4);
+        errdefer fixture.indices.free();
+        fixture.x = try allocate(@as(u64, fixture.hidden) * 4);
+        errdefer fixture.x.free();
+        fixture.act = try allocate(
+            @as(u64, fixture.top_k) * fixture.intermediate * 4,
+        );
+        errdefer fixture.act.free();
+        fixture.expert_out = try allocate(
+            @as(u64, fixture.owners) * fixture.hidden * 4,
+        );
+        errdefer fixture.expert_out.free();
+        fixture.pairs = try allocate(
+            @as(u64, fixture.top_k) * gemv.f32_group_pair_bytes,
+        );
+        errdefer fixture.pairs.free();
+        fixture.groups = try allocate(
+            @as(u64, fixture.top_k) * gemv.f32_group_bytes,
+        );
+        errdefer fixture.groups.free();
+        try uploadAt(stream, &fixture.dir, 0, std.mem.sliceAsBytes(fixture.dir_host));
+        try uploadAt(
+            stream,
+            &fixture.scale2,
+            0,
+            std.mem.sliceAsBytes(fixture.scale2_host),
+        );
+        try uploadAt(stream, &fixture.extents, 0, std.mem.sliceAsBytes(extent_rows));
+        return fixture;
+    }
+
+    fn deinit(self: *RouteFixture) void {
+        std.testing.allocator.free(self.dir_host);
+        std.testing.allocator.free(self.scale2_host);
+        self.hot.free();
+        self.pool.free();
+        self.dir.free();
+        self.scale2.free();
+        self.extents.free();
+        self.status.free();
+        self.indices.free();
+        self.x.free();
+        self.act.free();
+        self.expert_out.free();
+        self.pairs.free();
+        self.groups.free();
+    }
+
+    /// The address of one slot's slab image: the hot region for a slot below
+    /// `hot_slots`, the fetch pool above it.
+    fn slotBase(self: *const RouteFixture, slot: u32) u64 {
+        assert(slot < self.hot_slots + self.pool_slots);
+        return if (slot < self.hot_slots)
+            self.hot.pointer + @as(u64, slot) * self.stride
+        else
+            self.pool.pointer +
+                @as(u64, slot - self.hot_slots) * self.stride;
+    }
+
+    /// One layer's route through the resolver: the ids go up, the kernel runs,
+    /// and the status record comes back as the host reads it.
+    fn resolve(
+        self: *RouteFixture,
+        harness: *const Harness,
+        layer: u32,
+        ids: []const u32,
+        expert_layout: bool,
+    ) ![1 + route_resolve_max_topk]u32 {
+        assert(ids.len == self.top_k);
+        var words: [route_resolve_max_topk]u32 = @splat(0);
+        @memcpy(words[0..ids.len], ids);
+        try uploadAt(
+            &harness.stream,
+            &self.indices,
+            0,
+            std.mem.sliceAsBytes(words[0..ids.len]),
+        );
+        try launchRouteResolve(&harness.kernels, &harness.stream, .{
+            .indices = &self.indices,
+            .dir = &self.dir,
+            .scale2 = &self.scale2,
+            .extents = &self.extents,
+            .hot_base = self.hot.pointer,
+            .pool_base = self.pool.pointer,
+            .slot_stride = self.stride,
+            .hot_slots = self.hot_slots,
+            .local_layer = layer,
+            .owners = self.owners,
+            .x = &self.x,
+            .act = &self.act,
+            .expert_out = &self.expert_out,
+            .pairs = &self.pairs,
+            .groups = &self.groups,
+            .status = &self.status,
+            .hidden = self.hidden,
+            .intermediate = self.intermediate,
+            .top_k = self.top_k,
+            .expert_layout = expert_layout,
+        });
+        try harness.stream.synchronize();
+        var status: [1 + route_resolve_max_topk]u32 = @splat(0);
+        try download(
+            &harness.stream,
+            std.mem.sliceAsBytes(status[0 .. @as(usize, self.top_k) + 1]),
+            &self.status,
+        );
+        return status;
+    }
+
+    /// The two tables the host builds for the same route:
+    /// `routedExpertSlabGrouped`'s own arithmetic, from the same extents, slots
+    /// and scales. `index` is the batch row the eager path's table carries.
+    fn hostTables(
+        self: *const RouteFixture,
+        layer: u32,
+        ids: []const u32,
+        expert_layout: bool,
+        pairs: []gemv.F32GroupPair,
+        groups: []gemv.F32Group,
+    ) void {
+        assert(ids.len == self.top_k);
+        assert(pairs.len == ids.len and groups.len == ids.len);
+        for (ids, 0..) |id, index| {
+            const at: usize = @as(usize, layer) * self.owners + id;
+            const slot = self.dir_host[at];
+            if (slot == route_no_slot) {
+                pairs[index] = std.mem.zeroes(gemv.F32GroupPair);
+                groups[index] = std.mem.zeroes(gemv.F32Group);
+                continue;
+            }
+            const base = self.slotBase(slot);
+            const act_row = self.act.pointer +
+                @as(u64, index) * self.intermediate * 4;
+            const destination = if (expert_layout)
+                self.expert_out.pointer + @as(u64, id) * self.hidden * 4
+            else
+                self.expert_out.pointer +
+                    @as(u64, index) * self.hidden * 4;
+            const gate_up_scale = self.scale2_host[at * 2];
+            const down_scale = self.scale2_host[at * 2 + 1];
+            pairs[index] = .{
+                .w_packed_gate = base + self.layout.offsets[0],
+                .w_scales_gate = base + self.layout.offsets[1],
+                .w_packed_up = base + self.layout.offsets[4],
+                .w_scales_up = base + self.layout.offsets[5],
+                .x = self.x.pointer,
+                .y = act_row,
+                .gate_scale_2 = gate_up_scale,
+                .up_scale_2 = gate_up_scale,
+            };
+            groups[index] = .{
+                .w_packed = base + self.layout.offsets[8],
+                .w_scales = base + self.layout.offsets[9],
+                .x = act_row,
+                .y = destination,
+                .scale_2 = down_scale,
+                .pad = 0,
+            };
+        }
+    }
+
+    /// The resolver's two tables as the host reads them back.
+    fn downloadTables(
+        self: *const RouteFixture,
+        harness: *const Harness,
+        pairs: []gemv.F32GroupPair,
+        groups: []gemv.F32Group,
+    ) !void {
+        assert(pairs.len == self.top_k and groups.len == self.top_k);
+        assert(pairs.len * gemv.f32_group_pair_bytes <= self.pairs.bytes);
+        assert(groups.len * gemv.f32_group_bytes <= self.groups.bytes);
+        try download(&harness.stream, std.mem.sliceAsBytes(pairs), &self.pairs);
+        try download(&harness.stream, std.mem.sliceAsBytes(groups), &self.groups);
+    }
+};
+
+test "the route resolver's tables are the host's, byte for byte" {
+    var harness = try Harness.open();
+    defer harness.close();
+    var fixture = try RouteFixture.init(&harness.stream);
+    defer fixture.deinit();
+
+    const ids = route_resident;
+    const status = try fixture.resolve(&harness, 0, &ids, false);
+    try std.testing.expectEqual(@as(u32, 0), status[0]);
+    for (ids, 0..) |expert, index| {
+        const slot = fixture.dir_host[expert];
+        try std.testing.expect(slot != route_no_slot);
+        try std.testing.expectEqual(slot, status[1 + index]);
+    }
+
+    var actual_pairs: [route_resident.len]gemv.F32GroupPair = undefined;
+    var actual_groups: [route_resident.len]gemv.F32Group = undefined;
+    try fixture.downloadTables(&harness, &actual_pairs, &actual_groups);
+    var expected_pairs: [route_resident.len]gemv.F32GroupPair = undefined;
+    var expected_groups: [route_resident.len]gemv.F32Group = undefined;
+    fixture.hostTables(0, &ids, false, &expected_pairs, &expected_groups);
+
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(&expected_pairs),
+        std.mem.sliceAsBytes(&actual_pairs),
+    );
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(&expected_groups),
+        std.mem.sliceAsBytes(&actual_groups),
+    );
+
+    // **Non-vacuity.** The ten records are ten different experts in two device
+    // regions with ten different scales, so an equal comparison of them is a
+    // comparison of values that must move: the first row is the hot region's
+    // expert 3, the last is the pool's expert 511, and neither is any other's.
+    try std.testing.expect(actual_pairs[0].w_packed_gate != actual_pairs[9].w_packed_gate);
+    try std.testing.expect(actual_pairs[0].gate_scale_2 != actual_pairs[9].gate_scale_2);
+    try std.testing.expect(actual_groups[2].y != actual_groups[3].y);
+    try std.testing.expectEqual(
+        fixture.slotBase(fixture.dir_host[3]) + fixture.layout.offsets[0],
+        actual_pairs[0].w_packed_gate,
+    );
+    try std.testing.expectEqual(
+        fixture.slotBase(fixture.dir_host[511]) + fixture.layout.offsets[8],
+        actual_groups[9].w_packed,
+    );
+    // A record built from the neighbouring slot is *not* this table: the check
+    // above would have passed with a pointer that ignored the directory.
+    try std.testing.expect(
+        actual_groups[9].w_packed !=
+            fixture.slotBase(fixture.dir_host[511] - 1) + fixture.layout.offsets[8],
+    );
+}
+
+test "the route resolver addresses the combine row the layout names" {
+    var harness = try Harness.open();
+    defer harness.close();
+    var fixture = try RouteFixture.init(&harness.stream);
+    defer fixture.deinit();
+
+    // A **permuted** route: the router's slot order is not the experts'
+    // ascending order, so the resolver's rows cannot be the host's rows. What
+    // must still hold is that each expert's down product lands on the combine
+    // row the layout names - its router slot under `.slot`, its expert id under
+    // `.expert` - and that every record's operands are its own expert's.
+    const ids = [_]u32{ 500, 3, 511, 40, 300, 12, 400, 77, 200, 100 };
+    const status = try fixture.resolve(&harness, 0, &ids, false);
+    try std.testing.expectEqual(@as(u32, 0), status[0]);
+    var pairs: [route_resident.len]gemv.F32GroupPair = undefined;
+    var groups: [route_resident.len]gemv.F32Group = undefined;
+    try fixture.downloadTables(&harness, &pairs, &groups);
+    for (ids, 0..) |expert, slot| {
+        const at: usize = expert;
+        const base = fixture.slotBase(fixture.dir_host[at]);
+        try std.testing.expectEqual(base + fixture.layout.offsets[0], pairs[slot].w_packed_gate);
+        try std.testing.expectEqual(base + fixture.layout.offsets[8], groups[slot].w_packed);
+        try std.testing.expectEqual(fixture.scale2_host[at * 2], pairs[slot].gate_scale_2);
+        try std.testing.expectEqual(fixture.scale2_host[at * 2 + 1], groups[slot].scale_2);
+        try std.testing.expectEqual(
+            fixture.expert_out.pointer + @as(u64, slot) * fixture.hidden * 4,
+            groups[slot].y,
+        );
+        try std.testing.expectEqual(
+            fixture.act.pointer + @as(u64, slot) * fixture.intermediate * 4,
+            groups[slot].x,
+        );
+    }
+
+    // `.expert` addresses the same products by expert id, which is the
+    // expert-parallel combine's row: the same records, a different `y`.
+    const ep_status = try fixture.resolve(&harness, 0, &ids, true);
+    try std.testing.expectEqual(@as(u32, 0), ep_status[0]);
+    try fixture.downloadTables(&harness, &pairs, &groups);
+    for (ids, 0..) |expert, slot| {
+        try std.testing.expectEqual(
+            fixture.expert_out.pointer + @as(u64, expert) * fixture.hidden * 4,
+            groups[slot].y,
+        );
+        try std.testing.expect(
+            groups[slot].y !=
+                fixture.expert_out.pointer + @as(u64, slot) * fixture.hidden * 4,
+        );
+    }
+}
+
+test "a missing expert sets the resolver's flag and leaves no live pointer" {
+    var harness = try Harness.open();
+    defer harness.close();
+    var fixture = try RouteFixture.init(&harness.stream);
+    defer fixture.deinit();
+
+    // One selected expert the tier does not hold: evict it from the directory
+    // the way `TierProvider.writeRouteMoves` would on an eviction.
+    const missing = route_resident[6];
+    fixture.dir_host[missing] = route_no_slot;
+    try uploadAt(
+        &harness.stream,
+        &fixture.dir,
+        0,
+        std.mem.sliceAsBytes(fixture.dir_host),
+    );
+
+    const ids = route_resident;
+    const status = try fixture.resolve(&harness, 0, &ids, false);
+    try std.testing.expectEqual(@as(u32, 1), status[0]);
+    var pairs: [route_resident.len]gemv.F32GroupPair = undefined;
+    var groups: [route_resident.len]gemv.F32Group = undefined;
+    try fixture.downloadTables(&harness, &pairs, &groups);
+    var expected_pairs: [route_resident.len]gemv.F32GroupPair = undefined;
+    var expected_groups: [route_resident.len]gemv.F32Group = undefined;
+    fixture.hostTables(0, &ids, false, &expected_pairs, &expected_groups);
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(&expected_pairs),
+        std.mem.sliceAsBytes(&pairs),
+    );
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(&expected_groups),
+        std.mem.sliceAsBytes(&groups),
+    );
+
+    // **The miss's own row is inert.** The host discards the table on a miss,
+    // and this is why it may: the row is zeroed and its resolved slot says so,
+    // so nothing that did read it would follow a pointer to another expert.
+    const row: usize = 6;
+    try std.testing.expectEqual(@as(u32, route_no_slot), status[1 + row]);
+    try std.testing.expectEqual(@as(u64, 0), pairs[row].w_packed_gate);
+    try std.testing.expectEqual(@as(u64, 0), pairs[row].x);
+    try std.testing.expectEqual(@as(u64, 0), groups[row].w_packed);
+    try std.testing.expectEqual(@as(u64, 0), groups[row].y);
+    // Non-vacuity: the nine resident experts' rows are still live, so the
+    // zeroed row is the miss's and not a kernel that wrote nothing.
+    try std.testing.expect(pairs[row - 1].w_packed_gate != 0);
+    try std.testing.expect(groups[row + 1].y != 0);
+}
+
+test "the route resolver's miss flag is this launch's" {
+    var harness = try Harness.open();
+    defer harness.close();
+    var fixture = try RouteFixture.init(&harness.stream);
+    defer fixture.deinit();
+
+    // A miss on the clean directory...
+    fixture.dir_host[100] = route_no_slot;
+    try uploadAt(
+        &harness.stream,
+        &fixture.dir,
+        0,
+        std.mem.sliceAsBytes(fixture.dir_host),
+    );
+    const ids = route_resident;
+    const missed = try fixture.resolve(&harness, 0, &ids, false);
+    try std.testing.expectEqual(@as(u32, 1), missed[0]);
+    // ... then a hit on the same status word: the flag is the launch's, so a
+    // host that only reads it cannot see the previous layer's miss.
+    fixture.dir_host[100] = 4;
+    try uploadAt(
+        &harness.stream,
+        &fixture.dir,
+        0,
+        std.mem.sliceAsBytes(fixture.dir_host),
+    );
+    const hit = try fixture.resolve(&harness, 0, &ids, false);
+    try std.testing.expectEqual(@as(u32, 0), hit[0]);
+    try std.testing.expectEqual(@as(u32, 4), hit[1 + 4]);
+    // ... and a miss again, so the clearing is not a one-way store.
+    fixture.dir_host[100] = route_no_slot;
+    try uploadAt(
+        &harness.stream,
+        &fixture.dir,
+        0,
+        std.mem.sliceAsBytes(fixture.dir_host),
+    );
+    const missed_again = try fixture.resolve(&harness, 0, &ids, false);
+    try std.testing.expectEqual(@as(u32, 1), missed_again[0]);
+    try std.testing.expectEqual(@as(u32, route_no_slot), missed_again[1 + 4]);
 }
