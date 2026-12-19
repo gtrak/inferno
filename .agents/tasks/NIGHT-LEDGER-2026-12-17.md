@@ -1771,3 +1771,27 @@ one 65-id chain across all 9 burst logs; zig build test-cpu exit 0; release buil
 Against basalt raw: 18.56–18.98 vs served 16.78–17.03 (58.7–59.6) / expert tier 16.32–16.57 (60.4–60.9)
 → remaining gap ~1.2–1.5 ms (stack) / ~0.8–1.1 ms (stack+A2). KLD: B-RN 0.05581 (parity within CI);
 A1/MOESEAM/A2 bit-identical.
+
+## 22:25 (12-19) — W13-SPEC: production (spec) config measured on the stack (note merged 1df4edb)
+
+Same-session raw (stack default, A2 off): **18.917 ms/token (52.86 t/s)** — reproduces the recorded 18.984.
+
+| arm | A t/s | B t/s | structured t/s | × off (A/B/S) |
+|---|---:|---:|---:|---|
+| off control | 52.41 | 52.76 | 50.46 | 1.000 |
+| **MTP k=2 adaptive** | **71.00** | **67.12** | **55.46** | 1.355 / 1.272 / 1.099 |
+| suffix k=4 | 53.02 | 52.84 | 51.62 | 1.012 / 1.002 / 1.023 |
+| **auto** | **71.23** | **68.16** | **55.80** | 1.359 / 1.292 / 1.106 |
+
+Per-prompt MTP: A T 2.30 acc 0.867 depth 1.50; B T 2.30 acc 0.765 depth 1.70; structured T 2.07
+acc 0.640 depth 1.67. Suffix neutral on prose (no matches), structured match rate only 56/133 rounds.
+**vs 100 t/s: at 0.71× / 0.68× / 0.56× (A/B/structured).**
+
+**Extra-token cost**: ours 10.4–11.8 ms/extra token (A/B) and 17.1 (structured) vs basalt 4.9
+(their 16.14+2.80·T fit @T=2.33 → 102.8 t/s). Served marginal verify row **6.7–8.4 ms** vs 4.92
+recorded / 2.80 basalt.
+**Levers** (from the note): (1) base/round residual 2.5–6.3 ms/round → +6–7 t/s; (2) marginal row
+→ 4.92 buys +6.4/+6.9/+9.9 t/s; → 2.80 buys +13.5/+14.2/+15.1; (3) T=acc×depth binding on B/struct
+(k=2 ceiling T=3.0; p 0.897/0.824/0.721; suffix structured match 42 %).
+Next recommended: bracketed verify-only paired window at k=2/3/4 (A2 on/off) to settle the
+6.7–8.4 ms served row vs 4.92 recorded; then row-cost/base-residual/acceptance lanes.
