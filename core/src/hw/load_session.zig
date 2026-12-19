@@ -491,10 +491,10 @@ fn copyConverted(
 /// The arithmetic is `dense_int8.quantiseRows`'s, so a resident set built by this
 /// copy is byte-identical to the one the module's own tests measure — that
 /// identity is what makes the load's device comparison meaningful instead of a
-/// second opinion. **The f16 arm narrows the scale and nothing else**: the codes
-/// come out of the same quantiser against the same f32 scale, so the two layouts'
-/// code bytes are identical and only the stored scale moves by at most `2^-11`
-/// relative.
+/// second opinion. **Under the f16 arm the quantiser forms the f16 scale and
+/// rounds the codes against it** (`dense_int8.f16BlockScale`); what lands in the
+/// window here is already f16-exact, so `narrowScales` below is the lossless
+/// 2-byte write of the value the kernels will read back.
 fn copyConvertedQ8(
     self: *Session,
     arena: cuda_context.DeviceBuffer,
@@ -529,9 +529,10 @@ fn copyConvertedQ8(
     const codes_room: usize = scale_offset;
     const scales_room: usize = @intCast(scale_room_bytes / @sizeOf(f32));
     if (codes_room == 0 or scales_room == 0) return error.invalid_extent;
-    // The quantiser writes f32 scales into the tail of the window whatever the
-    // layout; the f16 arm narrows them into its front in place (the f16 write
-    // never reaches a later f32 read - `dense_int8.narrowScales`).
+    // The quantiser writes the running layout's scales into the tail of the
+    // window as f32 values (exact f16 values under the arm); the f16 arm then
+    // narrows them into its front in place (the f16 write never reaches a later
+    // f32 read - `dense_int8.narrowScales`).
     const scales: [*]f32 = @ptrCast(@alignCast(window.ptr + scale_offset));
     const scales_f16: [*]f16 = @ptrCast(@alignCast(window.ptr + scale_offset));
 

@@ -12903,13 +12903,12 @@ test "the slab gemv's two expert shapes, both grids" {
     }
 }
 
-test "the f16 block-scale gemv agrees with the f32 oracle over the same codes" {
+test "the f16 block-scale gemv agrees with the oracle over the f16 layout" {
     var harness = try Harness.open();
     defer harness.close();
     defer dense_int8.setScalesF16ForTest(null);
     defer dense_int8.setFoldfreeForTest(null);
     dense_int8.setFoldfreeForTest(false);
-    dense_int8.setScalesF16ForTest(true);
 
     const allocator = std.testing.allocator;
     // Two shapes the decode step reads through this family: a GDN projection
@@ -12923,8 +12922,23 @@ test "the f16 block-scale gemv agrees with the f32 oracle over the same codes" {
     const seeds = [_]u64{ 0x0f16_0001, 0x0f16_0002 };
 
     for (shapes, seeds) |shape, seed| {
+        // The f32 layout on the same seeded weights, as the control: its codes
+        // and f32 scales are what a kernel reading the f32 grid would produce.
+        var f32_weights_random = std.Random.DefaultPrng.init(seed);
+        var f32_activation_random = std.Random.DefaultPrng.init(seed ^ 0xffff);
+        dense_int8.setScalesF16ForTest(false);
+        var f32_case = try prepareQ8(
+            allocator,
+            shape,
+            1,
+            f32_weights_random.random(),
+            f32_activation_random.random(),
+        );
+        defer f32_case.deinit();
+
         var weights_random = std.Random.DefaultPrng.init(seed);
         var activation_random = std.Random.DefaultPrng.init(seed ^ 0xffff);
+        dense_int8.setScalesF16ForTest(true);
         var prepared = try prepareQ8(
             allocator,
             shape,
@@ -12936,9 +12950,10 @@ test "the f16 block-scale gemv agrees with the f32 oracle over the same codes" {
         const scales_per_row: usize = dense_int8.blocksPerRow(shape.k);
         try std.testing.expectEqual(@as(usize, shape.n) * scales_per_row, prepared.scales.len);
 
-        // The device blob the f16 layout holds: the **same codes** the f32
-        // quantiser produced, then those scales narrowed - the one rounding the
-        // arm adds, and the arithmetic the kernels are about to read.
+        // The device blob the f16 layout holds: the codes the f16 quantiser
+        // produced (rounded against the stored f16 scale) and those scales as
+        // their 2-byte f16 encoding - the arithmetic the kernels are about to
+        // read.
         const narrowed = try allocator.alloc(f16, prepared.scales.len);
         defer allocator.free(narrowed);
         dense_int8.narrowScales(narrowed, prepared.scales);
@@ -12956,9 +12971,10 @@ test "the f16 block-scale gemv agrees with the f32 oracle over the same codes" {
         // The reference is the fp32 oracle's product over **this** layout - the
         // codes the blob carries and the widened f16 scales - in f64, so the only
         // terms the bound has to carry are the kernel's own f32 accumulation and
-        // its output rounding. The f32 layout's own reference is built beside it
-        // as the control: a kernel that read four-byte scales out of this blob
-        // would land on that one and miss the bound.
+        // its output rounding. The f32 layout's own product over the same
+        // seeded weights is built beside it as the control, so a word the kernel
+        // wrote has to be closer to the f16 layout's product than to the f32
+        // layout's.
         const reference = try allocator.alloc(f64, shape.n);
         defer allocator.free(reference);
         const reference_f32 = try allocator.alloc(f64, shape.n);
@@ -12971,12 +12987,15 @@ test "the f16 block-scale gemv agrees with the f32 oracle over the same codes" {
             var total: f64 = 0.0;
             for (0..shape.k) |column| {
                 const code: f64 = @floatFromInt(@as(i8, @bitCast(blob[row * shape.k + column])));
+                const code_f32: f64 = @floatFromInt(@as(i8, @bitCast(
+                    f32_case.blob[row * shape.k + column],
+                )));
                 const block = row * scales_per_row + column / groups;
                 const wide: f64 = @floatCast(narrowed[block]);
-                const narrow: f64 = prepared.scales[block];
+                const scale_f32: f64 = f32_case.scales[block];
                 const value = @as(f64, prepared.activation[column]);
                 sum += code * wide * value;
-                sum_f32 += code * narrow * value;
+                sum_f32 += code_f32 * scale_f32 * value;
                 total += @abs(code * wide * value);
             }
             reference[row] = sum;
