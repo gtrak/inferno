@@ -1548,12 +1548,13 @@ pub fn q8_scale_bytes() -> usize {
 }
 
 /// The f16 block-scale switch, read the way `dense_int8.scalesF16Enabled` reads
-/// it: absent, empty or `0` is off, anything else is on.
+/// it: **absent is ON** since W13-STACK (2026-12-19, the B-RN default); `0`,
+/// `off` or `false` turns it off (the f32 layout).
 pub fn q8_scales_f16() -> bool {
-    matches!(
-        std::env::var("INFERNO_Q8_SCALES_F16"),
-        Ok(value) if !value.is_empty() && value != "0"
-    )
+    match std::env::var("INFERNO_Q8_SCALES_F16") {
+        Err(_) => true,
+        Ok(value) => !(value == "0" || value == "off" || value == "false"),
+    }
 }
 
 /// The scale region's bytes for the f32 scales the core's quantiser returns:
