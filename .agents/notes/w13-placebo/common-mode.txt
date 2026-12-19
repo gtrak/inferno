@@ -1,0 +1,25 @@
+row-wise dKLD deltas vs the recorded control (rows-ctl.tsv.gz, md5 d52fc75a...);
+each shared mode is the per-row mean of its arms' dKLD vectors.
+shared mode over 5 arms ['q8s', 'brn', 'down', 'up', 'hc8']: mean +0.001447  chunkSE 0.000485  z +2.98  boot95CI [+0.00054,+0.00245]  chunks>0 61/100
+   q8s    beta 1.15  R2 0.66  corr +0.815
+   brn    beta 0.93  R2 0.61  corr +0.778
+   down   beta 0.82  R2 0.49  corr +0.703
+   up     beta 1.22  R2 0.69  corr +0.833
+   hc8    beta 0.89  R2 0.56  corr +0.748
+shared mode over 6 arms ['mant7', 'q8s', 'brn', 'down', 'up', 'hc8']: mean +0.001333  chunkSE 0.000485  z +2.75  boot95CI [+0.00045,+0.00233]  chunks>0 56/100
+   mant7  beta 0.99  R2 0.60  corr +0.775
+   q8s    beta 1.16  R2 0.66  corr +0.813
+   brn    beta 0.93  R2 0.59  corr +0.771
+   down   beta 0.81  R2 0.47  corr +0.688
+   up     beta 1.23  R2 0.68  corr +0.826
+   hc8    beta 0.87  R2 0.53  corr +0.728
+shared mode over 7 arms ['ulp', 'mant7', 'q8s', 'brn', 'down', 'up', 'hc8']: mean +0.001188  chunkSE 0.000448  z +2.65  boot95CI [+0.00038,+0.00212]  chunks>0 58/100
+   ulp    beta 0.72  R2 0.47  corr +0.688
+   mant7  beta 1.04  R2 0.60  corr +0.774
+   q8s    beta 1.23  R2 0.66  corr +0.813
+   brn    beta 0.98  R2 0.59  corr +0.768
+   down   beta 0.84  R2 0.45  corr +0.674
+   up     beta 1.29  R2 0.67  corr +0.821
+   hc8    beta 0.91  R2 0.51  corr +0.715
+
+response size (per-row medians / p90, top-1 flips):
