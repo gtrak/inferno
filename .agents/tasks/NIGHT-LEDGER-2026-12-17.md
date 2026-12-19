@@ -1644,3 +1644,28 @@ ids, lane-gate.
 - Cheap test dispatched (**W13-HC8TWO**, slot-20): hc8 full (`INFERNO_HYPER_HC8=both`) + two-term all
   (`INFERNO_HYPER_SINGLE=0`) at T=66 100-chunk (predicted ~0.0553–0.0556, thin — needs the measured number),
   plus the decode-burst price of two-term (the ms cost).
+
+## 15:00 (12-19) — W13-MOESEAM done (−0.5737) and W13-A2 done (−0.9473 warm-only, default OFF)
+
+### W13-MOESEAM (lane/w13-moeseam 060f82c + d052356 + 8630b8f) — merged-candidate, verified
+- A: one shared `read_marker` event per routed batch (444 → 48 `cuEventRecord`/token), device test added.
+- B: `moeRoutedDevice` queues the shared expert BEFORE the route-status readback wait (resolver → shared
+  pair → silu → shared down → status copy+sync → routed gate/up/down → markers → combine).
+- **Paired 3×3 (base 8f2ad22 [A1] / A / AB, own /tmp worktrees): 19.9822 → A 19.7193 (−0.2629) → AB 19.4085
+  (−0.5737 vs base); B = AB−A −0.3108** (predicted −0.75..−0.87 for AB; measured −0.574).
+- Gates: digest ×2 0fbd2d6b82aea526 PASS; 64-step ids identical; test-multi-ranks standalone exit 0 (293 s);
+  **lane-gate fast PASSED (399 s)**.
+
+### W13-A2 (lane/w13-a2-4x 8ee6444 + 2d29fba + c969962) — big win in warm residency, default OFF
+- A2 = no-sync device route behind `INFERNO_ROUTE_SPECULATIVE` (default off): one end-of-step D2H (mask +
+  per-layer status records) at `finishFiniteness`; miss → snapshot rollback + rerun eager on all ranks.
+- **Paired 3×3 (control A1 20.1057 → arm 19.1178): Δ median −0.9473 ms/token** (−1.3924/−0.8387/−0.9473);
+  removes per-layer sync (barriers 20–23 → 8–9/forward, route_ids copies → 0).
+- **Miss-rate gate FAILS**: fresh natural-prompt 64-step burst with the flag: **42.27 cold_fetches/token**
+  (threshold 0.017), 64/64 tokens retried, warmup wall +15–19 ms/token. Warm repeated prompt: 0 misses.
+  → default stays OFF; usable only under warm residency.
+- Gates: digest ×2 PASS; ids identical (incl. retry bursts); test-moe/test-gemm-gemv exit 0; test-multi-ranks
+  standalone exit 0 (374 s); lane-gate fast 6/7 (quad-rank group killed at its fixed 300 s budget — same
+  pre-existing budget mismatch as MOESEAM).
+- Note: A2's −0.947 overlaps the MoE-internal host-blocked half and per-layer marker events — do NOT add
+  MOESEAM and A2 deltas blindly; the stack needs its own paired measurement.
