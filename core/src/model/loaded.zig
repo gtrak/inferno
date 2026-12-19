@@ -2268,6 +2268,13 @@ pub const Model = struct {
     /// model holds one open sequence (`sequence_open`); freed when that
     /// sequence is released and when the model closes.
     row_points: ?snapshot.RowPoints = null,
+    /// **The route-speculative step's pre-token restore point** (W13-DS A2),
+    /// one row of `snapshot.RowPoints`: reserved at sequence open - before the
+    /// prompt's forward opens the expert tier, for `reserveVerifyRowPoints`'s
+    /// reason - only when `INFERNO_ROUTE_SPECULATIVE` is set. The exec model
+    /// captures into it before each eligible decode step and restores from it
+    /// when the end-of-step status flags a miss. Null with the switch off.
+    route_points: ?snapshot.RowPoints = null,
     /// The block-checkpoint shadows this deployment reserved for the prefix
     /// cache (`INFERNO_CHECKPOINTS` -> `placement.checkpoints`), allocated at
     /// sequence open and **before** the prompt's forward opens the expert tier.
@@ -3663,6 +3670,9 @@ pub const Model = struct {
         } else {
             assert(self.row_points == null);
         }
+        // The route-speculative step's restore point borrows the same live
+        // buffers and its region is freed here, before `exec_model.deinit`.
+        self.releaseRoutePoints();
         if (self.tier_ready) {
             self.tier_ready = false;
             if (self.forward_provider) |*provider| {
@@ -6201,11 +6211,22 @@ pub const Model = struct {
                 ),
             );
             errdefer route.extents.free();
-            route.status = try cuda_context.DeviceBuffer.allocate(
-                placement.page_bytes,
+            // **The status records share the model's `finite_mask` page**, past
+            // the 8-byte finiteness word: one per layer inside the page's tail,
+            // so a speculative step reads the mask and every layer's record in
+            // the one copy `finishFiniteness` already makes. The provider
+            // borrows the page (the model owns it and outlives the provider),
+            // so there is no fourth allocation to free.
+            const mask = provider.model.exec_model.finite_mask;
+            assert(mask.pointer != 0 and mask.bytes >= placement.page_bytes);
+            assert(exec.route_status_offset_bytes +
+                @as(u64, layers) * exec.route_status_stride_bytes <= mask.bytes);
+            assert((@as(u64, top_k) + 1) * 4 <= exec.route_status_stride_bytes);
+            route.status = state_module.view(
+                &mask,
+                exec.route_status_offset_bytes,
+                mask.bytes - exec.route_status_offset_bytes,
             );
-            errdefer route.status.free();
-            assert((@as(u64, top_k) + 1) * 4 <= route.status.bytes);
             assert(route.dir.bytes >= entries * 4);
             assert(route.scale2.bytes >= entries * 8);
             assert(route.extents.bytes >=
@@ -6437,7 +6458,8 @@ pub const Model = struct {
                 route.dir.free();
                 route.scale2.free();
                 route.extents.free();
-                route.status.free();
+                // `route.status` borrows the model's `finite_mask` page; the
+                // model frees it.
                 provider.route = null;
             } else {
                 assert(provider.route_host.len == 0);
@@ -8712,6 +8734,7 @@ pub const Model = struct {
         // a fresh open starts with none (`close` and `invalidate` both release
         // them).
         assert(self.row_points == null);
+        assert(self.route_points == null);
         self.sequence_open = true;
         errdefer {
             self.sequence_open = false;
@@ -8725,6 +8748,15 @@ pub const Model = struct {
             try self.reserveVerifyRowPoints(slot);
         } else {
             assert(self.exec_model.mtp_rows_max == 1);
+        }
+        // The route-speculative step's restore point is reserved here for the
+        // same reason: the prompt's forward opens the expert tier, which sizes
+        // its pool to every byte left beside the arena.
+        if (routeSpeculativeRequested()) {
+            try self.reserveRoutePoints(slot);
+            errdefer self.releaseRoutePoints();
+        } else {
+            assert(self.route_points == null);
         }
         // The prefix cache's block checkpoints are reserved for the same reason
         // and at the same point: the prompt's forward below is what opens the
@@ -9312,6 +9344,50 @@ pub const Model = struct {
         }
     }
 
+    /// Whether `INFERNO_ROUTE_SPECULATIVE` asked for the no-sync route step:
+    /// the same reading `exec.Model`'s scratch parse uses, so the snapshot and
+    /// the arm agree.
+    fn routeSpeculativeRequested() bool {
+        const value = std.posix.getenv("INFERNO_ROUTE_SPECULATIVE") orelse
+            return false;
+        return !std.mem.eql(u8, value, "0");
+    }
+
+    /// Allocates the route-speculative step's pre-token restore point: one row
+    /// of `snapshot.RowPoints` over the owned GDN layers, the PLE conv ring and
+    /// the host n-gram stream, taken before the prompt's forward opens the
+    /// expert tier (36 MB on rank 0 at the production shape).
+    fn reserveRoutePoints(self: *Model, slot: *SequenceSlot) !void {
+        assert(slot.model == self);
+        assert(self.sequence_open);
+        assert(self.route_points == null);
+        assert(self.exec_model.route_points == null);
+
+        var view = self.snapshotView(slot);
+        const points = snapshot.RowPoints.init(
+            std.heap.page_allocator,
+            &view,
+            1,
+        ) catch |err| return snapshotError(err);
+        self.route_points = points;
+        self.exec_model.route_points = &self.route_points.?;
+        assert(self.route_points != null);
+    }
+
+    /// Frees the route-speculative restore point: it belongs to the open
+    /// sequence and borrows the live state buffers, so it goes wherever the
+    /// verify's points go.
+    fn releaseRoutePoints(self: *Model) void {
+        if (self.route_points) |*points| {
+            self.exec_model.route_points = null;
+            points.deinit();
+            self.route_points = null;
+        } else {
+            assert(self.route_points == null);
+            assert(self.exec_model.route_points == null);
+        }
+    }
+
     /// Drops a sequence whose bookkeeping cannot be trusted: its cell stops
     /// resolving and the model's state is free for a fresh open (which voids
     /// it). The KV is not zeroed here; `openSequence` resets before reading.
@@ -9322,6 +9398,7 @@ pub const Model = struct {
         sequence_pool_mutex.lock();
         defer sequence_pool_mutex.unlock();
         self.releaseVerifyRowPoints();
+        self.releaseRoutePoints();
         self.sequence_open = false;
         slot.model = null;
         slot.cell = no_sequence_cell;
@@ -15040,6 +15117,7 @@ pub export fn inferno_model_sequence_close_loaded(sequence: ?*Sequence) i32 {
     // pool lock, the same one `claimSequenceSlot` claims under, so a peer rank's
     // concurrent open cannot see this slot half released.
     self.releaseVerifyRowPoints();
+    self.releaseRoutePoints();
     sequence_pool_mutex.lock();
     slot.cell = no_sequence_cell;
     slot.position = 0;

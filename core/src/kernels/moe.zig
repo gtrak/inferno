@@ -9890,8 +9890,19 @@ const RouteFixture = struct {
             const at: usize = @as(usize, layer) * self.owners + id;
             const slot = self.dir_host[at];
             if (slot == route_no_slot) {
+                // The inert miss record `moe_route_resolve` writes: the
+                // destination rows are kept so the grouped kernels can zero
+                // them, every pointer and scale is zero, and `x == 0` is the
+                // mark the kernels test instead of staging an activation.
                 pairs[index] = std.mem.zeroes(gemv.F32GroupPair);
+                pairs[index].y = self.act.pointer +
+                    @as(u64, index) * self.intermediate * 4;
                 groups[index] = std.mem.zeroes(gemv.F32Group);
+                groups[index].y = if (expert_layout)
+                    self.expert_out.pointer + @as(u64, id) * self.hidden * 4
+                else
+                    self.expert_out.pointer +
+                        @as(u64, index) * self.hidden * 4;
                 continue;
             }
             const base = self.slotBase(slot);
@@ -10084,19 +10095,31 @@ test "a missing expert sets the resolver's flag and leaves no live pointer" {
         std.mem.sliceAsBytes(&groups),
     );
 
-    // **The miss's own row is inert.** The host discards the table on a miss,
-    // and this is why it may: the row is zeroed and its resolved slot says so,
-    // so nothing that did read it would follow a pointer to another expert.
+    // **The miss's own row is inert.** The host discards the table on a miss
+    // when it reads the flag (A1), and the A2 no-readback step lets the
+    // grouped kernels read it: every pointer and scale is zero, `x == 0` is
+    // the mark the two grouped kernels zero the destination row on, and the
+    // destinations are the rows the products would have written - so nothing
+    // that did read it follows a pointer to another expert or faults.
     const row: usize = 6;
     try std.testing.expectEqual(@as(u32, route_no_slot), status[1 + row]);
     try std.testing.expectEqual(@as(u64, 0), pairs[row].w_packed_gate);
     try std.testing.expectEqual(@as(u64, 0), pairs[row].x);
     try std.testing.expectEqual(@as(u64, 0), groups[row].w_packed);
-    try std.testing.expectEqual(@as(u64, 0), groups[row].y);
+    try std.testing.expectEqual(@as(u64, 0), groups[row].x);
+    try std.testing.expectEqual(
+        fixture.act.pointer + @as(u64, row) * fixture.intermediate * 4,
+        pairs[row].y,
+    );
+    try std.testing.expectEqual(
+        fixture.expert_out.pointer + @as(u64, row) * fixture.hidden * 4,
+        groups[row].y,
+    );
     // Non-vacuity: the nine resident experts' rows are still live, so the
-    // zeroed row is the miss's and not a kernel that wrote nothing.
+    // inert row is the miss's and not a kernel that wrote nothing.
     try std.testing.expect(pairs[row - 1].w_packed_gate != 0);
-    try std.testing.expect(groups[row + 1].y != 0);
+    try std.testing.expect(pairs[row - 1].x != 0);
+    try std.testing.expect(groups[row + 1].x != 0);
 }
 
 test "the route resolver's miss flag is this launch's" {

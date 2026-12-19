@@ -11698,6 +11698,175 @@ test "the grouped f32 nvfp4 gemv is bit-identical to one launch per expert" {
     try checkNvfp4F32GroupedAgree(&harness, .{ .n = 2560, .k = 640 }, 1);
 }
 
+/// A miss record (`moe_route_resolve`'s inert row) carries `x == nullptr`: the
+/// two one-token grouped kernels must zero that group's destination row and
+/// read nothing through the unresolved pointers. The A2 no-sync route path
+/// launches these kernels before the host sees the miss, so this is what keeps
+/// the void token finite (zero products) instead of faulting.
+fn checkNvfp4F32GroupedMissZeroes(
+    harness: *Harness,
+    shape: Shape,
+    comptime gate_up: bool,
+) !void {
+    assert(shape.n > 0);
+    assert(shape.n % lanes_per_row == 0);
+    assert(shape.k % 32 == 0);
+
+    const allocator = std.testing.allocator;
+    const groups: usize = 2;
+    const packed_per = @as(usize, shape.n) * (shape.k / 2);
+    const scale_per = @as(usize, shape.n) * (shape.k / nvfp4_block_elems);
+    const packed_weights = try allocator.alloc(u8, packed_per);
+    defer allocator.free(packed_weights);
+    const scales = try allocator.alloc(u8, scale_per);
+    defer allocator.free(scales);
+    const rows_host = try allocator.alloc(f32, shape.k);
+    defer allocator.free(rows_host);
+    const original = try allocator.alloc(f32, shape.k);
+    defer allocator.free(original);
+    var random_state = std.Random.DefaultPrng.init(0x00a2_0100 + shape.n +
+        @as(u32, @intFromBool(gate_up)));
+    const random = random_state.random();
+    fillNormal(random, rows_host, activation_scale);
+    const base_scale_2: f32 = 1.0 / (6.0 * 448.0);
+    for (0..shape.n) |row| {
+        fillNormal(random, original, weight_scale);
+        quantiseNvfp4Row(
+            original,
+            packed_weights[row * (shape.k / 2) ..][0 .. shape.k / 2],
+            scales[row * (shape.k / nvfp4_block_elems) ..][0 .. shape.k / nvfp4_block_elems],
+            base_scale_2,
+        );
+    }
+    const weights_device = try upload(&harness.stream, packed_weights);
+    defer weights_device.free();
+    const scales_device = try upload(&harness.stream, scales);
+    defer scales_device.free();
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(rows_host));
+    defer x.free();
+    const destination = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * groups * f32_bytes),
+    );
+    defer destination.free();
+    const single = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * f32_bytes),
+    );
+    defer single.free();
+    // A nonzero sentinel, so a group the kernel never wrote cannot pass as a
+    // zeroed row.
+    try harness.stream.fill_byte(&destination, 0x3f);
+    try harness.stream.fill_byte(&single, 0x3c);
+
+    if (gate_up) {
+        const live = F32GroupPair{
+            .w_packed_gate = weights_device.pointer,
+            .w_scales_gate = scales_device.pointer,
+            .w_packed_up = weights_device.pointer,
+            .w_scales_up = scales_device.pointer,
+            .x = x.pointer,
+            .y = destination.pointer,
+            .gate_scale_2 = base_scale_2,
+            .up_scale_2 = base_scale_2,
+        };
+        var miss = std.mem.zeroes(F32GroupPair);
+        miss.y = destination.pointer + @as(u64, shape.n) * f32_bytes;
+        const table_host = [_]F32GroupPair{ live, miss };
+        const table = try upload(&harness.stream, std.mem.sliceAsBytes(table_host[0..]));
+        defer table.free();
+        try launchGemvNvfp4F32SplitGroupedGateUp(
+            &harness.kernels,
+            &harness.stream,
+            &table,
+            shape.n,
+            shape.k,
+            groups,
+        );
+        var solo = live;
+        solo.y = single.pointer;
+        const solo_host = [_]F32GroupPair{solo};
+        const solo_table = try upload(&harness.stream, std.mem.sliceAsBytes(solo_host[0..]));
+        defer solo_table.free();
+        try launchGemvNvfp4F32SplitGroupedGateUp(
+            &harness.kernels,
+            &harness.stream,
+            &solo_table,
+            shape.n,
+            shape.k,
+            1,
+        );
+    } else {
+        const live = F32Group{
+            .w_packed = weights_device.pointer,
+            .w_scales = scales_device.pointer,
+            .x = x.pointer,
+            .y = destination.pointer,
+            .scale_2 = base_scale_2,
+            .pad = 0,
+        };
+        var miss = std.mem.zeroes(F32Group);
+        miss.y = destination.pointer + @as(u64, shape.n) * f32_bytes;
+        const table_host = [_]F32Group{ live, miss };
+        const table = try upload(&harness.stream, std.mem.sliceAsBytes(table_host[0..]));
+        defer table.free();
+        try launchGemvNvfp4F32SplitGrouped(
+            &harness.kernels,
+            &harness.stream,
+            &table,
+            shape.n,
+            shape.k,
+            groups,
+        );
+        var solo = live;
+        solo.y = single.pointer;
+        const solo_host = [_]F32Group{solo};
+        const solo_table = try upload(&harness.stream, std.mem.sliceAsBytes(solo_host[0..]));
+        defer solo_table.free();
+        try launchGemvNvfp4F32SplitGrouped(
+            &harness.kernels,
+            &harness.stream,
+            &solo_table,
+            shape.n,
+            shape.k,
+            1,
+        );
+    }
+    try harness.stream.synchronize();
+
+    const got = try allocator.alloc(f32, shape.n * groups);
+    defer allocator.free(got);
+    try download(&harness.stream, &destination, std.mem.sliceAsBytes(got));
+    const want = try allocator.alloc(f32, shape.n);
+    defer allocator.free(want);
+    try download(&harness.stream, &single, std.mem.sliceAsBytes(want));
+    // The live group still computes what one group alone computes, and it is
+    // not the sentinel: the guard did not disturb it.
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(want),
+        std.mem.sliceAsBytes(got[0..shape.n]),
+    );
+    var nonzero = false;
+    for (want) |value| nonzero = nonzero or value != 0.0;
+    try std.testing.expect(nonzero);
+    // The miss group's destination row is zeroed, over every element.
+    for (got[shape.n..]) |value| try std.testing.expectEqual(@as(f32, 0.0), value);
+    std.debug.print(
+        "  nvfp4_f32 grouped {d}x{d} ({s}): null-activation group zeroed, live group unchanged\n",
+        .{ shape.n, shape.k, if (gate_up) "gate/up" else "down" },
+    );
+}
+
+test "a grouped nvfp4 miss record with a null activation writes a zero row" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try checkNvfp4F32GroupedMissZeroes(&harness, .{ .n = 640, .k = 2560 }, true);
+    try checkNvfp4F32GroupedMissZeroes(&harness, .{ .n = 2560, .k = 640 }, false);
+    // A shape whose rows do not fill the last 32-row block, so the guard's row
+    // loop is checked past the last full block too.
+    try checkNvfp4F32GroupedMissZeroes(&harness, .{ .n = 200, .k = 128 }, true);
+}
+
 test "the row-batched grouped nvfp4 gemv is bit-identical to one launch per expert and row" {
     var harness = try Harness.open();
     defer harness.close();
