@@ -56,14 +56,23 @@ def main():
     k_foldfree = 0.00895 / (gdn_share * (E["q8_row_f32"] - E["q8_32_f32"]))
     k_bf16 = 0.0014 / E["q8_32_f32"]
     k_dense = sorted((k_e4m3, k_foldfree, k_bf16))[1]
-    k_hyper = 0.00161 / H["hc8_32_f16"]
+    # Two measurements of the same weight-format effect on the same tree's
+    # default path: T=66 (prefill, reads the bf16 mirror) +0.00161 and T=1 (the
+    # decode path, f32 read, no mirror) +0.00201. They agree, which is the
+    # model's own support for "the operands, not the mirror".
+    k_hyper_low = 0.00161 / H["hc8_32_f16"]
+    k_hyper_high = 0.00201 / H["hc8_32_f16"]
+    k_hyper = k_hyper_low
 
     print("# dense calibration, k per unit of error energy")
     print(f"  E4M3-per-row  k {k_e4m3:.3e}")
     print(f"  fold-free     k {k_foldfree:.3e}  (GDN share of the dense energy {gdn_share:.3f})")
     print(f"  BF16 (basalt) k {k_bf16:.3e}")
     print(f"  -> k_dense central {k_dense:.3e}, spread x{k_foldfree/k_e4m3:.1f}")
-    print(f"  -> k_hyper {k_hyper:.3e} (from the W11-HC8 T=66 arm itself)")
+    print(
+        f"  -> k_hyper {k_hyper_low:.3e} (T=66 +0.00161) .. {k_hyper_high:.3e} "
+        f"(T=1 +0.00201), both from W11-HC8's own arms"
+    )
     print()
 
     def dense_kld(energy):
@@ -109,10 +118,11 @@ def main():
     ]
     for label, bpp, energy in hy:
         mb = HYPER_PARAMS * bpp / MB
-        dkld = k_hyper * energy
+        dkld = k_hyper_low * energy
+        dkld_hi = k_hyper_high * energy
         print(
-            f"| {label} | {bpp} | {mb:.0f} | {1271.4 - mb:.0f} | {energy:.2f} | +{dkld:.5f} | "
-            f"{0.05482 + dkld:.5f} |"
+            f"| {label} | {bpp} | {mb:.0f} | {1271.4 - mb:.0f} | {energy:.2f} | "
+            f"+{dkld:.5f}..+{dkld_hi:.5f} | {0.05482 + dkld:.5f}..{0.05482 + dkld_hi:.5f} |"
         )
     print()
 
@@ -144,10 +154,11 @@ def main():
     for count, kind in enumerate(order, start=1):
         taken += HC[kind]
         share = taken / total_e
-        dkld = k_hyper * taken
+        dkld = k_hyper_low * taken
+        dkld_hi = k_hyper_high * taken
         print(
             f"| {', '.join(order[:count])} | {48 * count} | {148 * count:.0f} | {share * 100:.1f} % | "
-            f"+{dkld:.5f} | {0.05482 + dkld:.5f} |"
+            f"+{dkld:.5f}..+{dkld_hi:.5f} | {0.05482 + dkld:.5f}..{0.05482 + dkld_hi:.5f} |"
         )
     print()
     print("# the brief's exchange rate, re-derived")
