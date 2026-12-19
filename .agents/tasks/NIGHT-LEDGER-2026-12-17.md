@@ -1548,3 +1548,25 @@ Logs `.agents/worktrees/slot-19/.agents/tasks/w13-bmeas-logs/` (W13-BMEAS sessio
   expert tier nor the forced 8,20,34 cut we measured.
 - **W13-BMEAS2** (slot-19, `8f0730f1`, deepseek-flash): served config at `--spec 0` (raw) + spec-8
   sanity + our same-session control; append §8 to BASALT-MEASURED-2026-12-19.md.
+
+## 13:00 (12-19) — W13-OMEAS done (slot-16 b7dbcd6/b0873e7/8f2ad22): graph DEAD, MoE seams REAL (~0.87), A1 paired −0.2465
+
+### 1. Graph device-bound probe — DEAD (best 0.192 ms < 0.38 gate)
+- Signed per-node device turnaround saved by a graph: **+187 ns/node** (4096x1, 5.7 us/node) → 0.192 ms/token
+  over 1,027 launches; +28 (16384x1, 17.6 us/node); +38 (512x256, 122 us/node). The +1,282 ns/node figure on
+  the 1x1 control is host-issue absorption, not turnaround.
+- Verdict: **graph not worth building**; W13-RELAY's 0.70 ms ceiling withdrawn.
+
+### 2. MoE-internal seams — REAL ~0.83–0.92 ms/token (central 0.87); composition corrected
+- Boundary-only block span (INFERNO_MOE_SPAN): **5.2799 ms** = 110.0 us/layer x 48. Net clean kernel 4.125 ms
+  (85.9 us/layer). Raw span-clean = 1.155; minus boundary instrument → 0.83–0.92.
+- **~0.33 ms: 444 per-slot read-marker `cuEventRecord` calls** (`TierProvider.resolved → noteSlotRead`,
+  9–10/layer; probe: 9 events after a kernel = 6.5–7.2 us; routed-down→combine seam 5.6–7.3 us) — an
+  instrument sitting in the hot path. Candidate bit-identical arm (~−0.33 ms).
+- **~0.50–0.55 ms: genuine host-issue idle** at `moe_silu_mul → gemv_q8_rows_f32x` and
+  `gemv_q8_rows_f32x → routed gate_up` (clean kernels there ~0.3 us / ~6.3 us).
+
+### 3. A1 paired wall — VERIFIED −0.2465 ms/token (control 20.2863 → arm 20.0398)
+- Control median-of-3 20.2863 (1298.324/1296.141/1298.836 ms/64); arm 20.0398 (1282.547/1283.729/1281.741);
+  paired deltas −0.2465/−0.1939/−0.2671, median −0.2465 (predicted −0.16..−0.20). 65-id chains identical,
+  all ledger runs reported/no void. A1 = digest x2 + ids green + lane-gate compile fixed → mergeable.
