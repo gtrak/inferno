@@ -5023,8 +5023,10 @@ pub const Model = struct {
     /// rows at that position are overwritten by the rerun, which is the whole
     /// of their rollback (position-addressed rows; the snapshot's own contract).
     fn retryRouteSpec(self: *Model) !void {
+        // Every rank that armed the step reruns the token when the agreement
+        // says some rank missed, so `route_spec_miss` may be false here: this
+        // rank's own layers may all have hit while a peer's did not.
         assert(self.route_spec_attempted);
-        assert(self.route_spec_miss);
         const points = self.route_points orelse
             return error.RouteSnapshotMissing;
         assert(points.rows >= 1 and points.slot_count > 0);
