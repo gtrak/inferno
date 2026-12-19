@@ -1262,3 +1262,32 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   7,620 B/token/rank), and the build phases (exec TP path, reduce-scatter I-030, EP dispatch/
   combine I-097/I-105, `DenseMode.tensor_parallel` never exercised today).
 - Deliverable: `.agents/tasks/W12-TP4-INVEST-2026-12-18.md`.
+
+## 00:10 (12-19) — W11-Q8S merged (`04081fd`) + config fix (`b6c532a`); W12-BUYBACK priced the buy-back and I picked down-only hc8; W11-HC8 timed out → banked → resumed
+
+- **W11-Q8S merged (`04081fd`, `48e18f9`+`995ca87`+`d1f4a97`)**: dense Q8_0 block scales f32 → f16
+  behind `INFERNO_Q8_SCALES_F16` (default off; 24 `_f16` kernel entry points, scale type templated
+  in gemv.cu; codes untouched, scales round-to-nearest-even; a subnormal-scale hazard found and
+  fixed). **−191.8 MB/token, −0.588 ms/token wall** (1,290.1 → 1,252.5 ms = 20.158 → 19.570
+  ms/token, −2.92 %); in-situ q8 families 8.8713 → 8.4731 ms. KLD T=1: 4-chunk +0.00243 (noise),
+  16-chunk **+0.000648** (SE 0.00151, CI [−0.0023, +0.0034]). T=66 gate not run (lock refused).
+  Merge fix by me: `INFERNO_Q8_SCALES_F16` was unregistered in `FOREIGN_VARIABLES` (`b6c532a`,
+  the config registry test was red on the merge).
+- **W12-BUYBACK priced the buy-back (`9b3539c`, CPU-only)**: the brief's exchange rate does not
+  extrapolate — dense Q8_0's whole error is 0.0008–0.0014 KLD, per-32→per-16 = 0.0011 KLD/GB (29×
+  worse than E4M3→Q8_0), so **no dense-side lever affords hc8's +0.00161**; the bf16-mirror
+  hypothesis is refuted by k·Σerr² calibration (mirror = 0.00009 KLD; falsified by W11-HC8's T=1
+  100-chunk pair pending). Cheapest bytes/KLD is on hyper itself: per-16 f16 (−556 MB, +0.00112 →
+  0.05594, over), per-8 f16 (−477 MB, +0.00072 → 0.05554, inside). Error energy is 4.4× uneven:
+  mlp_up 49 %, attn_up 26 %, attn_down 13 %, mlp_down 11 %. **Recommendation: hc8 on the `down`
+  matrices only** (96 matrices + mixer; −296 MB, ≈−0.36 ms, predicted T=66 0.05521 = 0.00047
+  inside the bar); stacked with Q8S f16 scales → −488 MB, ≈−0.95 ms/token.
+  **Decision given: (b)** — W12-BUYBACK merges main into slot-20, cherry-picks slot-19's
+  905a9ed/7002ae4/371469b, implements the down-only whitelist behind `INFERNO_HYPER_HC8`
+  (default off), gates + the T=66 100-chunk arm for the narrowed arm; no (c).
+- **W11-HC8 timed out** mid KLD series: committed 3 steps + note banked (`128db55`); its
+  `/tmp/w11_hc8_kld.sh` still runs orphaned under the lock (T=1 100-chunk arm at ~60 min → T=1
+  control → T=66 control). Lane resumed (`756bea1c`) to wait, collect the three numbers and close
+  the note.
+- **W12-TP4-INVEST** (slot-16, `f47b4df5`) running: pricing TP4+EP4 decode (design note
+  `W12-TP4-INVEST-2026-12-18.md` drafted), investigation only.
