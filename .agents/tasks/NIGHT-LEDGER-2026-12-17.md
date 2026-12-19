@@ -1570,3 +1570,26 @@ Logs `.agents/worktrees/slot-19/.agents/tasks/w13-bmeas-logs/` (W13-BMEAS sessio
 - Control median-of-3 20.2863 (1298.324/1296.141/1298.836 ms/64); arm 20.0398 (1282.547/1283.729/1281.741);
   paired deltas −0.2465/−0.1939/−0.2671, median −0.2465 (predicted −0.16..−0.20). 65-id chains identical,
   all ledger runs reported/no void. A1 = digest x2 + ids green + lane-gate compile fixed → mergeable.
+
+## 13:10 (12-19) — W13-BMEAS2 done: SERVED layer-split 9,21,35 raw measured — 16.78–17.03 ms/token
+
+- Binary: the installed v0.2.0 basalt-bench rejects `--split-device`; W13-BMEAS2 used the matching
+  `/home/gary/opt/basalt/git/bin/basalt-bench` + `basalt` (v0.5.6-14-g009e501a) for the served flags.
+- **Served config `--spec 0` settled rep2**: conv 16.925 (59.09 t/s), struct 16.779 (59.60),
+  prose 17.026 (58.73); range **16.78–17.03 ms/token, 58.7–59.6 t/s**.
+  Prose decode-timing: 17.03 ms/window = verify 16.28 (GPU-reach wait 0.00 + per-layer host 0.00
+  [plan 0.02 actq 0.01 jobs 0.00 CPU 0.83] + stage 0.66) + commit 0.00 + draft 0.50; per layer:
+  CPU experts 0.25 (0.25 entries), VRAM hits 7.88, PCIe 0.00.
+- **SSD spill at 37 GiB**: 46.2 GiB VRAM (73 %) / 12.8 GiB RAM (20 %) / **4.3 GiB SSD (7 %)**,
+  1,664 experts on SSD, 33,741 blob reads / **93,288 MB read** during decode (hit 95.6–97.8 %).
+  PACK-COMPARISON's "0 bytes read from the pack file" not reproduced at 37 GiB.
+- Spec-8 sanity: mean **101.81 / 184.48 / 86.22** vs published 121 / 203 / 102 (warm −12.6/−2.5/−8.4 %).
+- Same-session control ours **20.167–20.171 ms/token** → gap **3.14–3.39 ms (1.18–1.20×)**.
+
+### Basalt raw decode measured (spec 0) — the bands
+| config | prose ms/tok (t/s) | all-fixture range |
+|---|---:|---:|
+| expert tier (auto default) | 16.44–16.55 (60.4–60.9) | 16.32–16.57 |
+| forced layer split 8,20,34 | 16.51–16.74 (59.7–60.6) | 16.51–16.84 |
+| **served layer split 9,21,35 (budget 37)** | **17.03 (58.73)** | **16.78–17.03** |
+| ours (same sessions) | 20.17–20.30 (49.3–49.6) | — |
