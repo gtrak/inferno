@@ -1,0 +1,18 @@
+test-attn-ew
++- run test
+   +- zig test ReleaseSafe native 1 errors
+src/kernels/elementwise.zig:5983:22: error: expected error union type, found 'void'
+    try tensors.check();
+        ~~~~~~~~~~~~~^~
+referenced by:
+    test.the down-only hc8 decode split reads the up matrix as bf16: src/kernels/elementwise.zig:6021:40
+    elementwise: src/model/exec.zig:25:29
+    9 reference(s) hidden; use '-freference-trace=11' to see all references
+error: the following command failed with 1 compilation errors:
+/usr/lib/zig0.14/bin/zig test -fPIC -OReleaseSafe --dep generated_cubins --dep golden_quant_nvfp4 --dep golden_quant_fp8_blockwise --dep fixtures_dir -Mroot=/home/gary/dev/inferno/.agents/worktrees/slot-20/core/src/c_api.zig -Mgenerated_cubins=/home/gary/dev/inferno/.agents/worktrees/slot-20/core/.zig-cache/o/4d87147c04bf0d9b07858640fd3468b7/generated_cubins.zig -Mgolden_quant_nvfp4=/home/gary/dev/inferno/.agents/worktrees/slot-20/tests/golden/quant/nvfp4_case.safetensors -Mgolden_quant_fp8_blockwise=/home/gary/dev/inferno/.agents/worktrees/slot-20/tests/golden/quant/fp8_blockwise_case.safetensors -Mfixtures_dir=/home/gary/dev/inferno/.agents/worktrees/slot-20/core/.zig-cache/c/6d1e93f5ac7b25af65d06c54a29e294b/options.zig -lc --test-filter kernels.attention. --test-filter kernels.elementwise. --cache-dir /home/gary/dev/inferno/.agents/worktrees/slot-20/core/.zig-cache --global-cache-dir /home/gary/.cache/zig --name test --zig-lib-dir /usr/lib/zig0.14/lib/ --listen=- 
+Build Summary: 14/17 steps succeeded; 1 failed
+test-attn-ew transitive failure
++- run test transitive failure
+   +- zig test ReleaseSafe native 1 errors
+error: the following build command failed with exit code 1:
+/home/gary/dev/inferno/.agents/worktrees/slot-20/core/.zig-cache/o/4870e9705dc3ca774cdffa544266e3f4/build /usr/lib/zig0.14/bin/zig /usr/lib/zig0.14/lib /home/gary/dev/inferno/.agents/worktrees/slot-20/core /home/gary/dev/inferno/.agents/worktrees/slot-20/core/.zig-cache /home/gary/.cache/zig --seed 0x94c76be6 -Z5cfda3f06dd59876 test-attn-ew

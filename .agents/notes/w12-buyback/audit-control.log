@@ -1,0 +1,1 @@
+perfbench: stale-binary: this binary was built from core stamp f1f7e4b2c838f664, but core/src is now d8c8e2f88eca4169. Rebuild (`cargo build --release`) before measuring; a number from a stale binary is a wrong number. Set INFERNO_ALLOW_STALE=1 only to run code you are not measuring.

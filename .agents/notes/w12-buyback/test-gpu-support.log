@@ -1,0 +1,25 @@
+test-gpu-support
++- run test
+   +- zig test ReleaseSafe native 2 errors
+src/model/exec.zig:3466:31: error: expected type 'bool', found 'error{HyperHc8ModeInvalid}!bool'
+        if (!hyper_hc8.enabled()) return;
+             ~~~~~~~~~~~~~~~~~^~
+src/model/exec.zig:3466:31: note: cannot convert error union to payload type
+src/model/exec.zig:3466:31: note: consider using 'try', 'catch', or 'if'
+src/weights/shard.zig:2707:37: error: expected type 'bool', found 'error{HyperHc8ModeInvalid}!bool'
+        .hc8 = if (hyper_hc8.enabled()) blk: {
+                   ~~~~~~~~~~~~~~~~~^~
+src/weights/shard.zig:2707:37: note: cannot convert error union to payload type
+src/weights/shard.zig:2707:37: note: consider using 'try', 'catch', or 'if'
+referenced by:
+    plan: src/weights/shard.zig:2309:41
+    test.the real checkpoint's layer-split plan gives each rank its own layers: src/weights/shard.zig:4545:33
+    1 reference(s) hidden; use '-freference-trace=3' to see all references
+error: the following command failed with 2 compilation errors:
+/usr/lib/zig0.14/bin/zig test -fPIC -OReleaseSafe --dep generated_cubins --dep golden_quant_nvfp4 --dep golden_quant_fp8_blockwise --dep fixtures_dir -Mroot=/home/gary/dev/inferno/.agents/worktrees/slot-20/core/src/c_api.zig -Mgenerated_cubins=/home/gary/dev/inferno/.agents/worktrees/slot-20/core/.zig-cache/o/4d87147c04bf0d9b07858640fd3468b7/generated_cubins.zig -Mgolden_quant_nvfp4=/home/gary/dev/inferno/.agents/worktrees/slot-20/tests/golden/quant/nvfp4_case.safetensors -Mgolden_quant_fp8_blockwise=/home/gary/dev/inferno/.agents/worktrees/slot-20/tests/golden/quant/fp8_blockwise_case.safetensors -Mfixtures_dir=/home/gary/dev/inferno/.agents/worktrees/slot-20/core/.zig-cache/c/6d1e93f5ac7b25af65d06c54a29e294b/options.zig -lc --test-filter kernels.ple. --test-filter kernels.gdn. --test-filter model.tiny_check. --test-filter model.exec. --test-filter model.generate. --test-filter model.load. --test-filter model.glue. --test-filter model.loaded. --test-filter model.handles. --test-filter model.runtime_check. --test-filter model.state. --test-filter model.snapshot. --test-filter model.checkpoint. --test-filter hw. --test-filter weights.shard. --test-filter weights.load_api. --test-filter mem.module_reserve. --cache-dir /home/gary/dev/inferno/.agents/worktrees/slot-20/core/.zig-cache --global-cache-dir /home/gary/.cache/zig --name test --zig-lib-dir /usr/lib/zig0.14/lib/ --listen=- 
+Build Summary: 14/17 steps succeeded; 1 failed
+test-gpu-support transitive failure
++- run test transitive failure
+   +- zig test ReleaseSafe native 2 errors
+error: the following build command failed with exit code 1:
+/home/gary/dev/inferno/.agents/worktrees/slot-20/core/.zig-cache/o/4870e9705dc3ca774cdffa544266e3f4/build /usr/lib/zig0.14/bin/zig /usr/lib/zig0.14/lib /home/gary/dev/inferno/.agents/worktrees/slot-20/core /home/gary/dev/inferno/.agents/worktrees/slot-20/core/.zig-cache /home/gary/.cache/zig --seed 0x91869875 -Z4a8d72e7837dae40 test-gpu-support
