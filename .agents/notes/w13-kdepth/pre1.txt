@@ -1,0 +1,8 @@
+2026-12-19T22:43:37+00:00
+2.12 1.02 0.74 2/766 2930943
+2 MiB
+2 MiB
+2 MiB
+2 MiB
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4839        1330           0       58724       59359
