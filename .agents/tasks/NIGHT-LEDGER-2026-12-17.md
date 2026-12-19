@@ -1669,3 +1669,21 @@ ids, lane-gate.
   pre-existing budget mismatch as MOESEAM).
 - Note: A2's −0.947 overlaps the MoE-internal host-blocked half and per-layer marker events — do NOT add
   MOESEAM and A2 deltas blindly; the stack needs its own paired measurement.
+
+## 16:40 (12-19) — W13-BUY B-RN gate: 0.05581 — FAILS by 0.00013; T=66 statistic has a ~+0.001 perturbation floor
+
+- **B-RN arm** (dense f16 scales with codes rounded against the stored f16 scale, commit 205050e):
+  T=66 100-chunk **KLD mean 0.05581** vs control 0.05482 → Δ **+0.000991** (rows SE 0.000504, z 1.97;
+  chunk SE 0.000578, z 1.72; bootstrap CI [−0.000084, +0.002151]; trimmed 5 % +0.000470; 47/100 chunks
+  worse). **0.00013 OUTSIDE the bar** → `INFERNO_Q8_SCALES_F16` stays OFF. Control leg in the same
+  lock reproduced 0.05482 (rows md5 identical).
+- Speed: paired decode burst control 1,291.030 → arm 1,255.310 ms = **−0.558 ms/token (−2.77 %)**.
+- Digest ×2 0fbd2d6b82aea526 ✔, 64-step ids identical ✔, test-gemm-gemv ✔.
+- **The finding that outranks the arm**: B-RN cut W11-Q8S's +0.00127 to +0.00099 — the coherent-scale
+  component was only ~0.00028 (22 %), not the cost. The arm's per-row delta correlates 0.573/0.468/
+  0.455/0.551 with q8s/hc8/down/up → **a 5-arm common mode +0.001447 (chunk z 3.00)**: the T=66
+  100-chunk statistic pays ≈ **+0.001 KLD for ANY fresh weight re-quantisation of this size,
+  independent of error energy E**.
+- Consequence: the bar margin is 0.00086 < the floor → **no weight re-quantisation arm can pass the
+  T=66 gate as it stands**; the earlier rejections (Q8S +0.00127, hc8 full/down/up) may be floor, not E.
+  Needs a placebo/no-op re-quantisation arm to separate instrument artifact from real common cost.
