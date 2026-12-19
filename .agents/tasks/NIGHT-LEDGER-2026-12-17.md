@@ -1493,3 +1493,18 @@ The nohup'd queue ran to completion (03:47 up-only batch; 03:49–04:00 W13-ROUT
 ### Model policy
 - Operator 11:37: **use DeepSeek V4.1 Flash workers from the `opencode-go` provider going forward**
   (model `opencode-go/deepseek-v4.1-flash`); synthetic 429s remain the reason the subagents died.
+
+## 11:50 (12-19) — operator: "we need more measurement it seems" → W13-BMEAS + W13-OMEAS dispatched (deepseek-flash)
+
+- W13-CLOSE (opencode-go/deepseek-v4.1-flash) landed the overnight housekeeping: slot-20 b91db70/322da93
+  (up-only hc8 0.05695 note + logs), slot-18 3437b15 (Q8S T=66 0.05609 note), slot-16 1ee7056/5f57cae
+  (test-multi-ranks compiles; A1 gate note). All pushed.
+- **W13-BMEAS** (slot-19, `751acd11`, deepseek-flash): measure BASALT on this box now —
+  `/home/gary/opt/basalt/bin/basalt-bench --model /home/gary/opt/basalt/models/Qwen3.8-FN-NVFP4-DQ8.basalt
+  --gpu 0,1,2,3 -t conv,struct,prose --spec 0 --seed 42 -r 2 -o json` + `--decode-timing` (their
+  per-stage fixed/per-token at T=1) + our same-session control burst. Replaces the "implied/not
+  published" cells in COMPONENT-VS-BASALT-2026-12-19.md.
+- **W13-OMEAS** (slot-16, `10a03cc9`, deepseek-flash): (1) graph S0a done right with a device-bound
+  probe population (512×256 fill) → ns/node and projected ms for 1,027 launches; (2) MoE-internal
+  seams 0.85 ms — artifact or real (smallest instrument); (3) A1 paired wall delta (control
+  pre-A1 commit vs A1 default, 3× each).
