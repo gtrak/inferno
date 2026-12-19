@@ -2904,9 +2904,13 @@ constexpr uint32_t route_no_slot = 0xFFFFFFFFu;
 // arithmetic.
 //
 // **A miss is written, not refused.** A selected expert whose directory entry
-// is `route_no_slot` sets `status[0]` and leaves a zeroed record, so nothing
-// the host might have launched can fault on a pointer this kernel invented; the
-// host reads the flag and takes the eager path for the whole layer.
+// is `route_no_slot` sets `status[0]` and writes an **inert** record: the
+// destination row the product would write is set as usual, every pointer and
+// scale is zero, and `x == nullptr` is what the two grouped GEMV kernels test
+// before staging an activation - they zero the destination row and read
+// nothing through a pointer this kernel did not resolve. That is what lets a
+// no-readback step (A2) launch the products before the host knows the route
+// missed: the void token stays finite and the end-of-step flag reruns it.
 //
 // **`status[0]` is cleared here, not by the host.** One launch, one flag: the
 // clearing store is thread 0's and comes before the barrier every miss's
@@ -2938,11 +2942,15 @@ moe_route_resolve(const uint32_t *__restrict__ indices,
     const int64_t entry = static_cast<int64_t>(local_layer) * owners + id;
     const uint32_t slot = slab_dir[entry];
     const int64_t act_row = static_cast<int64_t>(i) * intermediate;
+    const int64_t destination =
+        expert_layout != 0 ? static_cast<int64_t>(id) : static_cast<int64_t>(i);
     if (slot == route_no_slot) {
         atomicOr(&status[0], 1u);
         status[1 + i] = route_no_slot;
         pairs[i] = RouteGroupPair{};
+        pairs[i].y = act + act_row;
         groups[i] = RouteGroup{};
+        groups[i].y = expert_out + destination * hidden;
         return;
     }
     status[1 + i] = slot;
@@ -2968,8 +2976,6 @@ moe_route_resolve(const uint32_t *__restrict__ indices,
     // whose pair stops sharing it, which is what lets the record carry one.
     pairs[i].gate_scale_2 = gate_up_scale;
     pairs[i].up_scale_2 = gate_up_scale;
-    const int64_t destination =
-        expert_layout != 0 ? static_cast<int64_t>(id) : static_cast<int64_t>(i);
     groups[i].w_packed = reinterpret_cast<const uint8_t *>(base + ext[8]);
     groups[i].w_scales = reinterpret_cast<const uint8_t *>(base + ext[9]);
     groups[i].x = act + act_row;
