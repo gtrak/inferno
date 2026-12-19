@@ -2338,13 +2338,13 @@ const FetchLane = struct {
     landed: []cuda_context.Event,
 };
 
-/// One fetch-pool device slot's read marker: the compute stream's position
-/// after the most recent product that read the slot, and whether that record
-/// exists. `prefetch` waits this event before it overwrites the slot
-/// (`RefillOrder.slot_read`); a slot with no record has never been read on the
-/// compute stream, so it has no reader to wait for.
+/// One fetch-pool device slot's read state: whether the compute stream has
+/// read the slot since the last refill (its marker is armed on the tier's one
+/// `read_marker`), and whether it has ever been written. `prefetch` waits the
+/// marker before it overwrites an armed slot (`RefillOrder.slot_read`); a slot
+/// with no record has never been read on the compute stream, so it has no
+/// reader to wait for.
 const SlotRead = struct {
-    event: cuda_context.Event,
     armed: bool,
     /// Whether `prefetch` has ever written into this slot. A stream's ring
     /// comes round again every walk, so `displaced_slab == none` stops being a
@@ -2887,13 +2887,24 @@ pub const ExpertTier = struct {
     /// slots outside a provider batch. The pipelined forward waits the per-slot
     /// markers instead.
     compute_fence: cuda_context.Event,
-    /// Per fetch-pool device slot, indexed by `slot - hot_slot_count`: the
-    /// compute-stream event that last read the slot (`SlotRead`). This is
-    /// I-044's invariant in its actual scope - *a slot may be refilled only
-    /// after the compute stream has finished reading that slot* - and it is the
-    /// primary ordering for `prefetch`; `compute_fence` above is the fallback.
-    /// Hot arena slots are absent: they are never overwritten.
+    /// The one event that marks the compute stream's position after every
+    /// product batch that read one or more fetch-pool slots (`noteSlotReads`).
+    /// Every slot a batch read shares the same last-reader position, so one
+    /// record arms them all and `prefetch` waits this event before overwriting
+    /// an armed slot. This is I-044's invariant in its actual scope - *a slot
+    /// may be refilled only after the compute stream has finished reading that
+    /// slot* - and it is the primary ordering for `prefetch`; `compute_fence`
+    /// above is the fallback. Hot arena slots are never armed: they are never
+    /// overwritten.
+    read_marker: cuda_context.Event,
+    /// Per fetch-pool device slot, indexed by `slot - hot_slot_count`: whether
+    /// that slot is armed on `read_marker` (`SlotRead`). A read marker records
+    /// stream position, not per-slot state, so the event itself is shared.
     slot_read: []SlotRead,
+    /// Recordings made on `read_marker` since init: one per read batch, except
+    /// the probe/test entry points. Kept so a test can assert a batch arms all
+    /// its slots with one record instead of one record per slot.
+    slot_read_records: u64,
     /// Per host slot, only when the tier is pinned-host-slot backed rather than
     /// mapping backed: the event recording the last writeback queued into it,
     /// and whether the host has since waited for that event. I-044's rule — *a
@@ -3313,10 +3324,15 @@ pub const ExpertTier = struct {
         tier.open_timing = fetch_timing_slots;
         tier.compute_fence = try cuda_context.Event.create();
         errdefer tier.compute_fence.destroy();
-        // One read marker per fetch-pool slot: the primary refill ordering.
-        // A hot arena slot is never overwritten, so it needs none - **unless the
-        // tier is a stream**, whose ring covers the hot region too and therefore
-        // carries one marker per device slot (`slotReadIndex`).
+        // One read marker event for every fetch-pool slot: a batch's products
+        // are queued together, so all slots that batch read share one last
+        // reader position and one `cuEventRecord` arms them. A hot arena slot
+        // is never overwritten, so it needs no state - **unless the tier is a
+        // stream**, whose ring covers the hot region too and therefore carries
+        // one entry per device slot (`slotReadIndex`).
+        tier.read_marker = try cuda_context.Event.create();
+        errdefer tier.read_marker.destroy();
+        tier.slot_read_records = 0;
         const pool_slots: usize = tier.device_slot_count - tier.hot_slot_count;
         assert(pool_slots > 0);
         const marker_slots: usize = if (streaming)
@@ -3325,19 +3341,8 @@ pub const ExpertTier = struct {
             pool_slots;
         tier.slot_read = try std.heap.page_allocator.alloc(SlotRead, marker_slots);
         errdefer std.heap.page_allocator.free(tier.slot_read);
-        var read_ready: usize = 0;
-        errdefer {
-            while (read_ready > 0) {
-                read_ready -= 1;
-                tier.slot_read[read_ready].event.destroy();
-            }
-        }
-        while (read_ready < marker_slots) : (read_ready += 1) {
-            tier.slot_read[read_ready] = .{
-                .event = try cuda_context.Event.create(),
-                .armed = false,
-                .written = false,
-            };
+        for (tier.slot_read) |*read| {
+            read.* = .{ .armed = false, .written = false };
         }
         var lane_ready: usize = 0;
         errdefer tier.deinitLanes(lane_ready);
@@ -3473,9 +3478,6 @@ pub const ExpertTier = struct {
     fn deinitPipeline(tier: *ExpertTier) void {
         assert(tier.lanes.len == lane_count);
 
-        for (tier.slot_read) |*read| {
-            read.event.destroy();
-        }
         std.heap.page_allocator.free(tier.slot_read);
         tier.deinitHostWatch(tier.host_written.len);
         std.heap.page_allocator.free(tier.host_clean);
@@ -3483,6 +3485,7 @@ pub const ExpertTier = struct {
         tier.deinitTimings(fetch_timing_slots);
         tier.deinitLanes(lane_count);
         tier.compute_fence.destroy();
+        tier.read_marker.destroy();
     }
 
     /// Frees the first `count` lanes: events, bounces, and the streams the tier
@@ -3622,31 +3625,53 @@ pub const ExpertTier = struct {
         return tier.deviceSlot(slot);
     }
 
-    /// Records, on the **compute** stream, the position after the products
-    /// that read `slot`. A later `prefetch` that overwrites this slot waits
-    /// this event (`RefillOrder.slot_read`) instead of the global fence, which
-    /// is I-044's invariant at its actual scope: only the slot being refilled
-    /// has to be idle, not the whole compute queue.
+    /// Records, on the **compute** stream, one marker after the products that
+    /// read every slot in `slots`, and arms each of those slots on it. A later
+    /// `prefetch` that overwrites any armed slot waits this marker
+    /// (`RefillOrder.slot_read`) instead of the global fence, which is I-044's
+    /// invariant at its actual scope: only the slots being refilled have to be
+    /// idle, not the whole compute queue.
     ///
-    /// The caller must call this once per batch, after every product of the
-    /// batch is queued and before the next `prepare` can plan an eviction. A
-    /// hot arena slot is refused: it is never overwritten, so it has no marker.
-    /// Re-recording is the normal case - the slot's next reader moves its
-    /// marker forward - and an already enqueued lane wait keeps the record it
-    /// captured when it was queued (`cuStreamWaitEvent`).
+    /// **One record serves every slot the batch read.** The batch's products
+    /// are queued together and the next `prepare` cannot plan an eviction until
+    /// this call returns, so all those slots share the same last-reader
+    /// position; recording one event instead of one per slot turns a routed
+    /// layer's 9-10 `cuEventRecord` calls into one. Re-recording is the normal
+    /// case - a later reader moves `read_marker` forward - and an already
+    /// enqueued lane wait keeps the record it captured when it was queued
+    /// (`cuStreamWaitEvent`). A hot arena slot is refused: it is never
+    /// overwritten, so it has no marker.
+    pub fn noteSlotReads(
+        tier: *ExpertTier,
+        slots: []const u32,
+        compute: *const cuda_context.Stream,
+    ) TierError!void {
+        assert(slots.len > 0);
+        assert(@intFromPtr(compute.handle) != 0);
+        for (slots) |slot| {
+            assert(tier.stream or slot >= tier.hot_slot_count);
+            assert(slot < tier.device_slot_count);
+            assert(slotReadIndex(tier, slot) < tier.slot_read.len);
+        }
+
+        try tier.read_marker.record(compute);
+        tier.slot_read_records += 1;
+        for (slots) |slot| {
+            const read = &tier.slot_read[slotReadIndex(tier, slot)];
+            read.armed = true;
+            assert(read.armed);
+        }
+    }
+
+    /// `noteSlotReads` for one slot: still one record, so the single-slot call
+    /// sites and tests keep the same rule.
     pub fn noteSlotRead(
         tier: *ExpertTier,
         slot: u32,
         compute: *const cuda_context.Stream,
     ) TierError!void {
-        assert(tier.stream or slot >= tier.hot_slot_count);
-        assert(slot < tier.device_slot_count);
-        assert(@intFromPtr(compute.handle) != 0);
-
-        const read = &tier.slot_read[slotReadIndex(tier, slot)];
-        try read.event.record(compute);
-        read.armed = true;
-        assert(read.armed);
+        const one = [_]u32{slot};
+        try tier.noteSlotReads(&one, compute);
     }
 
     /// The wait a refill of `move`'s device slot must enqueue before its first
@@ -3707,16 +3732,17 @@ pub const ExpertTier = struct {
         assert(tier.slot_read[slotReadIndex(tier, device_slot)].written);
     }
 
-    /// The read marker of one fetch-pool slot. Only meaningful when
-    /// `refillOrder` says `.slot_read`.
+    /// The read marker for an armed fetch-pool slot. Only meaningful when
+    /// `refillOrder` says `.slot_read`; every armed slot shares `read_marker`.
     pub fn slotReadEvent(
         tier: *const ExpertTier,
         device_slot: u32,
     ) *const cuda_context.Event {
         assert(tier.stream or device_slot >= tier.hot_slot_count);
         assert(device_slot < tier.device_slot_count);
+        assert(tier.slot_read[slotReadIndex(tier, device_slot)].armed);
 
-        return &tier.slot_read[slotReadIndex(tier, device_slot)].event;
+        return &tier.read_marker;
     }
 
     /// The `slot_read` entry of a device slot. A stream overwrites the load
@@ -6538,6 +6564,78 @@ test "a refill waits its own slot's read marker, not the global fence" {
     try std.testing.expect(equalPattern(fetched, 0xc2));
     try std.testing.expect(equalPattern(tier.hostSlotBytes(moves[0].host_slot), 0xa0));
     try tier.swap.verify();
+}
+
+test "one read marker arms every slot a batch read" {
+    var devices: [cuda_driver.device_count_max]cuda_driver.Device = undefined;
+    const queried = cuda_driver.query_devices(devices[0..]);
+    const device_count = queried catch |err| switch (err) {
+        error.driver_library_missing => return error.SkipZigTest,
+        else => return err,
+    };
+    if (device_count < 1) {
+        return error.SkipZigTest;
+    } else {
+        assert(device_count >= 1);
+    }
+
+    const context = try cuda_context.Context.retain(&devices[0]);
+    defer context.release();
+    try context.set_current();
+
+    const geometry = SlabGeometry{
+        .slab_count = 4,
+        .slab_bytes = slab_bytes,
+        .slab_stride_bytes = placement.expertSlabStrideBytes(),
+    };
+    var tier = try ExpertTier.init(std.testing.allocator, geometry, 2, 2);
+    defer tier.deinit(std.testing.allocator);
+
+    const compute = try cuda_context.Stream.create();
+    defer compute.destroy();
+
+    // Both pool slots have no record yet: a displaced slot takes the fence.
+    try std.testing.expectEqual(
+        RefillOrder.compute_fence,
+        tier.refillOrder(testAddress(0), 0),
+    );
+    try std.testing.expectEqual(
+        RefillOrder.compute_fence,
+        tier.refillOrder(testAddress(1), 1),
+    );
+
+    // Arming one slot records once and leaves the other slot unarmed.
+    const before = tier.slot_read_records;
+    try tier.noteSlotRead(0, &compute);
+    try std.testing.expectEqual(before + 1, tier.slot_read_records);
+    try std.testing.expectEqual(
+        RefillOrder.slot_read,
+        tier.refillOrder(testAddress(0), 0),
+    );
+    try std.testing.expectEqual(
+        RefillOrder.compute_fence,
+        tier.refillOrder(testAddress(1), 1),
+    );
+
+    // A batch that read two slots arms both with one more record, and both
+    // wait the same marker event.
+    const batch = [_]u32{ 0, 1 };
+    try tier.noteSlotReads(&batch, &compute);
+    try std.testing.expectEqual(before + 2, tier.slot_read_records);
+    try std.testing.expectEqual(
+        RefillOrder.slot_read,
+        tier.refillOrder(testAddress(0), 0),
+    );
+    try std.testing.expectEqual(
+        RefillOrder.slot_read,
+        tier.refillOrder(testAddress(1), 1),
+    );
+    try std.testing.expect(tier.slotReadEvent(0) == tier.slotReadEvent(1));
+    // A free slot still holds nothing and waits nothing.
+    try std.testing.expectEqual(
+        RefillOrder.free_slot,
+        tier.refillOrder(SlabAddress.none, 0),
+    );
 }
 
 test "the fetch attribution reports one forward, not the process" {

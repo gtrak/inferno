@@ -7614,6 +7614,19 @@ pub const Model = struct {
                 .expert_layout = self.state.combine_layout == .expert,
             },
         );
+        // **The shared expert is route-independent, so it is queued before
+        // the readback wait.** Its three launches read `stream_in` and write
+        // only their own buffers; the resolver writes the tables and the
+        // status record, and the routed products read those. Queuing the
+        // shared chain here, while the device is still running the router and
+        // resolver, keeps the host ahead of its 12.6 + 0.3 + 6.3 us of device
+        // work instead of racing it launch-by-launch after the synchronise has
+        // drained the queue (W13-OMEAS §2.3's two seams, ~0.5 ms/token).
+        // A miss still takes the eager path below, which queues the same
+        // shared launches after its own prepare; the same values are written
+        // twice, so the arithmetic and the combine's input are unchanged.
+        try self.loadedSharedExpert(layer, tokens);
+        self.cost_family.setPhase(.routed_experts);
         // **The route readback, now the residency flag.** The same site and the
         // same one barrier per layer the ids paid; the record carries the
         // status word and the slots the booking call needs, so the host never
@@ -7643,11 +7656,6 @@ pub const Model = struct {
         // if the next slice is published by now its hop copy can move beside
         // the rest of the layer (`moeBlockRouted`'s own note).
         try self.pumpIncomingHop();
-        // The shared expert goes between the readback and the products, which
-        // is where I-060 put it: the products of the routed half are two
-        // launches over the tables the resolver already wrote.
-        try self.loadedSharedExpert(layer, tokens);
-        self.cost_family.setPhase(.routed_experts);
         try gemv.launchGemvNvfp4F32SplitGroupedGateUp(
             &self.gemv_kernels,
             &self.ple.stream,
