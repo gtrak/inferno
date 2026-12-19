@@ -8327,17 +8327,31 @@ pub const Model = struct {
         // The host's post-readback work on a single-token step
         // (`INFERNO_HOST_GAP`): a no-op unless the variable asked for it.
         self.exec_model.printHostGap(tokens);
+        // The MoE block's boundary-only device span (`INFERNO_MOE_SPAN`): a
+        // no-op unless the variable asked for it.
+        self.exec_model.printMoeSpan(tokens);
         // The per-layer cost table (`INFERNO_LAYER_COST`): the rows, then the
         // footer that closes the forward's wall against them.
         if (self.exec_model.cost.enabled) {
             const hop_ns = (self.exec_model.timings.handoff_ns - handoff_before) +
                 (self.exec_model.timings.hop_wait_ns - hop_wait_before);
-            self.printLayerCostRows(
-                &self.exec_model.cost,
-                if (self.tier) |*tier| tier else null,
-                if (self.forward_provider) |*provider| provider else null,
-                tokens,
-            );
+            // **The family arm prints its rows on the one recorded forward
+            // only.** `INFERNO_LAYER_FAMILY` brackets one forward of the burst
+            // and attributes its rows; printing the per-layer rows of the other
+            // forwards is a 48-line-per-rank-per-forward storm (W13-GAP §5.4:
+            // +4.9 ms/token on the burst median, 7.8 MB a log). The
+            // per-layer arm alone (`INFERNO_LAYER_COST=1`, family off) is
+            // unchanged and still prints every forward's rows.
+            if (!self.exec_model.cost_family.enabled or
+                self.exec_model.cost_family.attributable())
+            {
+                self.printLayerCostRows(
+                    &self.exec_model.cost,
+                    if (self.tier) |*tier| tier else null,
+                    if (self.forward_provider) |*provider| provider else null,
+                    tokens,
+                );
+            }
             self.printLayerCostTotal(
                 &self.exec_model.cost,
                 tokens,

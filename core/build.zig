@@ -388,6 +388,30 @@ pub fn build(b: *std.Build) !void {
     );
     dense_fp8_step.dependOn(&run_dense_fp8_tests.step);
 
+    // W13-RELAY's entry point: the graph probes alone (`hw/graph.zig`: the
+    // graph surface, the per-node device turnaround a graph removes, and the
+    // two-stream capture fork). They live in the `gpu-support` shard beside
+    // minutes of other lanes' tests, and a capture probe is a test a lane
+    // re-runs several times while pricing a decode graph. Same shape as
+    // `test-dense-fp8` above: a convenience for iterating, never the gate
+    // (`zig build test` still runs all three through `gpu-support`).
+    const graph_tests = b.addTest(.{
+        .root_module = create_core_module(
+            b,
+            target,
+            optimize,
+            cubin_directory,
+            core_root_file,
+        ),
+        .filters = &.{"hw.graph."},
+    });
+    const run_graph_tests = b.addRunArtifact(graph_tests);
+    const graph_step = b.step(
+        "test-graph",
+        "Run the hw.graph. tests alone (the capture probes, W13-RELAY)",
+    );
+    graph_step.dependOn(&run_graph_tests.step);
+
     build_manifest(b, target, optimize);
     build_abi(b, target, optimize, cubin_directory);
 
