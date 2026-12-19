@@ -1608,3 +1608,23 @@ Gap list after the measurements (ms/token, addressable):
 
 Both lanes branch off 8f2ad22 (A1 tree), gate in one lock session each with paired 3×3 bursts, digest ×2,
 ids, lane-gate.
+
+## 14:35 (12-19) — W13-BUY done: the f16-scale mystery solved (coherent rescaling) → B-RN fix revives Q8S; hc8 buy-back closed at per-32
+
+- **The Q8S +0.00127 root cause**: `narrowScales` is round-to-nearest f16 and widened exactly — the cost is
+  **coherent block rescaling**: codes were chosen for the f32 scale then the stored f16 scale shifts every
+  weight in the block the same direction. Measured on real dense weights: E 42.1995 → 42.2502 (Δ+0.0508,
+  +0.12 %) → implied k = 0.0250/E = **745× the dense incoherent k (3.36e-5)**.
+  - **Fix B-RN**: round the codes against the stored f16 scale → E 42.2083 (Δ+0.0089), ~0.7 % code flips,
+    predicted ΔKLD ≈ 0 → T=66 ≈ 0.0548 (inside ≥0.0007), **−221.6 MB**, −0.59 ms/token already measured.
+    W13-BUY resumed to implement + T=66-gate it (paired control).
+- **Corrected sensitivities (KLD/E)**: dense incoherent 1.87–5.38e-5 (central 3.36e-5); dense coherent
+  f16 0.0250; hyper hc8 on the T=66 mirror: full 9.95e-6, down 3.10e-5 (3.12×), up 1.74e-5 (1.75×),
+  non-additive (down+up = 2.08× full; interaction −0.00175). All four gates share a rank-1 row mode
+  (+0.00156, chunk z 3.15) explaining 52–72 % of the arm variance; mean |Δdlogp| 0.0545–0.0580 nats.
+- **hc8 buy-back verdict**: no dense buy-back with net-positive bytes affords hc8/32 (best leaves 0.05602,
+  0.00034 outside, at +153 MB net). Fine-block hc8 re-priced: per-16 outside; per-8 mixed; per-4 mixed;
+  only **hc8 per-4 + per-block affine** (E −38.5 %, +39.7 MB/token) is inside all anchors
+  (0.05508–0.05564, margins 0.00004–0.00060), net ~278 MB — thin and the deepest build.
+- Quantiser scan: clipping α<1 monotonically worse; RN vs cover −0.15 %; per-row mean offset −2.5 % E
+  (+2 MB); per-block affine −38.5 % E.
