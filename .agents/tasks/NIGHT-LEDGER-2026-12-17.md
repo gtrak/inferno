@@ -1737,3 +1737,15 @@ accept iff CI includes 0 — basalt's own standard, their per-switch CIs are ±0
 candidate that flips under the rule. Caveats: point estimate 0.05581 is 0.00013 above the bar; code on
 lane/w13-buy (205050e/4318d91) not on main; the +0.001 is a real saturated convexity bias, so
 acceptance at n=100 is basalt-CI-standard, not proof — a 200–400-chunk paired leg would settle it.
+
+## 19:15 (12-19) — operator: "quality parity to basalt with more speed, whatever it takes" → W13-STACK dispatched
+
+Target restated: KLD at parity (≤ basalt 0.05568; our default 0.05482; B-RN 0.05581 = parity within CI)
+AND raw decode speed < basalt served 16.78–17.03 ms/token (or expert tier 16.32–16.57).
+Stack arithmetic from 19.94 (50.2 t/s): A1 −0.247 → 19.69; MOESEAM −0.574 → 19.12; B-RN −0.558 → 18.56
+(53.9 t/s); A2 −0.947 (if it stacks cleanly past MOESEAM) → ~17.6 (56.8 t/s); then the small items
+(selection readback 0.18, bf16 grid 0.15–0.2, transitions).
+**W13-STACK** (slot-16 `9a875333`, deepseek-flash): branch lane/w13-stack off 183ba9c; merge
+lane/w13-route-4x (A1+OMEAS), lane/w13-moeseam (A+B), cherry-pick the B-RN dense fix from lane/w13-buy
+and flip `INFERNO_Q8_SCALES_F16` default ON, merge lane/w13-a2-4x (A2 default off); gate (digest ×2,
+ids, lane-gate) and measure 3-way paired bursts: trunk vs stack vs stack+A2.
