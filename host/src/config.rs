@@ -468,6 +468,11 @@ const FOREIGN_VARIABLES: [(&str, &str); 69] = [
          depth is refused, which is the mention this registry exists to answer",
     ),
     ("probe_repeats", "core/bench/main.zig"),
+    (
+        "q8_scales_f16",
+        "core/weights/dense_int8.zig: the Q8_0 scale-width arm (f32 -> f16, \
+         default off, W11-Q8S)",
+    ),
     ("quality_trace", "host/tests/real_quality.rs input"),
     ("route_audit", "core/model/exec.zig"),
     ("route_stats", "core/model/{exec,loaded}.zig"),
