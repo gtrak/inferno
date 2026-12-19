@@ -1,0 +1,111 @@
+attn_down 0.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 0.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 0.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 0.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 1.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 1.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 1.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 1.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 2.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 2.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 2.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 2.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 3.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 3.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 3.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 3.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 4.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 4.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 4.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 4.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 5.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 5.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 5.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 5.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 6.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 6.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 6.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 6.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 7.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 7.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 7.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 7.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 8.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 8.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 8.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 8.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 9.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 9.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 9.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 9.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 10.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 10.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 10.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 10.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 11.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 11.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 11.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 11.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 12.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 12.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 12.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 12.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 13.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 13.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 13.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 13.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 14.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 14.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 14.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 14.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 15.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 15.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 15.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 15.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 16.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 16.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 16.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 16.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 17.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 17.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 17.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 17.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 20.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 20.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 20.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 20.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 21.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 21.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 21.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 21.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 24.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 24.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 24.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 24.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 31.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 31.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 31.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 31.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 36.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 36.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 36.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 36.mlp_hyper_connection.input_mix_weight_up.weight done
+attn_down 47.attn_hyper_connection.input_mix_weight_down.weight done
+attn_up 47.attn_hyper_connection.input_mix_weight_up.weight done
+mlp_down 47.mlp_hyper_connection.input_mix_weight_down.weight done
+mlp_up 47.mlp_hyper_connection.input_mix_weight_up.weight done
+mixer_down model.language_model.hyper_connection_mixer.input_mix_weight_down.weight done
+mixer_up model.language_model.hyper_connection_mixer.input_mix_weight_up.weight done
+
+| variant | E raw | E mirror |
+| hc8_4_cover            |    38.96 |    42.24 |
+| hc8_8_cover            |    68.86 |    74.20 |
+| hc8_32_block_affine    |    94.67 |   101.53 |
+| hc8_16_cover           |   106.76 |   113.84 |
+| hc8_32_row_mean        |   149.97 |   158.45 |
+| hc8_32_tensor_mean     |   153.30 |   161.87 |
+| hc8_32_rn              |   153.62 |   162.06 |
+| hc8_32_cover           |   153.85 |   162.18 |
+| hc8_32_row_mid         |   183.88 |   192.08 |
+| hc8_32_tensor_mid      |  1423.56 |  1431.13 |
+exit=0
