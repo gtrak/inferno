@@ -1508,3 +1508,33 @@ The nohup'd queue ran to completion (03:47 up-only batch; 03:49–04:00 W13-ROUT
   probe population (512×256 fill) → ns/node and projected ms for 1,027 launches; (2) MoE-internal
   seams 0.85 ms — artifact or real (smallest instrument); (3) A1 paired wall delta (control
   pre-A1 commit vs A1 default, 3× each).
+
+## 12:18 (12-19) — basalt RAW measured on this box (basalt-bench --spec 0, seed 42, r 2, 180 W)
+
+Logs `.agents/worktrees/slot-19/.agents/tasks/w13-bmeas-logs/` (W13-BMEAS session 11:53–12:09).
+
+| --spec 0 fixture | rep1 t/s | rep2 t/s | mean | ms/window |
+|---|---:|---:|---:|---:|
+| prose | 60.43 | 60.85 | **60.64** | 16.547 / 16.435 |
+| struct | 56.01 | 60.34 | 58.17 | 17.855 / 16.572 |
+| conv | 46.93 | 61.26 | 54.10 | 21.306 / 16.324 |
+
+- **Our same-session control: 1299.102 ms/64 = 20.298 ms/token (49.3 t/s)**. Same-session raw gap =
+  **3.8–3.9 ms/token (1.23–1.24×)** vs their 16.43–16.55 (prose). Their raw = ~60.6 t/s prose,
+  NOT 62–65 (the 0.3.0 changelog figure was an older build).
+- Spec 8 sanity: prose 102.72 (matches pp4 102), struct 161.05, conv 104.52; accept 63.0–63.8 %
+  prose / 97.0–97.3 % struct / 65.7–69.5 % conv; T 2.33 / 7.4–7.8 / 2.6–2.8.
+- **Their own decode timing at spec 0 (prose):** 16.43 ms/window, T=1.00 = verify 15.58
+  (GPU-reach wait 12.19 + per-layer host 1.74 [plan 0.09 actq 0.01 jobs 0.01 CPU 1.61] + stage 0.62)
+  + commit/emit 0.00 + draft 0.02; per layer-window: CPU experts 0.20 (0.20 entries), VRAM hits 2.95,
+  PCIe 0.00, peer GPU 2.43 (pool waits 0.00). ~1.0 + 0.8 ms unlisted in the two sums.
+- **Architecture facts their log prints:** multi-gpu ms/window: **expert tier 24.4**, layer split
+  28.3, tensor parallel 22.8 (not built) → they pick the **expert tier** (not layer split);
+  **"captured the 1-token window (225 programmatic dependent launches)"** — they replay a captured
+  per-window graph with PDL! (and the 2-token window too). So their route is device-side and the
+  per-window graph is real on this stack.
+
+## W13-OMEAS in flight (12:14–)
+- graph device-bound probes (4096x1 / 16384x1 / 512x256) running; paired A1 wall interleaved
+  3× each: pair 1 control 1298.324 ms vs A1 arm 1282.547 ms (20.286 → 20.040 = **−0.247 ms**);
+  MoE-internal seam test in the same batch.
