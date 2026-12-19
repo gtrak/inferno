@@ -1,0 +1,102 @@
+gpu-lock: acquired whole box (2026-12-19T22:01:29+00:00, busiest card 2 MiB)
+=== window open 2026-12-19T22:01:29+00:00 load 1.70 0.72 0.32 1/763 2904838 ===
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4616        1134           0       59143       59582
+--- perfbench decode (stack default) ---
+dense fp8: hash 30a434fcbf59556fde6afba7807624f1f4c848a65130312fa68e1c1dfde9f23d
+decode ids (65): 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198
+perfbench: decode rank 0: burst 1205.4 ms = 18.835 ms/token, moe 3.827 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 1: burst 1205.6 ms = 18.837 ms/token, moe 3.084 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 2: burst 1205.5 ms = 18.837 ms/token, moe 2.483 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 3: burst 1206.1 ms = 18.845 ms/token, moe 3.114 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 0: burst 1204.8 ms = 18.825 ms/token, moe 3.827 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 1: burst 1204.8 ms = 18.825 ms/token, moe 3.076 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 2: burst 1204.8 ms = 18.825 ms/token, moe 2.487 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 3: burst 1205.3 ms = 18.833 ms/token, moe 3.102 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 0: burst 1206.2 ms = 18.847 ms/token, moe 3.816 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 1: burst 1206.2 ms = 18.846 ms/token, moe 3.063 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 2: burst 1206.2 ms = 18.846 ms/token, moe 2.466 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 3: burst 1206.6 ms = 18.853 ms/token, moe 3.073 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 0: burst 1208.6 ms = 18.884 ms/token, moe 3.822 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 1: burst 1208.7 ms = 18.885 ms/token, moe 3.084 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 2: burst 1208.5 ms = 18.883 ms/token, moe 2.522 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 3: burst 1209.1 ms = 18.893 ms/token, moe 3.094 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 0: burst 1204.2 ms = 18.816 ms/token, moe 3.832 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 1: burst 1204.2 ms = 18.816 ms/token, moe 3.097 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 2: burst 1204.1 ms = 18.814 ms/token, moe 2.476 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 3: burst 1204.8 ms = 18.825 ms/token, moe 3.081 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 0: burst 1207.0 ms = 18.860 ms/token, moe 3.803 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 1: burst 1206.3 ms = 18.848 ms/token, moe 3.073 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 2: burst 1206.8 ms = 18.857 ms/token, moe 2.476 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+perfbench: decode rank 3: burst 1207.5 ms = 18.867 ms/token, moe 3.084 ms/token, cold fetches 0.0/token, fetch 0.000 GB at 0.00 GB/s over 0.000 ms span, assemble 0.000 ms, exposed 0.000 ms/token, overlapped 0.000 ms/token
+decode: median 1210.687 ms, p10 1209.248 ms, p90 1212.681 ms over 6 samples
+  per token gpu 1.088 [1.086, 1.090] J/tok  cpu 1.316 [1.277, 1.430] J/tok  total 2.403 [2.366, 2.518] J/tok
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 3.1 ms; whole forward 18.9 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+--- server throughput ---
+test the_drafted_arms_serve_the_control_text_and_the_window_reports_their_walls has been running for over 60 seconds
+=== arm: off (load 2.44) ready at 0.0 s
+  off                        A (24 tok): TTFT   521.3 ms  TPOT   19.1 ms  decode  52.41 tok/s  (load 2.53)
+  off                        B (24 tok): TTFT   534.0 ms  TPOT   19.0 ms  decode  52.76 tok/s  (load 2.44)
+  off               structured (32 tok): TTFT   434.3 ms  TPOT   19.8 ms  decode  50.46 tok/s  (load 2.52)
+  off counters: rounds 0, drafts 0, accepted 0, emitted 0, acceptance 0.000, ids/round 0.00, depth 0.00, refills 0 (0.000 ms), verify 0.0 ms, draft 0.0 ms, draft prefill 0.0 ms
+=== arm: mtp k=2 adaptive (load 3.69) ready at 0.0 s
+  mtp k=2 adaptive           A (24 tok): TTFT   561.5 ms  TPOT   14.1 ms  decode  71.00 tok/s  (load 3.27)
+  mtp k=2 adaptive           B (24 tok): TTFT   576.6 ms  TPOT   14.9 ms  decode  67.12 tok/s  (load 3.16)
+  mtp k=2 adaptive  structured (32 tok): TTFT   721.2 ms  TPOT   18.0 ms  decode  55.46 tok/s  (load 3.29)
+  mtp k=2 adaptive counters: rounds 245, drafts 399, accepted 294, emitted 539, acceptance 0.737, ids/round 2.20, depth 1.63, refills 70 (0.108 ms), verify 13946.3 ms, draft 838.1 ms, draft prefill 2520.2 ms
+=== arm: suffix k=4 (load 2.52) ready at 0.0 s
+  suffix k=4                 A (24 tok): TTFT   525.1 ms  TPOT   18.9 ms  decode  53.02 tok/s  (load 2.28)
+  suffix k=4                 B (24 tok): TTFT   538.4 ms  TPOT   18.9 ms  decode  52.84 tok/s  (load 2.16)
+  suffix k=4        structured (32 tok): TTFT   438.3 ms  TPOT   19.4 ms  decode  51.62 tok/s  (load 2.03)
+  suffix k=4 counters: rounds 455, drafts 224, accepted 112, emitted 567, acceptance 0.500, ids/round 1.25, depth 0.49, refills 28 (0.112 ms), verify 15724.0 ms, draft 0.0 ms, draft prefill 0.0 ms
+=== arm: auto (load 1.14) ready at 0.0 s
+  auto                       A (24 tok): TTFT   562.9 ms  TPOT   14.0 ms  decode  71.23 tok/s  (load 1.27)
+  auto                       B (24 tok): TTFT   576.8 ms  TPOT   14.7 ms  decode  68.16 tok/s  (load 1.23)
+  auto              structured (32 tok): TTFT   720.1 ms  TPOT   17.9 ms  decode  55.80 tok/s  (load 1.32)
+  auto counters: rounds 238, drafts 462, accepted 301, emitted 539, acceptance 0.652, ids/round 2.26, depth 1.94, refills 77 (0.106 ms), verify 13806.3 ms, draft 625.3 ms, draft prefill 2507.9 ms
+=== arm: off (bracket) (load 1.28) ready at 0.0 s
+  off (bracket)              A (24 tok): TTFT   521.4 ms  TPOT   18.8 ms  decode  53.07 tok/s  (load 1.66)
+  off (bracket)              B (24 tok): TTFT   534.3 ms  TPOT   18.9 ms  decode  52.99 tok/s  (load 1.71)
+  off (bracket)     structured (32 tok): TTFT   434.3 ms  TPOT   19.8 ms  decode  50.55 tok/s  (load 1.93)
+  off (bracket) counters: rounds 0, drafts 0, accepted 0, emitted 0, acceptance 0.000, ids/round 0.00, depth 0.00, refills 0 (0.000 ms), verify 0.0 ms, draft 0.0 ms, draft prefill 0.0 ms
+window closed (load 1.93); a window's ratios are quotable and its absolute rate is not (rule 16)
+test the_drafted_arms_serve_the_control_text_and_the_window_reports_their_walls ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 876.10s
+--- window closed 2026-12-19T22:18:09+00:00 load 1.93 1.81 1.51 1/765 2920620 ---
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4376        2539           0       57979       59822
+gpu-lock: released (status 0)
+
+=== derived per-request round counts (from the captured forward log; tokens = verified rows) ===
+arm               prompt      prompt_tok  requests  rounds/req  decoded_tok/req  T_stream  mean_depth  acc(over drafts)
+mtp k=2 adaptive  A           27          7         10          23               2.300     1.500       0.867
+mtp k=2 adaptive  B           28          7         10          23               2.300     1.700       0.765
+mtp k=2 adaptive  structured  199         7         15          31               2.067     1.667       0.640
+suffix k=4        A           27          7         23          23               1.000     0.000       (no suffix match)
+suffix k=4        B           28          7         23          23               1.000     0.000       (no suffix match)
+suffix k=4        structured  199         7         19          31               1.632     1.684       0.500 (56 of 133 rounds matched)
+auto              A           27          7         10          23               2.300     1.500       0.867
+auto              B           28          7         10          23               2.300     1.700       0.765
+auto              structured  199         7         14          31               2.214     2.429       0.500
+
+=== pcie cold-fetch traffic per request (GB, four ranks summed, from tier lines) ===
+arm    prompt      warm-up request (prefill+decode)   six timed samples (all)
+mtp    A           7.35                                0.00
+mtp    B           5.58                                0.00
+mtp    structured  17.20                               0.00
+suffix A           7.12                                0.00
+suffix B           5.63                                0.00
+suffix structured  17.89                               0.00
+auto   A           7.35                                0.00
+auto   B           5.58                                0.00
+auto   structured  17.58                               0.00
+off    A           7.12                                0.00
+off    B           5.63                                0.00
+off    structured  17.20                               0.00
+
+=== perfbench warm-up burst (discarded; cold) ===
+rank 0: 4684.0 ms = 73.188 ms/token, cold fetches 11.8/token, 2.096 GB fetched
+rank 1: 4684.0 ms = 73.188 ms/token, cold fetches 9.9/token, 1.756 GB
+rank 2: 4683.4 ms = 73.179 ms/token, cold fetches 10.1/token, 1.794 GB
+rank 3: 4684.6 ms = 73.196 ms/token, cold fetches 10.6/token, 1.869 GB
+warm bursts (6 timed): 18.83-18.89 ms/token per rank; cold fetches 0.0/token, fetch 0.000 GB.
