@@ -107,6 +107,73 @@ const Pending = struct {
     end: ?context.Event = null,
     row: u16 = outside_row,
     family: Family = .other,
+    /// The stream handle the pair was recorded on, as an integer: two launches
+    /// on different streams have no order between them, so the gap census
+    /// (`INFERNO_LAYER_GAPS`) measures the pair only when these agree.
+    stream: u64 = 0,
+};
+
+/// `INFERNO_LAYER_GAPS`: the **inter-launch gap** census of the recorded
+/// forward, read from the same event pairs the family table already takes.
+///
+/// The family table answers how much device time the launches are; the wall
+/// this step is measured on is that sum plus something else, and the something
+/// else has two candidates with different fixes: a per-launch device-side
+/// transition (fewer or bigger launches, a replayed graph) or a host-exposed
+/// stall (the stream drained by one of the 75 host synchronises). They are
+/// indistinguishable from a wall, and a bracket can see them apart: the
+/// elapsed time from one launch's end event to the next launch's start event is
+/// exactly the stream time no kernel of this rank occupies.
+///
+/// **What a gap is.** `end_i` and `start_{i+1}` are recorded on the rank's own
+/// stream, so the difference is the device time between the two kernels: any
+/// copy queued between them, any event record, any idle while the host had not
+/// issued the next command. It is therefore *stream-idle plus copies*, not
+/// idle alone, and the two are separated by where the gap sits (a gap after
+/// `moe_router_row_topk` is the route readback's drain; a gap between two GEMVs
+/// is a transition or a group-table copy).
+///
+/// **The bracket is inside this number too.** `INFERNO_LAYER_COST`'s event pair
+/// is device work: the audited forward's wall exceeds the clean one by the
+/// per-launch cost, and part of that cost lands inside a span and part inside
+/// the gap that follows it. `tools/bench/event_bracket.cu` measures the split;
+/// a gap census quoted without it is an upper bound.
+const gaps_variable = "INFERNO_LAYER_GAPS";
+
+/// Bucket upper bounds (ns) of the gap histogram, with a last bucket for
+/// everything past the widest bound.
+const gap_bucket_bounds = [_]u64{ 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000 };
+const gap_buckets: usize = gap_bucket_bounds.len + 1;
+/// Largest single gaps the census keeps for the top row table.
+const gap_top_max: usize = 12;
+/// Distinct seams (`prev` -> `next` entry points) one recorded forward may
+/// hold before the rest are summed into one row. A decode step launches ~40
+/// distinct entry points and its seams are ~60; a chunk past this bound is
+/// reported as `other` rather than dropped silently.
+const gap_seams_max: usize = 128;
+/// Seams the census prints: the top of the table by total gap time.
+const gap_seams_print: usize = 16;
+
+/// The one seam a gap sat between: the kernel that finished and the kernel that
+/// started. Two launches of the same entry point with different neighbours are
+/// two seams, because the *cause* is the boundary and not either kernel.
+const GapSeam = struct {
+    prev: [*:0]const u8 = "",
+    next: [*:0]const u8 = "",
+    row: u16 = outside_row,
+    next_family: Family = .other,
+    count: u32 = 0,
+    ns: u64 = 0,
+    max_ns: u64 = 0,
+};
+
+/// One of the largest individual gaps, with the seam it sat on.
+const GapTop = struct {
+    ns: u64 = 0,
+    prev: [*:0]const u8 = "",
+    next: [*:0]const u8 = "",
+    row: u16 = outside_row,
+    next_family: Family = .other,
 };
 
 /// One rank's table: the switch, the row being filled, the launches bracketed
@@ -158,6 +225,25 @@ pub const Table = struct {
     /// the right entry.
     open_launch: bool = false,
 
+    /// `INFERNO_LAYER_GAPS`: whether the recorded forward's inter-launch gaps
+    /// are read back and printed. Same bracket, same one forward; off is one
+    /// `getenv` per forward.
+    gaps_on: bool = false,
+    /// Consecutive same-stream pairs measured, and pairs refused because the two
+    /// launches were on different streams (no order between them) or an event
+    /// was missing.
+    gap_pairs: u64 = 0,
+    gap_skipped: u64 = 0,
+    gap_ns: u64 = 0,
+    gap_max_ns: u64 = 0,
+    gap_hist_count: [gap_buckets]u64 = @splat(0),
+    gap_hist_ns: [gap_buckets]u64 = @splat(0),
+    gap_top: [gap_top_max]GapTop = [_]GapTop{.{}} ** gap_top_max,
+    gap_seams: [gap_seams_max]GapSeam = undefined,
+    gap_seam_count: usize = 0,
+    gap_other_count: u32 = 0,
+    gap_other_ns: u64 = 0,
+
     /// Starts a forward: reads the switch once, counts forwards, and decides
     /// whether this is the one that gets attributed. Rows, names and the pending
     /// buffer are cleared only when a recording actually begins, so a forward
@@ -188,6 +274,17 @@ pub const Table = struct {
         self.dropped = 0;
         self.untimed = 0;
         self.open_launch = false;
+        self.gaps_on = gapsRequest();
+        self.gap_pairs = 0;
+        self.gap_skipped = 0;
+        self.gap_ns = 0;
+        self.gap_max_ns = 0;
+        self.gap_hist_count = @splat(0);
+        self.gap_hist_ns = @splat(0);
+        self.gap_top = [_]GapTop{.{}} ** gap_top_max;
+        self.gap_seam_count = 0;
+        self.gap_other_count = 0;
+        self.gap_other_ns = 0;
     }
 
     /// Names the family the next launches belong to. Called at the seam a phase
@@ -287,7 +384,12 @@ pub const Table = struct {
 
         const index = self.pending_count;
         self.pending_count += 1;
-        self.pending[index] = .{ .name = name, .row = self.row, .family = self.phase };
+        self.pending[index] = .{
+            .name = name,
+            .row = self.row,
+            .family = self.phase,
+            .stream = @intFromPtr(stream.handle),
+        };
         self.pending[index].start = context.Event.create() catch {
             self.abandon();
             return;
@@ -356,7 +458,129 @@ pub const Table = struct {
             self.rows[entry.row].ns[@intFromEnum(entry.family)] += ns;
             self.rows[entry.row].launches[@intFromEnum(entry.family)] += 1;
             self.noteName(entry.family, entry.name, ns);
+            if (self.gaps_on and index > 0) self.noteGap(index);
         }
+    }
+
+    /// Files the gap between the launch at `index - 1` and the launch at
+    /// `index`, when the two are on the same stream and both took an event
+    /// pair. Both ends have been waited out by the time this runs: the loop
+    /// above synchronises each launch's end event in order.
+    fn noteGap(self: *Table, index: usize) void {
+        assert(self.gaps_on);
+        assert(index > 0);
+        assert(index < self.pending_count);
+
+        const prev = &self.pending[index - 1];
+        const cur = &self.pending[index];
+        if (prev.end == null or cur.start == null or prev.stream != cur.stream) {
+            self.gap_skipped += 1;
+            return;
+        }
+        const signed = context.Event.elapsed_nanoseconds_signed(
+            &prev.end.?,
+            &cur.start.?,
+        ) catch {
+            self.gap_skipped += 1;
+            return;
+        };
+        if (signed < 0) {
+            self.gap_skipped += 1;
+            return;
+        }
+        const ns: u64 = @intCast(signed);
+        self.gap_pairs += 1;
+        self.gap_ns += ns;
+        self.gap_max_ns = @max(self.gap_max_ns, ns);
+        self.noteGapBucket(ns);
+        self.noteGapSeam(prev.name, cur.name, cur.row, cur.family, ns);
+        self.noteGapTop(prev.name, cur.name, cur.row, cur.family, ns);
+    }
+
+    /// Files one gap's duration into the histogram: the distribution is what
+    /// separates a uniform per-launch transition (thousands of 1-3 us gaps)
+    /// from a host-exposed drain (a few hundred us once a layer).
+    fn noteGapBucket(self: *Table, ns: u64) void {
+        assert(self.gap_pairs > 0);
+        assert(self.gap_hist_count.len == gap_buckets);
+
+        var slot: usize = 0;
+        while (slot < gap_bucket_bounds.len) : (slot += 1) {
+            if (ns < gap_bucket_bounds[slot]) break;
+        }
+        assert(slot < gap_buckets);
+        self.gap_hist_count[slot] += 1;
+        self.gap_hist_ns[slot] += ns;
+    }
+
+    /// Adds one gap to its seam row (`prev -> next`), or to the overflow row
+    /// once the table is full.
+    fn noteGapSeam(
+        self: *Table,
+        prev: [*:0]const u8,
+        next: [*:0]const u8,
+        row: u16,
+        family: Family,
+        ns: u64,
+    ) void {
+        assert(prev[0] != 0);
+        assert(next[0] != 0);
+        assert(self.gap_seam_count <= gap_seams_max);
+
+        var index: usize = 0;
+        while (index < self.gap_seam_count) : (index += 1) {
+            const seam = &self.gap_seams[index];
+            if (seam.row != row or seam.next_family != family) continue;
+            if (!std.mem.eql(u8, std.mem.span(seam.prev), std.mem.span(prev))) continue;
+            if (!std.mem.eql(u8, std.mem.span(seam.next), std.mem.span(next))) continue;
+            seam.count += 1;
+            seam.ns += ns;
+            seam.max_ns = @max(seam.max_ns, ns);
+            return;
+        }
+        if (self.gap_seam_count == gap_seams_max) {
+            self.gap_other_count += 1;
+            self.gap_other_ns += ns;
+            return;
+        }
+        self.gap_seams[self.gap_seam_count] = .{
+            .prev = prev,
+            .next = next,
+            .row = row,
+            .next_family = family,
+            .count = 1,
+            .ns = ns,
+            .max_ns = ns,
+        };
+        self.gap_seam_count += 1;
+    }
+
+    /// Keeps the `gap_top_max` widest single gaps, replacing the shortest of
+    /// them once the table is full.
+    fn noteGapTop(
+        self: *Table,
+        prev: [*:0]const u8,
+        next: [*:0]const u8,
+        row: u16,
+        family: Family,
+        ns: u64,
+    ) void {
+        assert(prev[0] != 0);
+        assert(next[0] != 0);
+        assert(self.gap_top.len == gap_top_max);
+
+        var shortest: usize = 0;
+        for (self.gap_top, 0..) |entry, index| {
+            if (entry.ns < self.gap_top[shortest].ns) shortest = index;
+        }
+        if (self.gap_top[shortest].ns >= ns) return;
+        self.gap_top[shortest] = .{
+            .ns = ns,
+            .prev = prev,
+            .next = next,
+            .row = row,
+            .next_family = family,
+        };
     }
 
     /// Files one launch's time under its kernel name inside its family.
@@ -419,6 +643,119 @@ pub const Table = struct {
             },
         );
         self.printNames();
+        if (self.gaps_on) self.printGaps();
+    }
+
+    /// The gap census of the recorded forward (`INFERNO_LAYER_GAPS`): one
+    /// summary line, the histogram, the widest seams and the widest single
+    /// gaps. Every number is **bracketed** like the family table's `device_ms`,
+    /// because it comes from the same event pair - see `gaps_variable`.
+    fn printGaps(self: *Table) void {
+        assert(self.gaps_on);
+        assert(self.printed);
+        assert(!self.recording);
+
+        std.debug.print(
+            "layer gap rank={d} pairs={d} skipped={d} total_ms={d:.4} " ++
+                "mean_us={d:.2} max_us={d:.2}\n",
+            .{
+                self.rank,
+                self.gap_pairs,
+                self.gap_skipped,
+                @as(f64, @floatFromInt(self.gap_ns)) / 1e6,
+                if (self.gap_pairs == 0)
+                    0.0
+                else
+                    @as(f64, @floatFromInt(self.gap_ns)) /
+                        @as(f64, @floatFromInt(self.gap_pairs)) / 1000.0,
+                @as(f64, @floatFromInt(self.gap_max_ns)) / 1000.0,
+            },
+        );
+        var slot: usize = 0;
+        while (slot < gap_buckets) : (slot += 1) {
+            if (self.gap_hist_count[slot] == 0) continue;
+            const upper: u64 = if (slot == gap_bucket_bounds.len)
+                0
+            else
+                gap_bucket_bounds[slot];
+            std.debug.print(
+                "layer gap rank={d} bucket_under_us={d} count={d} total_ms={d:.4}\n",
+                .{
+                    self.rank,
+                    upper / 1000,
+                    self.gap_hist_count[slot],
+                    @as(f64, @floatFromInt(self.gap_hist_ns[slot])) / 1e6,
+                },
+            );
+        }
+        self.printGapSeams();
+        self.printGapTop();
+    }
+
+    /// The seams by total gap time, widest first: the answer to *where* the
+    /// non-kernel time sits, at the pair of entry points it sits between.
+    fn printGapSeams(self: *Table) void {
+        assert(self.printed);
+        assert(self.gap_seam_count <= gap_seams_max);
+
+        std.sort.insertion(
+            GapSeam,
+            self.gap_seams[0..self.gap_seam_count],
+            {},
+            widerGapSeam,
+        );
+        const shown = @min(self.gap_seam_count, gap_seams_print);
+        for (self.gap_seams[0..shown]) |seam| {
+            assert(seam.count > 0);
+            std.debug.print(
+                "layer gap rank={d} seam row={d} family={s} prev={s} " ++
+                    "next={s} count={d} total_ms={d:.4} mean_us={d:.2} max_us={d:.2}\n",
+                .{
+                    self.rank,
+                    seam.row,
+                    @tagName(seam.next_family),
+                    std.mem.span(seam.prev),
+                    std.mem.span(seam.next),
+                    seam.count,
+                    @as(f64, @floatFromInt(seam.ns)) / 1e6,
+                    @as(f64, @floatFromInt(seam.ns)) /
+                        @as(f64, @floatFromInt(seam.count)) / 1000.0,
+                    @as(f64, @floatFromInt(seam.max_ns)) / 1000.0,
+                },
+            );
+        }
+        if (self.gap_other_count > 0) {
+            std.debug.print(
+                "layer gap rank={d} seam other count={d} total_ms={d:.4}\n",
+                .{
+                    self.rank,
+                    self.gap_other_count,
+                    @as(f64, @floatFromInt(self.gap_other_ns)) / 1e6,
+                },
+            );
+        }
+    }
+
+    /// The widest individual gaps, widest first.
+    fn printGapTop(self: *Table) void {
+        assert(self.printed);
+        assert(self.gap_top.len == gap_top_max);
+
+        std.sort.insertion(GapTop, self.gap_top[0..], {}, widerGapTop);
+        for (self.gap_top) |entry| {
+            if (entry.ns == 0) continue;
+            std.debug.print(
+                "layer gap rank={d} top row={d} family={s} prev={s} next={s} us={d:.2}\n",
+                .{
+                    self.rank,
+                    entry.row,
+                    @tagName(entry.next_family),
+                    std.mem.span(entry.prev),
+                    std.mem.span(entry.next),
+                    @as(f64, @floatFromInt(entry.ns)) / 1000.0,
+                },
+            );
+        }
     }
 
     /// One line per kernel name inside a family: the device milliseconds and the
@@ -611,6 +948,25 @@ fn skipRequest() u32 {
     return std.fmt.parseInt(u32, text, 10) catch 0;
 }
 
+/// `INFERNO_LAYER_GAPS`: whether the recorded forward's inter-launch gaps are
+/// read back and printed. Unset, empty, `0` and `off` are all off.
+fn gapsRequest() bool {
+    const text = std.posix.getenv(gaps_variable) orelse return false;
+    if (text.len == 0) return false;
+    if (std.mem.eql(u8, text, "0") or std.mem.eql(u8, text, "off")) return false;
+    return true;
+}
+
+/// Descending total-gap order for the seam table.
+fn widerGapSeam(_: void, a: GapSeam, b: GapSeam) bool {
+    return a.ns > b.ns;
+}
+
+/// Descending gap order for the widest-single-gaps table.
+fn widerGapTop(_: void, a: GapTop, b: GapTop) bool {
+    return a.ns > b.ns;
+}
+
 /// The state a test moves, so it can put it back: the table is per model, but
 /// the binding is per thread and a test that left it set would attribute the
 /// next launch of this thread.
@@ -707,4 +1063,32 @@ test "the printed columns are the recorded forward's, and only then" {
     table.print();
     try std.testing.expect(!table.attributable());
     try std.testing.expect(table.reported());
+}
+
+test "a gap's bucket is the first bound above it, and its seam is the pair of entry points" {
+    var table = Table{};
+    const prev: [*:0]const u8 = "router";
+    const next: [*:0]const u8 = "shared";
+
+    // The histogram is a bucket boundary question, not a rounding one: `1_000`
+    // is the 1-2 us bucket and `999` is the under-1 us one.
+    table.gap_pairs = 1;
+    table.noteGapBucket(999);
+    table.noteGapBucket(1_000);
+    table.noteGapBucket(1_000_000);
+    try std.testing.expectEqual(table.gap_hist_count[0], 1);
+    try std.testing.expectEqual(table.gap_hist_count[1], 1);
+    try std.testing.expectEqual(table.gap_hist_count[gap_buckets - 1], 1);
+    try std.testing.expectEqual(table.gap_hist_ns[1], 1_000);
+
+    // Two gaps on one seam are one row; a third on another seam is its own.
+    table.noteGapSeam(prev, next, 4, .shared_expert, 300);
+    table.noteGapSeam(prev, next, 4, .shared_expert, 700);
+    table.noteGapSeam(prev, next, 5, .shared_expert, 50);
+    try std.testing.expectEqual(table.gap_seam_count, 2);
+    try std.testing.expectEqual(table.gap_seams[0].count, 2);
+    try std.testing.expectEqual(table.gap_seams[0].ns, 1_000);
+    try std.testing.expectEqual(table.gap_seams[0].max_ns, 700);
+    try std.testing.expectEqual(table.gap_seams[1].count, 1);
+    try std.testing.expectEqual(table.gap_seams[1].row, 5);
 }
