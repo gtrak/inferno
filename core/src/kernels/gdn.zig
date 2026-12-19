@@ -3617,6 +3617,9 @@ fn decodeRowsTestRun(
             shape,
             epsilon,
             activation,
+            // No per-row state shadow in this test: an inactive one is the
+            // shipped path.
+            .{},
         );
     } else {
         // The per-row form: the row views a `k + 1`-row verify issued before

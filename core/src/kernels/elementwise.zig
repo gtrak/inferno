@@ -5887,6 +5887,160 @@ fn checkHyperConnectionHc8(
     try harness.reset();
 }
 
+/// One **down-only hc8** case, which is the arm `INFERNO_HYPER_HC8` now is:
+/// `hyper_hc8.collect` claims the `down` mix matrices and leaves the `up`
+/// matrices bf16, so the decode split's down phase reads int8 codes while its up
+/// phase reads bf16 words. The oracle is `ref_hc.forward` over the same
+/// operands — the dequantised down beside the bf16 up — so this is the kernel's
+/// arithmetic, not the quantiser's grid.
+fn checkHyperConnectionHc8DownOnly(
+    harness: *Harness,
+    allocator: std.mem.Allocator,
+    shape: HyperShape,
+    seed: u64,
+    label: []const u8,
+) !void {
+    shape.check();
+    assert(label.len > 0);
+    assert(shape.tokens >= 1);
+
+    const hyper = shape.hyper();
+    assert(hyper > 0);
+    const mixed_elements: u32 = shape.tokens * shape.hidden;
+    const injection_elements: u32 = shape.tokens * shape.streams;
+    var config = try fixtures.load_config(allocator);
+    config.hidden_size = shape.hidden;
+    config.hc_count = shape.streams;
+    config.hc_lowrank = shape.lowrank;
+    config.max_position_embeddings = shape.tokens;
+
+    var bf16 = try Bf16Weights.init(allocator, shape, seed);
+    defer bf16.deinit(allocator);
+    // Only the `down` matrix is claimed: its codes and fp16 scales are the
+    // load's own, and its dequantised values are the oracle's operand.
+    const blocks = hyper_hc8.blocksPerRow(hyper);
+    const codes = try allocator.alloc(i8, @as(usize, shape.lowrank) * hyper);
+    defer allocator.free(codes);
+    const scales = try allocator.alloc(u16, @as(usize, shape.lowrank) * blocks);
+    defer allocator.free(scales);
+    const down_values = try allocator.alloc(f32, codes.len);
+    defer allocator.free(down_values);
+    const down_source = std.mem.sliceAsBytes(bf16.bits[1]);
+    assert(down_source.len == codes.len * 2);
+    try hyper_hc8.quantiseRows(codes, scales, down_source, hyper, shape.lowrank);
+    hyper_hc8.dequantise(
+        .{ .weights = codes, .scales = scales, .blocks = blocks },
+        shape.lowrank,
+        hyper,
+        down_values,
+    );
+
+    const input = try allocator.alloc(f32, shape.tokens * hyper);
+    defer allocator.free(input);
+    fillRandom(input, seed +% 7, 1.0);
+    const expected_mixed = try allocator.alloc(f32, mixed_elements);
+    defer allocator.free(expected_mixed);
+    const expected_injection = try allocator.alloc(f32, injection_elements);
+    defer allocator.free(expected_injection);
+    const actual_mixed = try allocator.alloc(f32, mixed_elements);
+    defer allocator.free(actual_mixed);
+    const actual_injection = try allocator.alloc(f32, injection_elements);
+    defer allocator.free(actual_injection);
+    var scratch = try ref_hc.Scratch.init(allocator, &config);
+    defer scratch.deinit(allocator);
+
+    const reference = ref_hc.Weights{
+        .norm = bf16.values[0],
+        .mix_down = down_values,
+        .mix_up = bf16.values[2],
+        .inject = bf16.values[3],
+    };
+    ref_hc.forward(
+        input,
+        shape.tokens,
+        expected_mixed,
+        expected_injection,
+        &reference,
+        &scratch,
+        &config,
+    );
+
+    // The `up` matrix's pointer is bf16 words (`u16`) and its scales pointer is
+    // zero; `check` refuses the other pairings.
+    const tensors = HyperTensors{
+        .input = try harness.upload(f32, input),
+        .norm_weight = try harness.upload(u16, bf16.bits[0]),
+        .mix_down = try harness.upload(i8, codes),
+        .mix_up = try harness.upload(u16, bf16.bits[2]),
+        .inject_weight = try harness.upload(u16, bf16.bits[3]),
+        .mixed = try harness.reserve(f32, mixed_elements),
+        .injection = try harness.reserve(f32, injection_elements),
+        .mix_down_weights = .hc8,
+        .mix_up_weights = .bf16,
+        .mix_down_scales = try harness.upload(u16, scales),
+        .mix_up_scales = 0,
+    };
+    try tensors.check();
+    const device_scratch = try harness.allocate(hyperScratchRowsBytes(
+        shape.hidden,
+        shape.streams,
+        shape.lowrank,
+        shape.tokens,
+    ));
+    try launchHyperMixDecodeRows(
+        &harness.kernels,
+        harness.stream.handle,
+        tensors,
+        shape,
+        config.rms_norm_eps,
+        .{
+            .normed = device_scratch,
+            .lowrank = device_scratch +
+                @as(u64, shape.tokens) * hyper * @sizeOf(f32),
+        },
+    );
+    try harness.download(f32, tensors.mixed, actual_mixed);
+    try expectWithin(label, compare(expected_mixed, actual_mixed), value_tolerance);
+    reportRms(label, actual_mixed, expected_mixed);
+    try harness.download(f32, tensors.injection, actual_injection);
+    try expectWithin(
+        "hc down-only hc8 inject",
+        compare(expected_injection, actual_injection),
+        value_tolerance,
+    );
+    try harness.reset();
+}
+
+test "the down-only hc8 decode split reads the up matrix as bf16" {
+    var harness = try Harness.init();
+    defer harness.deinit();
+    const allocator = std.testing.allocator;
+
+    // The arm's shape: the `down` matrix in hc8, the `up` matrix bf16, one token
+    // then the row-batched verify (three rows is the middle register tile).
+    try checkHyperConnectionHc8DownOnly(
+        &harness,
+        allocator,
+        .{ .tokens = 1, .hidden = 128, .streams = 2, .lowrank = 32 },
+        0x4f_1,
+        "hc down-only hc8 tiny",
+    );
+    try checkHyperConnectionHc8DownOnly(
+        &harness,
+        allocator,
+        .{ .tokens = 1, .hidden = 2560, .streams = 4, .lowrank = 320 },
+        0x4f_2,
+        "hc down-only hc8 production",
+    );
+    try checkHyperConnectionHc8DownOnly(
+        &harness,
+        allocator,
+        .{ .tokens = 3, .hidden = 2560, .streams = 4, .lowrank = 320 },
+        0x4f_3,
+        "hc down-only hc8 rows",
+    );
+}
+
 test "the hc8 decode split matches the fp32 oracle over the hc8 operands" {
     var harness = try Harness.init();
     defer harness.deinit();
