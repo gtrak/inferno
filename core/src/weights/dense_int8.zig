@@ -930,6 +930,8 @@ test "the resident bytes are the codes plus one scale per 32 elements" {
     // numbers the arena is sized from, against the E4M3 layout's.
     setFoldfreeForTest(false);
     defer setFoldfreeForTest(null);
+    setScalesF16ForTest(false);
+    defer setScalesF16ForTest(null);
 
     const cases = [_]struct { rows: u64, cols: u32 }{
         .{ .rows = 10_240, .cols = 2_560 },
@@ -972,6 +974,8 @@ test "the fold-free layout is one scale a row and its grid still bounds the row"
     const allocator = std.testing.allocator;
     setFoldfreeForTest(null);
     defer setFoldfreeForTest(null);
+    setScalesF16ForTest(false);
+    defer setScalesF16ForTest(null);
     // Absent is off: the shipped layout is the per-32-block one, so a silent
     // flip of this default fails here rather than in a KLD arm.
     try std.testing.expectEqual(false, foldfreeEnabled());
@@ -1028,14 +1032,15 @@ test "the f16 scale layout halves the scale bytes and is off unless asked" {
     defer setFoldfreeForTest(null);
     setScalesF16ForTest(null);
     defer setScalesF16ForTest(null);
-    // Absent is off: the shipped layout is the f32 one, so a silent flip of this
-    // default fails here rather than in a KLD arm.
-    try std.testing.expectEqual(false, scalesF16Enabled());
+    // Shipped default ON since W13-STACK (2026-12-19, the B-RN fix): absent is
+    // the f16 layout; the f32 layout is behind INFERNO_Q8_SCALES_F16=0.
+    try std.testing.expectEqual(true, scalesF16Enabled());
 
     // `in_proj_qkv` [10240, 2560]: the same shape the shipped figure is quoted at.
     const rows: u64 = 10_240;
     const cols: u32 = 2_560;
     const blocks: u64 = cols / block_elements;
+    setScalesF16ForTest(false);
     const f32_layout = residentSlice(rows, cols);
     try std.testing.expectEqual(rows * cols, f32_layout.codes);
     try std.testing.expectEqual(rows * blocks * f32_bytes, f32_layout.scales);
@@ -1094,8 +1099,9 @@ test "the f16 layout rounds the codes against the stored f16 scale" {
         }
     }
 
-    // The shipped f32 layout on the same source, as the control the new rule
-    // has to be distinguished from.
+    // The f32 layout on the same source, as the control the new rule has to be
+    // distinguished from (forced: the shipped default is f16 since W13-STACK).
+    setScalesF16ForTest(false);
     var f32_layout = Converted{};
     try quantise(allocator, source, rows, cols, &f32_layout);
     defer f32_layout.deinit(allocator);
