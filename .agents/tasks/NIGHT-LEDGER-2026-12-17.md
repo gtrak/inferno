@@ -1391,3 +1391,47 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
 - W12-BUYBACK's batch continues: decode burst (control median 1293.636 ms/64 = 20.21 ms/token this
   session — box drift +1.4 % vs 19.935; arm vs control is the paired read), digest ×2, kernel
   suites, audit pair. W13-GAP census + W11-Q8S T=66 pair are queued behind.
+
+## 03:00 (12-19) — W13-GAP census + W13-RELAY done; the 2.82 ms located; graph & relay closed
+
+### W13-GAP census (merged notes 12af9b0; lane `lane/w13-gap-4x` e79dadf/5306e43/1ecb082) — additive, closes to 0.07 ms
+Clean control 20.415 (recorded 19.94; box +2.4 % this session, load 4.6).
+
+| term | ms/token |
+|---|---:|
+| serial kernels, net of the audit bracket (spans 21.032 − 1.19 triple-counted head bands − 2.35 bracket) | 17.49 |
+| inter-launch gaps, all 4 ranks, 1,004 pairs | **2.90** |
+| ├ **route-readback seams** (48 × 22 µs: `moe_router_row_topk → gemv_q8_pair_f32x`) | **1.06** |
+| ├ MoE-internal seams (3/layer, 6–10 µs) — contaminated by the bracket's own host cost (suspect) | 0.85 |
+| ├ selection-list readback seams (12 × 15 µs) | 0.18 |
+| ├ device-side per-launch transitions (775 at 0.5–1.4 µs) | 0.65 |
+| └ hyper seam + rope→indexer + misc | 0.13 |
+| hops + prologue/tail | ≤0.1 |
+| **sum** | **20.4** (residual 0.07) |
+
+- Bracket priced twice by closure: **2.23 µs/launch** (W10: 2.29); its gap share bounded ≤ ~0.5 µs
+  (498 sub-µs gaps) — the 2.82 ms is REAL gap time, not the instrument.
+- **The addressable term is the route-readback seam 1.06 ms + selection-list 0.18 ms** — the
+  host wake/gap between the router topk finishing and the next launch (after the D2H readback).
+  This is exactly what A2 (device-side route, sync removed) removes; A1 (sync kept) alone does not.
+- **event_bracket.cu did not run** (bare nvcc not on PATH) — pending in the lane's note.
+
+### W13-RELAY window (merged notes 12af9b0; lane `lane/w13-relay-4x` 0c8b367/194de85) — two levers closed, one corrected
+- **Token-boundary relay = 0.136 ms/token** (range 0.129–0.182, 0.7 %) — the W13-DS 1.26 ms figure
+  (W2-D, old tree) is WITHDRAWN; relay lane closed, null result.
+- **Hop**: move 0.014–0.027 ms/token (40,960 B ≈ 5.7 µs); the wait (14.7 ms on rank 3) is the
+  serial-chain dependency, not overhead. The 0.25–0.45 ms estimate is withdrawn.
+- **S0a graph probe could not read the per-command absorb**: the eager loop is host-bound
+  (1.55 µs/launch issue vs ≤460 ns/node device) → the printed −459 ns/node is meaningless.
+  What it did read: a warm 1,661-node kernel graph = 765 µs device time (**460 ns/node**), host
+  replay 3 µs — against 1.14 µs per stream command inside the step → **a graph's ceiling is
+  ~0.70 ms, not 1.17**. Needs a device-bound probe population (512×256 `probe_fill`) to settle.
+- **S0c two-stream capture: FORK OK** (2 nodes captured; control refused with `capture_isolation`
+  905) → a persistent decode graph can hold the attention module's second stream. Driver capture
+  codes corrected to `cuda.h` (902 MERGE, 903 UNMATCHED, 904 UNJOINED, 905 ISOLATION, 906 IMPLICIT).
+- **Arena print** (gated behind INFERNO_ARENA_AUDIT): +0.007 ms paired — free to noise; gate kept.
+
+### State of the raw-decode arithmetic (19.94 baseline)
+- bytes: Q8S f16 scales (T=66 pair queued) −0.588; up-only hc8 (−0.436 if gate passes) — smoke 4-chunk read 0.07407?? (4-chunk probes unreliable; the 100-chunk arm decides);
+- gaps: route seams 1.06 + selection 0.18 (A2); device transitions 0.65 (folding boxed 0.1); MoE-internal 0.85 suspect;
+- graph: ≤0.70 ceiling, needs device-bound probe.
