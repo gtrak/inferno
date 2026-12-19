@@ -126,7 +126,7 @@ use crate::engine::drafter::{
     DraftedRound, DrafterPortfolio, MtpSeed, RoundDevice, SpeculationConfig, run_drafted_round,
 };
 use crate::engine::loaded::{BlockBytes, Checkpoint, OpenReport, Sequence, StepReport};
-use crate::engine::mtp::{MtpRound, RoundError, RoundOutcome};
+use crate::engine::mtp::{MTP_K_MAX, MtpRound, RoundError, RoundOutcome};
 use crate::engine::{
     Engine, EngineError, EngineToken, GenerateRequest, TOKEN_FLAG_ERROR, TOKEN_FLAG_FINAL,
     TOKEN_FLAG_FIRST, TokenSink,
@@ -344,7 +344,7 @@ impl Engine for LocalEngine {
         let spec_emitted = spec.emitted.load(Ordering::Relaxed);
         let spec_refills = spec.refills.load(Ordering::Relaxed);
         let spec_refill_ns = spec.refill_ns.load(Ordering::Relaxed);
-        let document = serde_json::json!({
+        let mut document = serde_json::json!({
             "inferno_gpu_local_tokens_generated":
                 stats.tokens_generated.load(Ordering::Relaxed),
             "inferno_gpu_local_requests_completed":
@@ -396,6 +396,19 @@ impl Engine for LocalEngine {
                 ratio(spec.depth.load(Ordering::Relaxed), spec_rounds),
             "inferno_gpu_local_spec_refill_ms": ratio(spec_refill_ns, spec_refills) / 1e6,
         });
+        {
+            let fields = document.as_object_mut().expect("the metrics are an object");
+            for index in 0..MTP_K_MAX {
+                fields.insert(
+                    format!("inferno_gpu_local_spec_pos{}_tested", index + 1),
+                    serde_json::json!(spec.position_tested[index].load(Ordering::Relaxed)),
+                );
+                fields.insert(
+                    format!("inferno_gpu_local_spec_pos{}_accepted", index + 1),
+                    serde_json::json!(spec.position_accepted[index].load(Ordering::Relaxed)),
+                );
+            }
+        }
         document.to_string()
     }
 
@@ -536,6 +549,10 @@ struct SpecCounters {
     verify_ns: AtomicU64,
     /// Wall of the draft module's KV fill over the prompts.
     draft_prefill_ns: AtomicU64,
+    /// Rounds that reached draft position `i` (every draft before it stood).
+    position_tested: [AtomicU64; MTP_K_MAX],
+    /// Rounds where draft position `i` itself stood.
+    position_accepted: [AtomicU64; MTP_K_MAX],
 }
 
 impl SpecCounters {
@@ -556,6 +573,16 @@ impl SpecCounters {
         });
         let depth = u64::try_from(round.drafts.len()).unwrap_or(0);
         let count = |value: usize| u64::try_from(value).unwrap_or(0);
+        let stood = count(usize::try_from(drafted).unwrap_or(usize::MAX));
+        for index in 0..round.drafts.len().min(MTP_K_MAX) {
+            if index as u64 > stood {
+                break;
+            }
+            self.position_tested[index].fetch_add(1, Ordering::Relaxed);
+            if (index as u64) < stood {
+                self.position_accepted[index].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         self.rounds.fetch_add(1, Ordering::Relaxed);
         self.drafts.fetch_add(depth, Ordering::Relaxed);
         self.accepted
@@ -3676,6 +3703,87 @@ mod tests {
             0.2,
             "one refill of 200 us"
         );
+    }
+
+    /// **Acceptance by draft position**: a position is tested only by a round
+    /// that reached it (every earlier draft stood), and accepted only when the
+    /// target agreed with that position itself.
+    #[test]
+    fn the_speculation_metrics_count_reach_and_agreement_by_position() {
+        let inner = Arc::new(Inner::new(LocalConfig {
+            model_path: PathBuf::from("/nonexistent"),
+            context_tokens: 64,
+            tokenizer: fixture(),
+            warmup: None,
+            cache: CacheConfig::default(),
+            speculation: SpeculationConfig::default(),
+        }));
+        let engine = handle(&inner);
+        let round = |drafts: Vec<u32>, drafted: u32| DraftedRound {
+            kind: crate::engine::drafter::DrafterKind::Mtp,
+            emitted: vec![1; drafted as usize + 1],
+            drafts,
+            matched: 0,
+            verify: Some(RoundOutcome {
+                pending: 0,
+                emitted: vec![1; drafted as usize + 1],
+                drafted,
+                verified: Vec::new(),
+                verify_ns: 0,
+                refill_ns: 0,
+                rejected: 0,
+                all_finite: true,
+            }),
+            mtp: None,
+            step_ns: 0,
+            all_finite: true,
+        };
+        // Three drafts, two stood: positions 1 and 2 agreed, position 3 was
+        // reached and missed.
+        inner.stats.speculation.record(&round(vec![12, 13, 14], 2));
+        // Four drafts, none stood: position 1 missed; positions 2..4 were not
+        // reached and are not evidence against themselves.
+        inner.stats.speculation.record(&round(vec![5, 6, 7, 8], 0));
+        // Eight drafts, all stood: every position is tested and accepted.
+        inner.stats.speculation.record(&round((1..=8).collect(), 8));
+        let after: serde_json::Value =
+            serde_json::from_str(&engine.metrics_json()).expect("metrics are JSON");
+        let tested = |position: usize| -> u64 {
+            after[format!("inferno_gpu_local_spec_pos{position}_tested")]
+                .as_u64()
+                .expect("a tested count")
+        };
+        let accepted = |position: usize| -> u64 {
+            after[format!("inferno_gpu_local_spec_pos{position}_accepted")]
+                .as_u64()
+                .expect("an accepted count")
+        };
+        let expected = [
+            (3, 2),
+            (2, 2),
+            (2, 1),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+        ];
+        for (position, (wanted_tested, wanted_accepted)) in expected.into_iter().enumerate() {
+            let position = position + 1;
+            assert_eq!(
+                tested(position),
+                wanted_tested,
+                "position {position} tested"
+            );
+            assert_eq!(
+                accepted(position),
+                wanted_accepted,
+                "position {position} accepted"
+            );
+        }
+        assert_eq!(after["inferno_gpu_local_spec_rounds"], 3);
+        assert_eq!(after["inferno_gpu_local_spec_drafts"], 15);
+        assert_eq!(after["inferno_gpu_local_spec_accepted"], 10);
     }
 
     #[test]
