@@ -1447,3 +1447,15 @@ Clean control 20.415 (recorded 19.94; box +2.4 % this session, load 4.6).
   its up-only hc8 T=66 arm is at chunk 30/100 (~24 s/chunk → ~03:40).
 - **W11-Q8S** (56d4ebba) steered: arm leg only for the T=66 gate (control = recorded 0.05482);
   plus a short paired decode burst if the arm clears.
+
+## 03:14 (12-19) — all subagents down on synthetic 429 rate limit; GPU queue runs autonomously
+
+- W12-BUYBACK (4f3e01f7) and W11-Q8S (56d4ebba) also died on the same 429. All three lanes' GPU work
+  is driven by nohup'd scripts independent of the subagents:
+  - holding: W12-BUYBACK up-only hc8 batch (pid 2314951; arm at chunk 35/100, ~03:40 → then its
+    test-attn-ew / gpu-support / host-lib / audit-up steps; lock frees ~04:00),
+  - queued: W13-ROUTE gate batch (pid 2321896, `/tmp/w13-route/gpu_batch.sh`),
+  - queued: W11-Q8S T=66 arm-only gate (pid 2322270, `/tmp/w11_t66_batch.sh`).
+- When the rate limit clears: resume the lanes to read/commit/report (W12-BUYBACK first — its arm
+  result ~03:40; W13-ROUTE's gates ~04:30; W11-Q8S ~05:30). If it persists until morning, read the
+  logs directly: slot-20/.agents/notes/w12-buyback/kldT66-up.log, /tmp/w13-route/, slot-18/.agents/notes/w11-q8s/.
