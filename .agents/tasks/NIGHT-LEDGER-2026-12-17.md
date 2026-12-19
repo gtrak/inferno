@@ -1710,3 +1710,30 @@ ids, lane-gate.
   (**−0.876 ms/token vs default**).
 - W13-PLACEBO running: T=66 arm started 17:35 (4:48 in at 17:39) — the floor test decides whether the
   T=66 +0.001 tax invalidates these point-estimate gates.
+
+## 19:00 (12-19) — W13-PLACEBO done: no hard floor, but response is saturated by BF16 activation rounding; noise-aware rule adopted; B-RN is the only arm that flips
+
+P1 (near-zero-E: one block +1 f16 ulp, E≈2e-9, fired 4× one per replica rank): KLD **0.05514**,
+Δ +0.000318, SEchunk 0.000411, z +0.77, boot CI [−0.00047, +0.00113].
+P2 (larger-E: scales → 7 mantissa bits, E≈2.9 = 64× Q8S): KLD **0.05558**, Δ +0.000762, SE 0.000621,
+z 1.23, CI [−0.00040, +0.00199]. Both inside the bar; leg-0 default 4-chunk rows byte-identical to control.
+
+**Verdict**: no zero floor (P1 does not jump to ~0.0558) and no grading in E — 64× the dense weight
+change gives the same response distribution as the five arms (|Δnll| p50 14.8e-3 vs 14.7e-3) →
+**the forward's BF16 activation rounding saturates the response across E ≈ 2e-9 → 162**; the
+statistic carries an irreducible chunk noise floor SE ≈ 0.00041 (heavy-tail / near-tie rows).
+
+**Noise-aware rule** (paired same-session control, chunk-clustered SE + 95 % bootstrap CI of ΔKLD;
+accept iff CI includes 0 — basalt's own standard, their per-switch CIs are ±0.001):
+| arm | Δ | SEchunk | z | boot 95 % CI | verdict |
+|---|---:|---:|---:|---|---|
+| **B-RN** | +0.000991 | 0.000578 | 1.72 | [−0.00008, +0.00215] | **ACCEPT** |
+| Q8S | +0.001270 | 0.000697 | 1.82 | [+0.00003, +0.00281] | REJECT marginal |
+| hc8 down | +0.001225 | 0.000642 | 1.91 | [+0.00003, +0.00252] | REJECT marginal |
+| hc8 up | +0.002137 | 0.000677 | 3.16 | [+0.00085, +0.00351] | REJECT |
+| hc8 full | +0.001613 | 0.000445 | 3.62 | [+0.00076, +0.00245] | REJECT |
+
+**Recommendation**: B-RN (`INFERNO_Q8_SCALES_F16`, 221.6 MB/token, −0.558 ms/token) is the only
+candidate that flips under the rule. Caveats: point estimate 0.05581 is 0.00013 above the bar; code on
+lane/w13-buy (205050e/4318d91) not on main; the +0.001 is a real saturated convexity bias, so
+acceptance at n=100 is basalt-CI-standard, not proof — a 200–400-chunk paired leg would settle it.
