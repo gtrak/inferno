@@ -212,10 +212,10 @@ pub fn setFoldfreeForTest(value: ?bool) void {
 
 /// Whether the f16 block-scale layout is asked for.
 ///
-/// Absent, empty or `0` is **off** - the shipped f32 layout, so a process that
-/// never sets the variable reads exactly the bytes and kernels it read before -
-/// and any other value is on, which is `foldfreeEnabled`'s reading. Read per
-/// call for the same reason: the flag is the arm, not a build option.
+/// **Shipped default ON since 2026-12-19** (W13-STACK): the f16 layout with the
+/// B-RN rounding is the default (T=66 100-chunk KLD 0.05581, CI includes 0 vs
+/// the 0.05482 f32 control; −221.6 MB/token, −0.558 ms/token paired). `0` or
+/// `off` selects the f32 layout and any other value the f16 one.
 pub fn scalesF16Enabled() bool {
     assert(scales_f16_variable.len > 0);
 
@@ -224,8 +224,9 @@ pub fn scalesF16Enabled() bool {
     } else {
         assert(override_scales_f16 == null);
     }
-    const value = std.posix.getenv(scales_f16_variable) orelse return false;
-    return value.len > 0 and !std.mem.eql(u8, value, "0");
+    const value = std.posix.getenv(scales_f16_variable) orelse return true;
+    return !(std.mem.eql(u8, value, "0") or std.mem.eql(u8, value, "off") or
+        std.mem.eql(u8, value, "false"));
 }
 
 /// Overrides `scalesF16Enabled` for tests; pass `null` to follow the environment.
