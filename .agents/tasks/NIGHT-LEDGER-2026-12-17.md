@@ -2074,3 +2074,22 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   stale. Applying their paired Δverify at the chooser's mixes: **B ≈ 96.9 t/s (R 29.66 ms), A ≈ 83.2,
   structured auto ≈ 72.9 → B needs only −0.91 ms/round**, not −2.56. **W16-SERVED2** dispatched (slot-20
   `cb033564`) to measure the served table on the merged trunk.
+
+## 13:10 (12-20) — W16-ATTNROW merged (067f4e2): attention verify excess 1.91 ms; split-grid q_proj rows2 — Δverify k=2 −0.729, B → ~97.4
+
+- Attribution on trunk 48aa10e (4-rank sums, rows 1→3): **qsa_projections 1.75→2.95 (+1.20, 63 %)**,
+  **qsa_attention 0.34→1.00 (+0.66, 34 %)**, indexer 0.44→0.49 (+0.05 — flat now: D1ROWS' staged rows
+  kernel removed the switch). q_proj `gemv_q8_qsplit_f32x_shared_f16`: f32 activation read once per output
+  row (377 MB a layer at 3 rows vs 31.5 MB weights); k/v/out 20 blocks of 32 rows on 36 SMs (underfill,
+  latency-bound); qsa_attn one `attn_prefill_row` per (row, layer) 24–100 µs.
+- Landed d7f8585 + 48c01a3: `gemv_q8_rows_f32x_split` (8 rows/block, 64 threads) +
+  `gemv_q8_qsplit_f32x_shared_rows2` (two output rows a lane, halves the activation read), rows 2..9 only;
+  `gemv.rows_split_max_n = 640` bounds the grid (6 % slower on the shared expert's 2,560-row down).
+- Gates: mtp_verify identity k=3 guard bands PASS; digest dc85c99fe0092e4d ×2; kernel bit-identity tests
+  (rows 1/2/3/5/9); test-cpu 0. (test-gemm-gemv 9 pre-existing failures on trunk.)
+- **Δverify k=1 −0.008, k=2 −0.729 (−2.6 %), k=4 −1.786 (−4.7 %) ms.** Projected B adaptive 95.3→**97.4**
+  (A ~82 flat), B fixed k=2 95.5. **B is 0.77 ms/round from 100.**
+- Next dispatched (synthetic): **W16-PAIRSPLIT** (slot-15 `f4367356`: split grid for the shared-expert
+  gate/up rows pair `gemv_q8_pair_f32x_rows_f16` — bit-identical, −0.4…−0.5 ms → ~99.0) and
+  **W16-QSAATTN** (slot-16 `b1b6d8d5`: qsa_attention via `attn_prefill_rows` — arithmetic, −0.6 ms →
+  ~100.3–100.8, needs KLD verdict/approval). Also live: W16-SERVED2 measuring served on the merged trunk.
