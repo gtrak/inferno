@@ -1950,3 +1950,23 @@ Night lanes (all deepseek-flash off trunk 25dce60):
 - Note: `test-gemm-gemv` has 9 pre-existing int8/q8 failures on trunk (also seen by W14-RAWBASE) to bisect.
 - Merged since the baseline binary (not yet served-measured): ROUTEDROWS (proj +2.1/+1.8/+1.4), RAWBASE
   (−0.12 ms raw), DRAFT2 (+0.62/+0.60/+0.45) → projected current served ~79.5 / 75.7 / 61.6.
+
+## 07:40 (12-20) — W15-STRUCTDRAFT merged (dd938d6): suffix agreement bound; SER/BINARY served NOW 79.01/75.51/61.61 adaptive, auto structured 67.90
+
+- Diagnosis: the suffix matcher was not broken — the structured reply's boilerplate gaps are 1–3 ids and
+  dates/amounts change each row (13/19 rounds have no repeated trailing trigram); 4 of 8 matched rounds
+  drafted the continuation of a differing field and kept 0/5 verify rows (112 ms waste). n-gram ceiling on
+  this prompt = 72 t/s.
+- Landed 0ef19f7: **agreement bound** in `SuffixDrafter::propose` (`agreed_prefix`: propose a position only
+  where every occurrence of the trailing gram agrees; disagreement at pos 0 proposes nothing → fall through
+  to MTP/plain); + `inferno_gpu_local_spec_suffix_rounds`, harness arms (off / mtp k=2 adaptive / suffix k=4
+  / auto / bracket, structured reply+ids print), `host/examples/structprobe`.
+- **Served table (its branch run, trunk fcffefc + bound):** off 53.03/53.09/50.62; **mtp k=2 adaptive
+  79.01 / 75.51 / 61.61** (A/B/structured); suffix k=4 bound 53.13/53.08/**59.50**; **auto 79.05 / 75.57 /
+  67.90**; off bracket 53.01/53.12/50.31.
+  → trunk after ROUTEDROWS+RAWBASE+DRAFT2 is **79.0 / 75.5 / 61.6** vs 25dce60's 76.80/73.27/59.80
+  (**+2.21 / +2.24 / +1.81 t/s**). **auto structured +10.2 % in-window** (suffix 0.500→0.667 accept; T 1.632).
+- Gates: ids chain identical (7 bursts), digest dc85c99fe0092e4d ×2, harness byte-identity passed (685 s),
+  host lib 212 passed (1 pre-existing co-tenant OOM), suffix/drafter/speculate tests, clippy/fmt clean.
+- Also: **W15-SERVED's session2 barrier_timeout (900 s) did NOT reproduce** in this branch's harness run →
+  likely a flake; W15-SERVED resumed to confirm on clean trunk.
