@@ -411,6 +411,12 @@ impl Engine for LocalEngine {
                     serde_json::json!(spec.position_accepted[index].load(Ordering::Relaxed)),
                 );
             }
+            for depth in 0..=MTP_K_MAX {
+                fields.insert(
+                    format!("inferno_gpu_local_spec_rounds_k{depth}"),
+                    serde_json::json!(spec.rounds_at_depth[depth].load(Ordering::Relaxed)),
+                );
+            }
         }
         document.to_string()
     }
@@ -556,6 +562,11 @@ struct SpecCounters {
     /// module or a plain step): the served counterpart of the offline
     /// evaluator's matched-round count.
     suffix_rounds: AtomicU64,
+    /// Rounds that ran at each draft depth, indexed by `drafts.len()` (`0` is a
+    /// plain one-row step, `1..=MTP_K_MAX` a drafted round): the served
+    /// counterpart of the per-forward log's row-count sequence, and the direct
+    /// check of which depth the adaptive rule picked on each prompt.
+    rounds_at_depth: [AtomicU64; MTP_K_MAX + 1],
     /// Rounds that reached draft position `i` (every draft before it stood).
     position_tested: [AtomicU64; MTP_K_MAX],
     /// Rounds where draft position `i` itself stood.
@@ -593,6 +604,7 @@ impl SpecCounters {
         if round.kind == DrafterKind::Suffix {
             self.suffix_rounds.fetch_add(1, Ordering::Relaxed);
         }
+        self.rounds_at_depth[round.drafts.len().min(MTP_K_MAX)].fetch_add(1, Ordering::Relaxed);
         self.rounds.fetch_add(1, Ordering::Relaxed);
         self.drafts.fetch_add(depth, Ordering::Relaxed);
         self.accepted
@@ -3680,6 +3692,14 @@ mod tests {
         });
         let after = metrics(&engine);
         assert_eq!(after["inferno_gpu_local_spec_rounds"], 2);
+        assert_eq!(
+            after["inferno_gpu_local_spec_rounds_k3"], 1,
+            "the three-draft round is the k3 bin"
+        );
+        assert_eq!(
+            after["inferno_gpu_local_spec_rounds_k0"], 1,
+            "the plain step is the k0 bin"
+        );
         assert_eq!(after["inferno_gpu_local_spec_drafts"], 3);
         assert_eq!(after["inferno_gpu_local_spec_accepted"], 2);
         assert_eq!(after["inferno_gpu_local_spec_emitted"], 4);
@@ -3792,6 +3812,9 @@ mod tests {
             );
         }
         assert_eq!(after["inferno_gpu_local_spec_rounds"], 3);
+        assert_eq!(after["inferno_gpu_local_spec_rounds_k3"], 1);
+        assert_eq!(after["inferno_gpu_local_spec_rounds_k4"], 1);
+        assert_eq!(after["inferno_gpu_local_spec_rounds_k8"], 1);
         assert_eq!(after["inferno_gpu_local_spec_drafts"], 15);
         assert_eq!(after["inferno_gpu_local_spec_accepted"], 10);
     }

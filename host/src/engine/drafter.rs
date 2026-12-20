@@ -529,7 +529,7 @@ impl DrafterPortfolio {
     /// rule's pick capped at it when the deployment asked for an adaptive one.
     fn mtp_depth(&self) -> usize {
         match self.adaptive.as_ref() {
-            Some(adaptive) => (adaptive.depth(&RoundCost::MEASURED) as usize)
+            Some(adaptive) => (adaptive.depth(&RoundCost::SERVED) as usize)
                 .min(self.config.mtp_draft_k)
                 .max(1),
             None => self.config.mtp_draft_k,
@@ -1525,7 +1525,7 @@ mod tests {
             assert_eq!(
                 portfolio.choose(),
                 Chosen::Mtp {
-                    k: rule.depth(&RoundCost::MEASURED) as usize
+                    k: rule.depth(&RoundCost::SERVED) as usize
                 }
             );
         }

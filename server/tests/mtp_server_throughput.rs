@@ -4,11 +4,13 @@
 //! drafter alone at k=4, and the portfolio's `auto` order (suffix → MTP → plain),
 //! on prompt A, prompt B and the structured (repeated-JSON) prompt.
 //!
-//! W15-STRUCTDRAFT (`lane/w15-structdraft`) owns this window: it prices the
-//! suffix drafter's **agreement bound** (`.agents/tasks/w15-structdraft-\
-//! 2026-12-20.md`) on the served path, and prints the structured prompt's
-//! control text and its ids so the offline evaluator can be run over the exact
-//! stream the served loop produced.
+//! W15-CHOOSER (`lane/w15-chooser`) owns this window: it prices the served
+//! depth rule — the measured chain prior and the served round cost — against
+//! the trunk chooser in one paired window (`off`, fixed `mtp k=2` as the B
+//! reference, `mtp k=2 adaptive`, `auto`, `off (bracket)`), and prints the
+//! per-depth round histogram (`rounds_k1`..`rounds_k8`) so the depth each
+//! chooser picked is read directly rather than inferred
+//! (`.agents/tasks/w15-chooser-2026-12-20.md`).
 //!
 //! **What it measures.** One streamed greedy `/v1/chat/completions` per sample:
 //! `TTFT` is the wall from the request being written to the first content
@@ -110,23 +112,12 @@ fn load_average() -> String {
 /// The arm's drafter config: what the window prices.
 ///
 /// * `off` — the speculation-off control.
-/// * `mtp k=2 adaptive` — the trunk's production config, the arm the suffix
-///   drafter has to beat.
-/// * `suffix k=4` — the suffix drafter alone: no model pass, a plain step where
-///   the history does not repeat.
+/// * `mtp k=2` (fixed) — the fixed-depth reference: prompt B's best fixed arm
+///   (89.81 tok/s on trunk) and the depth the served rule has to reach there.
+/// * `mtp k=2 adaptive` — the trunk's production config, run here with the
+///   served rule (`AdaptiveDepth`'s measured chain prior + `RoundCost::SERVED`).
 /// * `auto` — the portfolio's order (suffix when it has a proposal, else the
-///   module at k = 2 adaptive, else a plain step).
-fn suffix_only(depth: u32) -> SpeculationConfig {
-    SpeculationConfig {
-        enabled: true,
-        k: 0,
-        adaptive: false,
-        drafter: DrafterChoice::Suffix,
-        suffix_depth: depth,
-        suffix_min_match: 3,
-    }
-}
-
+///   module at k = 2 adaptive, else a plain step): the structured arm.
 fn auto() -> SpeculationConfig {
     SpeculationConfig {
         enabled: true,
@@ -139,6 +130,14 @@ fn auto() -> SpeculationConfig {
 }
 
 fn arms() -> Vec<(&'static str, SpeculationConfig)> {
+    let fixed = SpeculationConfig {
+        enabled: true,
+        k: 2,
+        adaptive: false,
+        drafter: DrafterChoice::Mtp,
+        suffix_depth: 4,
+        suffix_min_match: 3,
+    };
     let adaptive = SpeculationConfig {
         enabled: true,
         k: 2,
@@ -149,8 +148,8 @@ fn arms() -> Vec<(&'static str, SpeculationConfig)> {
     };
     vec![
         ("off", SpeculationConfig::default()),
+        ("mtp k=2", fixed),
         ("mtp k=2 adaptive", adaptive),
-        ("suffix k=4", suffix_only(4)),
         ("auto", auto()),
         ("off (bracket)", SpeculationConfig::default()),
     ]
@@ -667,6 +666,27 @@ async fn the_drafted_arms_serve_the_control_text_and_the_window_reports_their_wa
                     &before_samples,
                     "inferno_gpu_local_spec_suffix_rounds",
                 );
+                // The per-depth round histogram: which depth the chooser picked
+                // on every round of this prompt's timed samples.
+                let mut depths = String::new();
+                for depth in 1..=MAX_DRAFTS {
+                    let count = metric_delta(
+                        &after_samples,
+                        &before_samples,
+                        &format!("inferno_gpu_local_spec_rounds_k{depth}"),
+                    );
+                    if count > 0.0 {
+                        depths.push_str(&format!(" k{depth}={count:.0}"));
+                    }
+                }
+                let plain_rounds = metric_delta(
+                    &after_samples,
+                    &before_samples,
+                    "inferno_gpu_local_spec_rounds_k0",
+                );
+                if plain_rounds > 0.0 {
+                    depths.push_str(&format!(" k0={plain_rounds:.0}"));
+                }
                 let rounds_per_request = rounds / SAMPLES as f64;
                 let streamed_tokens = f64::from(tokens.saturating_sub(1));
                 let t_stream = streamed_tokens / rounds_per_request;
@@ -699,7 +719,8 @@ async fn the_drafted_arms_serve_the_control_text_and_the_window_reports_their_wa
                      accept {:.3}, depth {:.2}, T_stream {t_stream:.3}, T_count {t_count:.3}, \
                      T_model {:.3}, round {round_ms:.2} ms, draft/rd {:.2} ms, verify/rd {:.2} ms, \
                      refills {refills:.0} ({:.3} ms), draft prefill {prefill_ms:.1} ms, \
-                     suffix rounds {suffix_rounds:.0}/{rounds:.0}; positions{positions}",
+                     suffix rounds {suffix_rounds:.0}/{rounds:.0}; depth rounds{depths}; \
+                     positions{positions}",
                     prompt.name,
                     if drafts > 0.0 { accepted / drafts } else { 0.0 },
                     depth,

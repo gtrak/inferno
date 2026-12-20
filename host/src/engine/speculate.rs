@@ -204,6 +204,37 @@ impl RoundCost {
         advance_ns: 870_000.0,
     };
 
+    /// The served round cost: the fit to the W15-SERVED fixed-depth walls on the
+    /// production stack (`.agents/tasks/w15-served-2026-12-20.md` §3, and the
+    /// fixed-k increments of `.agents/tasks/w13-kdepth-2026-12-19.md` §3).
+    ///
+    /// Three things are different from [`Self::MEASURED`], and the served fit is
+    /// what the depth rule has to agree with:
+    ///
+    /// * **The round's fixed cost is ~20 ms**, not 41.7: W15-SERVED reads
+    ///   `R(k) = 19.89 + 7.699k` on A, `19.96 + 7.781k` on B and
+    ///   `22.09 + 8.582k` on structured — a round's zero-depth intercept is the
+    ///   unassisted step's 18.7-19.7 ms plus ~1 ms of host work.
+    /// * **Each added depth costs a flat ~7.8 ms**, not 13.2 ms decaying ×0.73:
+    ///   the served marginal is 6.6-8.4 ms all-in (draft 1.4-1.5 + verify row
+    ///   5.3-6.8) and it does *not* fall with depth (it rises at k=4→8).
+    /// * **The draft step and advance are the served ones**: the draft counter
+    ///   fits `D(k) = 0.96 + 1.412k` on A/B (`1.05 + 1.492k` structured) against
+    ///   the recorded 0.87 + 1.46k.
+    ///
+    /// The fields below give `round_ns(k) = 20.86 + 7.74k` ms: `added_rows_ns`
+    /// over `k + 1` rows adds `6.30k` ms, the `k` sampling steps `1.44k` ms and
+    /// the advance `0.96` ms sit on the 19.9 ms fixed cost. Against the sweeps'
+    /// `R(2)/R(1) = 1.228-1.268` this reads 1.271; the fit's 1.194 is the model
+    /// that made a second draft look cheap.
+    pub const SERVED: RoundCost = RoundCost {
+        fixed_ns: 19_900_000.0,
+        row_ns: 6_300_000.0,
+        row_decay: 1.0,
+        draft_ns: 1_440_000.0,
+        advance_ns: 960_000.0,
+    };
+
     /// Nanoseconds the verify forward over `rows` rows costs (the round's fixed
     /// cost is its first row, so the added rows are 2..=rows).
     pub fn added_rows_ns(&self, rows: u32) -> f64 {
@@ -244,12 +275,18 @@ impl RoundCost {
 /// `k` pays the marginal row on rounds that cannot fill it and leaves ids on the
 /// table where the head is right.
 ///
-/// **The estimator is a rolling mean with a ten-round memory.** Per draft index,
+/// **The estimator is a rolling mean with a four-round memory.** Per draft index,
 /// `alpha_i` is an exponential moving average of that index's acceptances over
-/// the rounds that actually compared it (rate 0.1): a round compares index `i`
+/// the rounds that actually compared it (rate 0.25): a round compares index `i`
 /// only when every earlier draft stood, so an untested index is not evidence
-/// against itself, and an index never compared keeps the flat 0.5 prior.
-/// `mtp_measure` reports the cumulative conditional α̂ beside it.
+/// against itself, and an index never compared keeps its prior. Index 0 starts
+/// at 0.5; later indices start at the **measured chain prior**, 0.73 — the
+/// pooled conditional acceptance of a second draft over the served fixed-k
+/// sweep's k=2/3/4 arms (`p2 = .750/.875/.545/.833/.714/.778/.667/.667/.750`,
+/// W15-SERVED §2). The prior is what lets the served cost ask for a second
+/// draft as soon as the first one stands on text the sweep measured the chain at
+/// ~0.73, without starting every prompt deeper than 1. `mtp_measure` reports
+/// the cumulative conditional α̂ beside it.
 ///
 /// **Why a rolling mean and not a cumulative posterior.** MTP-4 measured prompt
 /// A with the two: a cumulative beta posterior that counts every round equally
@@ -271,15 +308,15 @@ impl RoundCost {
 /// 2.77 and made the depth rule pick one draft deeper than the wall allowed.
 #[derive(Debug, Clone, Copy)]
 pub struct AdaptiveDepth {
-    /// The rolling acceptance of each draft index, `0..k_max`: 0.5 until the
-    /// index is compared.
+    /// The rolling acceptance of each draft index, `0..k_max`: the per-index
+    /// prior ([`Self::PRIOR_ALPHA`]) until the index is compared.
     alpha: [f64; crate::engine::mtp::MTP_K_MAX],
     /// The deepest round the model was opened for (`mtp_rows_max - 1`).
     k_max: u32,
 }
 
 impl AdaptiveDepth {
-    /// The prior every index starts at, and the rate a round's acceptance moves
+    /// The prior each index starts at, and the rate a round's acceptance moves
     /// the rolling mean by: a four-round memory.
     ///
     /// **Why 0.25 and not 0.1.** Prompt A's warm-up (the prompt's own tail
@@ -287,17 +324,33 @@ impl AdaptiveDepth {
     /// 15-20 rounds to climb across the rule's 0.63 threshold for a second draft,
     /// which is most of a 64-id burst spent at k = 1 (measured 19:15, 21 of 31
     /// rounds at k = 1, 32.9 tok/s against 51.5). Four rounds climbs in five.
-    const PRIOR_ALPHA: f64 = 0.5;
+    ///
+    /// **The measured chain prior: index 0 at 0.5, later indices at 0.73.** The
+    /// served fixed-k sweep measures a second draft's conditional acceptance at
+    /// `p2 = .750/.875/.545/.833/.714/.778/.667/.667/.750` across the k=2/3/4
+    /// arms (mean 0.73). With the served cost (`R2/R1 = 1.271`, so a second draft
+    /// needs `a0*a1 > 0.2706*(1+a0)`) that prior sits in the window that
+    /// preserves prompt A's measured ten-round trace — `a1 ≤ 0.764` keeps the
+    /// rule at k=1 for A's first five rounds (the tightest bound is the round-5
+    /// choice after the fourth accept), `a1 > 0.680` turns it to k=2 at round 6
+    /// after the fifth accept — and turns prompt B to k=2 right after its first
+    /// draft stands (`a1 > 0.704` at `a0 = 0.625`). A flat 0.5 prior sits below
+    /// that window and is the reason the trunk arm paid two k=1 warm-up rounds on
+    /// B; a prior at or above 0.812 would start every prompt at k=2, which the
+    /// start-k=2 feasible traces show costs A 3.5-8 tok/s. 0.73 is the middle of
+    /// the window and the sweep's own p2.
+    const PRIOR_ALPHA: [f64; crate::engine::mtp::MTP_K_MAX] =
+        [0.5, 0.73, 0.73, 0.73, 0.73, 0.73, 0.73, 0.73];
     const RATE: f64 = 0.25;
 
-    /// A fresh request's tracker: no evidence yet, 0.5 at every index.
+    /// A fresh request's tracker: no evidence yet, the measured per-index prior.
     pub fn new(k_max: u32) -> AdaptiveDepth {
         assert!(
             (1..=crate::engine::mtp::MTP_K_MAX as u32).contains(&k_max),
             "a depth of 1..=MTP_K_MAX"
         );
         AdaptiveDepth {
-            alpha: [Self::PRIOR_ALPHA; crate::engine::mtp::MTP_K_MAX],
+            alpha: Self::PRIOR_ALPHA,
             k_max,
         }
     }
@@ -724,35 +777,114 @@ mod tests {
     #[test]
     fn a_round_only_counts_the_draft_indices_it_compared() {
         let mut tracker = AdaptiveDepth::new(3);
-        // An index never compared keeps the prior.
+        // An index never compared keeps its prior: 0.5 for the first draft, the
+        // measured chain prior 0.73 for the later ones.
         assert_eq!(tracker.alpha(0), 0.5);
-        assert_eq!(tracker.alpha(1), 0.5);
-        assert_eq!(tracker.alpha(2), 0.5);
+        assert_eq!(tracker.alpha(1), 0.73);
+        assert_eq!(tracker.alpha(2), 0.73);
         // Three drafts proposed, none stood: index 0 moves a quarter of the way
         // to a miss, indices 1 and 2 were never compared and stay at the prior.
         tracker.observe(3, 0);
         assert!((tracker.alpha(0) - 0.375).abs() < 1e-12);
-        assert_eq!(tracker.alpha(1), 0.5);
-        assert_eq!(tracker.alpha(2), 0.5);
+        assert_eq!(tracker.alpha(1), 0.73);
+        assert_eq!(tracker.alpha(2), 0.73);
         // A round where one draft stood moves index 0 up and index 1 down.
         tracker.observe(3, 1);
         assert!((tracker.alpha(0) - 0.53125).abs() < 1e-12);
-        assert!((tracker.alpha(1) - 0.375).abs() < 1e-12);
-        assert_eq!(tracker.alpha(2), 0.5);
-        // Twenty rounds where every draft stood: all three approach 1, and the
-        // index reached most often is the one that got there first.
+        assert!((tracker.alpha(1) - 0.5475).abs() < 1e-12);
+        assert_eq!(tracker.alpha(2), 0.73);
+        // Twenty rounds where every draft stood: all three approach 1. Index 2
+        // started at the higher prior, so it ends above index 0.
         for _ in 0..20 {
             tracker.observe(3, 3);
         }
-        assert!(tracker.alpha(0) > 0.85 && tracker.alpha(0) < 1.0);
-        assert!(tracker.alpha(1) > tracker.alpha(1) - 1.0);
-        assert!(tracker.alpha(2) < tracker.alpha(0));
+        for index in 0..3 {
+            assert!(
+                tracker.alpha(index) > 0.99 && tracker.alpha(index) < 1.0,
+                "index {index}: {}",
+                tracker.alpha(index)
+            );
+        }
+        assert!(tracker.alpha(2) > tracker.alpha(0));
         // The rolling mean forgets: one miss moves it a quarter of the gap, not
         // by a trial's worth.
         let before = tracker.alpha(0);
         tracker.observe(3, 0);
         assert!((tracker.alpha(0) - (0.75 * before)).abs() < 1e-12);
         assert!((before - tracker.alpha(0)) > 0.15);
+    }
+
+    /// The served cost model is the fixed-depth sweep's own shape: ~20 ms fixed,
+    /// a flat ~7.7 ms per added depth, and the `R2/R1` the sweep measured.
+    #[test]
+    fn the_served_cost_model_has_a_flat_marginal_row_and_the_served_ratios() {
+        let cost = RoundCost::SERVED;
+        // A flat marginal: every added row costs exactly `row_ns`.
+        for rows in 2..=crate::engine::mtp::MTP_K_MAX as u32 + 1 {
+            let added = cost.added_rows_ns(rows) - cost.added_rows_ns(rows - 1);
+            assert!((added - cost.row_ns).abs() < 1e-6, "rows {rows}: {added}");
+        }
+        let first = cost.round_ns(1) / 1e6;
+        let second = cost.round_ns(2) / 1e6;
+        let third = cost.round_ns(3) / 1e6;
+        // 20.86 + 7.74k ms; the sweep's A/B fits are 19.89-19.96 + 7.699-7.781k.
+        assert!((first - 28.6).abs() < 0.2, "R(1) {first}");
+        assert!((second - 36.34).abs() < 0.2, "R(2) {second}");
+        assert!((third - 44.08).abs() < 0.2, "R(3) {third}");
+        assert!(((second - first) - 7.74).abs() < 0.02);
+        assert!(((third - second) - 7.74).abs() < 0.02);
+        // The served sweep reads R2/R1 = 1.228 (B) / 1.241 (A) / 1.268
+        // (structured) and R3/R2 = 1.162-1.192.
+        let r21 = second / first;
+        let r32 = third / second;
+        assert!(r21 > 1.22 && r21 < 1.29, "R2/R1 = {r21}");
+        assert!(r32 > 1.16 && r32 < 1.22, "R3/R2 = {r32}");
+        // The fit it replaces reads a cheaper second draft: 1.194 and 1.124.
+        assert!(second / first > RoundCost::MEASURED.round_ns(2) / RoundCost::MEASURED.round_ns(1));
+    }
+
+    /// The served rule over the measured A trace preserves the trunk's ten-round
+    /// pattern, and over B's first stand it asks for a second draft at once.
+    #[test]
+    fn the_served_rule_preserves_the_measured_a_trace_and_turns_b_after_one_stand() {
+        // Prompt A's recorded adaptive trace (W13-KDEPTH §4, per-forward log):
+        // five k=1 rounds (`M-A-M-A-A`) whose accepted count is 0/1/0/1/1, then
+        // five k=2 rounds that stand both drafts.
+        let mut tracker = AdaptiveDepth::new(2);
+        let accepted = [0u32, 1, 0, 1, 1, 2, 2, 2, 2, 2];
+        let mut chosen = Vec::new();
+        for drafted in accepted {
+            let k = tracker.depth(&RoundCost::SERVED);
+            chosen.push(k);
+            assert!(drafted <= k, "a round cannot accept more than it drafted");
+            tracker.observe(k as usize, drafted);
+        }
+        assert_eq!(
+            chosen,
+            vec![1, 1, 1, 1, 1, 2, 2, 2, 2, 2],
+            "prompt A's measured trace must survive the served cost"
+        );
+        // Prompt B's first k=1 draft stands: the next round asks for two drafts
+        // (the trunk rule with the flat 0.5 prior stayed at k=1 for two rounds;
+        // W13-KDEPTH §4).
+        let mut tracker = AdaptiveDepth::new(2);
+        assert_eq!(
+            tracker.depth(&RoundCost::SERVED),
+            1,
+            "the prior starts at k=1"
+        );
+        tracker.observe(1, 1);
+        assert_eq!(
+            tracker.depth(&RoundCost::SERVED),
+            2,
+            "one standing draft turns B to k=2"
+        );
+        // The flat 0.5 prior under the same served cost would still be at k=1:
+        // the prior, not the cost, is what closes that round.
+        let mut flat = AdaptiveDepth::new(2);
+        flat.alpha = [0.5; crate::engine::mtp::MTP_K_MAX];
+        flat.observe(1, 1);
+        assert_eq!(flat.depth(&RoundCost::SERVED), 1);
     }
 
     #[test]
@@ -767,14 +899,14 @@ mod tests {
         }
         let after_warm_up = tracker.alpha(0);
         // Six rounds of the burst are enough to cross the rule's threshold for a
-        // second draft (about 0.63 at the fitted cost).
+        // second draft under the measured chain prior and served cost.
         for index in 0..6 {
             tracker.observe(1, u32::from(index % 4 != 0));
         }
         let recent = tracker.alpha(0);
         assert!(after_warm_up < 0.5, "{after_warm_up}");
         assert!(recent > 0.63, "{recent}");
-        assert!(tracker.depth(&RoundCost::MEASURED) >= 2);
+        assert!(tracker.depth(&RoundCost::SERVED) >= 2);
     }
 
     #[test]
