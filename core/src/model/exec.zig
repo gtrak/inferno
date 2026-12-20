@@ -6112,15 +6112,17 @@ pub const Model = struct {
     /// null when the walk owes `model_inject` after the block.
     ///
     /// One predicate for the two places that must agree: the block's out
-    /// projection, which hands this record to the row-batched int8 GEMV's
-    /// tail, and `forwardLayer`, which then launches no `.attn` injection. The
-    /// tail lives in the thread that already holds the row's product word, so
-    /// it costs no launch and no second read of the block's output.
+    /// projection, which hands this record to the int8 GEMV's tail, and
+    /// `forwardLayer`, which then launches no `.attn` injection. The tail lives
+    /// in the thread that already holds the row's product word, so it costs no
+    /// launch and no second read of the block's output.
     ///
-    /// It holds for the loaded model's **decode step** only, where the shape is
-    /// the one the tail addresses: one token through a whole-`hidden` row at
-    /// offset 0, an int8 weight, and the row-batched kernel (tokens below a
-    /// tile, no tensor-core or fold-free tile selected). Anything else - a
+    /// It holds for the loaded model's **decode form** (`decodeForm`), where the
+    /// shape is the one the tail addresses: a whole-`hidden` row at offset 0 of
+    /// an int8 weight, through a kernel whose body carries the tail at any row
+    /// count - the row-batched forms for one token and the rows forms
+    /// (`gemv_q8_rows_shared`, `gemv_q8_rows_f32x` and its split grid) for a
+    /// `k + 1`-row verify, which address the row's own token. Anything else - a
     /// prefill, a split `out_proj`, a BF16 or E4M3 weight, a phase harness that
     /// runs the block and `runLoadedInject` as two steps - keeps the launch.
     fn attnInjectionRidesInOutProj(
@@ -6135,11 +6137,13 @@ pub const Model = struct {
             .fixture => return null,
         };
         if (!recurrent_form) return null;
-        if (tokens != 1) return null;
-        // One token is below both selection thresholds the int8 family has, so
-        // the row-batched kernel is the one the projection picks: a token tile
+        if (!self.decodeForm(tokens)) return null;
+        // The decode form's row bound (`mtp_k_max + 1`, 9) is below every
+        // multi-token selection threshold the int8 family has, so the kernels
+        // that carry the tail are the ones the projection picks: a token tile
         // (`tile_tokens`) and either tensor-core tile (`q8_mma_tokens`) are
         // multi-token forms and their own switches cannot reach this shape.
+        assert(tokens <= gemv.shared_tokens_max);
         assert(tokens < gemv.tile_tokens);
         assert(tokens < gemv.q8_mma_tokens);
         assert(!dense_int8.foldfreeEnabled());
@@ -6160,7 +6164,8 @@ pub const Model = struct {
         if (kind != .linear_attention and kind != .indexed_attention) {
             return null;
         }
-        assert(self.state.injection.bytes >= @as(u64, self.config.hc_count) * 4);
+        assert(self.state.injection.bytes >=
+            @as(u64, tokens) * self.config.hc_count * 4);
         return .{
             .weights = self.state.injection.pointer,
             .residual = self.state.hyper.pointer,
@@ -16402,7 +16407,7 @@ pub const Model = struct {
                         tokens,
                     );
                 } else if (tokens > 1 and tokens <= gemv.shared_tokens_max and
-                    self.decodeForm(tokens) and inject_record == null)
+                    self.decodeForm(tokens))
                 {
                     // **A `k + 1`-row verify's projections, the weight read
                     // once.** The row-batched kernel puts the row on
@@ -16415,6 +16420,9 @@ pub const Model = struct {
                     // written row is the row-batched kernel's word. One row -
                     // the decode step - and every prefill window keep the
                     // launches they shipped.
+                    //
+                    // A rows `out_proj` passes its residual injection here too:
+                    // the kernel's tail addresses the row's own token.
                     try gemv.launchGemvQ8RowsShared(
                         &self.gemv_kernels,
                         &self.ple.stream,
@@ -16426,6 +16434,7 @@ pub const Model = struct {
                         0,
                         shape,
                         tokens,
+                        inject_record,
                     );
                 } else if (tokens >= gemv.tile_tokens) {
                     assert(tokens >= gemv.tile_tokens);

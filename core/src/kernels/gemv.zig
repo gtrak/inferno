@@ -2779,26 +2779,31 @@ fn checkQ8OutExtent(
     }
 }
 
-/// The residual-injection tail a one-token `out_proj` GEMV carries in
-/// `model_inject`'s place.
+/// The residual-injection tail an `out_proj` GEMV carries in `model_inject`'s
+/// place.
 ///
 /// The thread that holds an output row's product word is the column
 /// `model_inject` would have read back out of the destination, so the
 /// hyper-connection update (`residual += value * weight`, one term a stream) is
-/// that launch's tail rather than a kernel after it. `block_f32` is the f32 row
-/// a bf16 destination is widened into, which is what the phase probes read a
-/// block's output out of; a kernel whose destination row is already f32 names
-/// none (`0`).
+/// that launch's tail rather than a kernel after it. The tail addresses one
+/// token's element: a decode step is token 0, and a rows launch gives the batch
+/// as its token - which is what `injection[token][stream]`,
+/// `hyper[token][stream][column]` and `block_f32[token][column]` are indexed
+/// by. `block_f32` is the f32 row a bf16 destination is widened into, which is
+/// what the phase probes read a block's output out of; a kernel whose
+/// destination row is already f32 names none (`0`).
 ///
-/// The launcher refuses a record whose geometry the tail cannot address: one
-/// token, a whole `hidden`-wide row at offset 0, and the row-batched kernel (not
-/// a token tile, which covers its rows from a second axis).
+/// The launcher refuses a record whose geometry the tail cannot address: a
+/// whole `hidden`-wide row at offset 0 of an ungathered batch, and only the
+/// kernels whose body carries the tail (not a token tile, which covers its rows
+/// from a second axis).
 pub const RowInjection = struct {
-    /// `streams` f32 weights for the token, `state.injection`.
+    /// `streams` f32 weights a token, `state.injection`, `[tokens][streams]`.
     weights: cuda_driver.DevicePtr,
-    /// The residual `[streams][hidden]` f32 the update lands in.
+    /// The residual `[tokens][streams][hidden]` f32 the update lands in.
     residual: cuda_driver.DevicePtr,
-    /// The f32 row a bf16 destination is widened into, or `0`.
+    /// The f32 row `[tokens][hidden]` a bf16 destination is widened into, or
+    /// `0`.
     block_f32: cuda_driver.DevicePtr,
     streams: u32,
     hidden: u32,
@@ -2895,14 +2900,18 @@ fn launchQ8(
     );
 }
 
-/// `launchQ8`'s argument list plus the residual-injection tail of the two
-/// row-batched kernels that carry one (`gemv_q8_rows`, `gemv_q8_rows_f32x`),
-/// which have the same argument list: `y_first`, then the five tail arguments.
+/// `launchQ8`'s argument list plus the residual-injection tail of the three
+/// row-batched kernels that carry one (`gemv_q8_rows`, `gemv_q8_rows_f32x`,
+/// `gemv_q8_rows_f32x_split`), which have the same argument list: `y_first`,
+/// then the five tail arguments.
 ///
 /// The five extra arguments are zero when no record is given, so the kernel's
 /// own `inject_weight == nullptr` test is the only branch it takes: one argument
 /// list for both sides keeps a launch that dropped the record from reading the
 /// next argument as a pointer.
+///
+/// A record is taken at any row count of those kernels: the tail's token is the
+/// launch's `blockIdx.y` batch, which is the token a rows forward gives it.
 fn launchQ8Injected(
     function: *const kernel.Function,
     stream: *const cuda_context.Stream,
@@ -2927,10 +2936,11 @@ fn launchQ8Injected(
     if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
     checkQ8OutExtent(y, y_rows, y_row_stride, y_first, shape, rows, out);
     if (inject) |record| {
-        assert(rows == 1);
         assert(shape.n == record.hidden);
         assert(y_row_stride == record.hidden);
         assert(y_first == 0);
+        // The tail's token is the batch, so a gathered or scattered batch is
+        // refused: its row is not the batch index's token.
         assert(y_rows == null and x_rows == null);
         assert(record.weights != 0 and record.residual != 0);
         assert(record.streams > 0 and record.hidden > 0);
@@ -3173,6 +3183,10 @@ pub fn launchGemvQ8RowsSharedF32(
 /// window keep the row-batched and token-tiled launches beside it. A written
 /// row is the row-batched kernel's word (`the shared-band bf16 rows gemv is
 /// bit-identical to one launch per row`).
+///
+/// A rows `out_proj` passes its residual injection (`RowInjection`) and the
+/// kernel writes the hyper-connection update as its tail, one token a row, so
+/// no `model_inject_bf16` follows the launch.
 pub fn launchGemvQ8RowsShared(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -3184,12 +3198,25 @@ pub fn launchGemvQ8RowsShared(
     y_first: u32,
     shape: Shape,
     rows: u32,
+    inject: ?RowInjection,
 ) kernel.KernelError!void {
     assert(rows > 0 and rows <= shared_tokens_max);
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
     assert(y_row_stride >= y_first + shape.n);
     assert(y.pointer % vector_alignment == 0);
     assert(y.bytes >= q8OutElements(rows, y_row_stride, y_first, shape.n) * bf16_bytes);
+    if (inject) |record| {
+        // The tail's token is the row, so the whole `hidden` row must land at
+        // column 0 of a `hidden`-wide destination - the same geometry
+        // `launchQ8Injected` demands of its record.
+        assert(shape.n == record.hidden);
+        assert(y_row_stride == record.hidden);
+        assert(y_first == 0);
+        assert(record.weights != 0 and record.residual != 0);
+        assert(record.streams > 0 and record.hidden > 0);
+    } else {
+        assert(inject == null);
+    }
 
     var weight_arg = weight.pointer;
     var scale_arg = block_scale.pointer;
@@ -3200,6 +3227,11 @@ pub fn launchGemvQ8RowsShared(
     var rows_arg: c_int = @intCast(rows);
     var stride_arg: c_int = @intCast(y_row_stride);
     var first_arg: c_int = @intCast(y_first);
+    var weights_arg: u64 = if (inject) |record| record.weights else 0;
+    var residual_arg: u64 = if (inject) |record| record.residual else 0;
+    var block_f32_arg: u64 = if (inject) |record| record.block_f32 else 0;
+    var streams_arg: c_int = if (inject) |record| @intCast(record.streams) else 0;
+    var hidden_arg: c_int = if (inject) |record| @intCast(record.hidden) else 0;
     var parameters = [_]?*anyopaque{
         @ptrCast(&weight_arg),
         @ptrCast(&scale_arg),
@@ -3210,8 +3242,13 @@ pub fn launchGemvQ8RowsShared(
         @ptrCast(&rows_arg),
         @ptrCast(&stride_arg),
         @ptrCast(&first_arg),
+        @ptrCast(&weights_arg),
+        @ptrCast(&residual_arg),
+        @ptrCast(&block_f32_arg),
+        @ptrCast(&streams_arg),
+        @ptrCast(&hidden_arg),
     };
-    assert(parameters.len == 9);
+    assert(parameters.len == 14);
 
     try q8Function(&kernels.q8_rows_shared, &kernels.q8_rows_shared_f16).launch(
         .{ 1, gridRows(shape.n, rows_per_block), 1 },
@@ -11450,6 +11487,7 @@ fn checkQ8RowsSharedBf16Agrees(harness: *Harness, shape: Shape, rows: u32) !void
         y_first,
         shape,
         rows,
+        null,
     );
     try harness.stream.synchronize();
 
@@ -11495,6 +11533,306 @@ test "the shared-band bf16 rows gemv is bit-identical to one launch per row" {
     // compared as well.
     try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = 200, .k = 128 }, 3);
     try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = 200, .k = 128 }, 9);
+}
+
+/// The rows forms that carry the `.attn` residual injection, i.e. the three
+/// `out_proj` kernels of a `k + 1`-row verify.
+const RowInjectionForm = enum {
+    /// `gemv_q8_rows_shared` into bf16 products: the Gated DeltaNet's
+    /// `out_proj`, which widens into `block_f32` (`model_inject_bf16`'s form).
+    shared,
+    /// `gemv_q8_rows_f32x`: the indexed attention's `o_proj`, whose destination
+    /// row is already f32 and names no widen.
+    f32x,
+    /// The same kernel on the split grid.
+    f32x_split,
+};
+
+/// Byte-for-byte comparison of a rows launch's residual-injection tail against
+/// the **one-token** launch the decode step ships, one per row: for every row
+/// `t`, the rows launch's `hyper[t]` and widen `block_f32[t]` must be what a
+/// one-token launch writes when its pointers are that row's own slice. The
+/// one-token tail is the one the decode step already runs bit-identical to
+/// `model_inject` / `model_inject_bf16`
+/// (`the decode out_proj gemv carries model_inject in the same launch`), so
+/// this is the rows form's token addressing pinned against it rather than
+/// against a tolerance.
+fn checkQ8RowsInjectedAgrees(
+    harness: *Harness,
+    form: RowInjectionForm,
+    shape: Shape,
+    rows: u32,
+) !void {
+    assert(rows > 0 and rows <= shared_tokens_max);
+    assert(shape.n > 0 and shape.k > 0);
+
+    const allocator = std.testing.allocator;
+    const streams: u32 = 4;
+    const bf16_out = form == .shared;
+    var weights_random = std.Random.DefaultPrng.init(0x0092_3a00 + shape.n + shape.k);
+    var activation_random = std.Random.DefaultPrng.init(0x0092_3a01 +
+        shape.n + shape.k + rows);
+    var injection_random = std.Random.DefaultPrng.init(0x0092_3a02 + shape.n + rows);
+    var prepared = try prepareQ8(
+        allocator,
+        shape,
+        rows,
+        weights_random.random(),
+        activation_random.random(),
+    );
+    defer prepared.deinit();
+
+    const weights = try upload(&harness.stream, prepared.blob);
+    defer weights.free();
+    const scales = viewAfter(weights, prepared.codes_bytes);
+
+    // The activation buffer each family reads: the bf16 words of the same
+    // values for the BF16-activation family, the f32 rows for the other.
+    const elements: usize = @as(usize, rows) * shape.n;
+    const injection_words = try allocator.alloc(f32, @as(usize, rows) * streams);
+    defer allocator.free(injection_words);
+    // Away from zero, so a stream's update is never a term the residual would
+    // round away - which is what the `moved` check below counts.
+    for (injection_words) |*word| {
+        word.* = 0.25 + injection_random.random().float(f32);
+    }
+    const injection_device = try upload(
+        &harness.stream,
+        std.mem.sliceAsBytes(injection_words),
+    );
+    defer injection_device.free();
+    const hyper_before = try allocator.alloc(f32, elements * streams);
+    defer allocator.free(hyper_before);
+    for (hyper_before) |*value| value.* = injection_random.random().float(f32) - 0.5;
+
+    var x: cuda_context.DeviceBuffer = undefined;
+    if (bf16_out) {
+        const words = try allocator.alloc(u16, @as(usize, rows) * shape.k);
+        defer allocator.free(words);
+        for (words, prepared.activation) |*word, value| {
+            word.* = quant.f32_to_bf16(value);
+        }
+        x = try upload(&harness.stream, std.mem.sliceAsBytes(words));
+    } else {
+        x = try upload(&harness.stream, std.mem.sliceAsBytes(prepared.activation));
+    }
+    defer x.free();
+
+    const out_bytes: u64 = if (bf16_out) bf16_bytes else f32_bytes;
+    const y_bytes: u64 = @as(u64, elements) * out_bytes;
+    const hyper_bytes: u64 = @as(u64, elements) * streams * f32_bytes;
+    const widen_bytes: u64 = @as(u64, elements) * f32_bytes;
+    // The rows launch and the per-row scans own separate buffers with the same
+    // residual seeded into them, so the two launches cannot see each other's
+    // writes.
+    const fused_y = try cuda_context.DeviceBuffer.allocate(allocBytes(y_bytes));
+    defer fused_y.free();
+    const scan_y = try cuda_context.DeviceBuffer.allocate(allocBytes(y_bytes));
+    defer scan_y.free();
+    const fused_hyper = try upload(&harness.stream, std.mem.sliceAsBytes(hyper_before));
+    defer fused_hyper.free();
+    const scan_hyper = try upload(&harness.stream, std.mem.sliceAsBytes(hyper_before));
+    defer scan_hyper.free();
+    const fused_widen = try cuda_context.DeviceBuffer.allocate(allocBytes(widen_bytes));
+    defer fused_widen.free();
+    const scan_widen = try cuda_context.DeviceBuffer.allocate(allocBytes(widen_bytes));
+    defer scan_widen.free();
+
+    // The one launch: the rows kernel with the residual injection as its tail.
+    const record = RowInjection{
+        .weights = injection_device.pointer,
+        .residual = fused_hyper.pointer,
+        .block_f32 = if (bf16_out) fused_widen.pointer else 0,
+        .streams = streams,
+        .hidden = shape.n,
+    };
+    switch (form) {
+        .shared => try launchGemvQ8RowsShared(
+            &harness.kernels,
+            &harness.stream,
+            &weights,
+            &scales,
+            &x,
+            &fused_y,
+            shape.n,
+            0,
+            shape,
+            rows,
+            record,
+        ),
+        .f32x => try launchGemvQ8RowsF32x(
+            &harness.kernels,
+            &harness.stream,
+            &weights,
+            &scales,
+            &x,
+            null,
+            &fused_y,
+            null,
+            shape.n,
+            0,
+            shape,
+            rows,
+            record,
+        ),
+        .f32x_split => try launchGemvQ8RowsF32xSplit(
+            &harness.kernels,
+            &harness.stream,
+            &weights,
+            &scales,
+            &x,
+            null,
+            &fused_y,
+            null,
+            shape.n,
+            0,
+            shape,
+            rows,
+            record,
+        ),
+    }
+
+    // The scan: one **one-token** launch a row, its three pointers that row's
+    // own slice - the shape the decode step runs.
+    for (0..rows) |token| {
+        const at: u64 = @as(u64, token);
+        const x_row = subView(
+            x,
+            at * shape.k * if (bf16_out) bf16_bytes else f32_bytes,
+            @as(u64, shape.k) * if (bf16_out) bf16_bytes else f32_bytes,
+        );
+        const y_row = subView(scan_y, at * shape.n * out_bytes, y_bytes - at * shape.n * out_bytes);
+        const weights_row = subView(
+            injection_device,
+            at * streams * f32_bytes,
+            std.mem.sliceAsBytes(injection_words).len - at * streams * f32_bytes,
+        );
+        const hyper_row = subView(
+            scan_hyper,
+            at * streams * shape.n * f32_bytes,
+            hyper_bytes - at * streams * shape.n * f32_bytes,
+        );
+        const widen_row = subView(
+            scan_widen,
+            at * shape.n * f32_bytes,
+            widen_bytes - at * shape.n * f32_bytes,
+        );
+        const row_record = RowInjection{
+            .weights = weights_row.pointer,
+            .residual = hyper_row.pointer,
+            .block_f32 = if (bf16_out) widen_row.pointer else 0,
+            .streams = streams,
+            .hidden = shape.n,
+        };
+        switch (form) {
+            .shared => try launchGemvQ8Rows(
+                &harness.kernels,
+                &harness.stream,
+                &weights,
+                &scales,
+                &x_row,
+                null,
+                &y_row,
+                null,
+                shape.n,
+                shape,
+                1,
+                row_record,
+            ),
+            .f32x => try launchGemvQ8RowsF32x(
+                &harness.kernels,
+                &harness.stream,
+                &weights,
+                &scales,
+                &x_row,
+                null,
+                &y_row,
+                null,
+                shape.n,
+                0,
+                shape,
+                1,
+                row_record,
+            ),
+            .f32x_split => try launchGemvQ8RowsF32x(
+                &harness.kernels,
+                &harness.stream,
+                &weights,
+                &scales,
+                &x_row,
+                null,
+                &y_row,
+                null,
+                shape.n,
+                0,
+                shape,
+                1,
+                row_record,
+            ),
+        }
+    }
+    try harness.stream.synchronize();
+
+    const expected_y = try allocator.alloc(u16, elements * (if (bf16_out) 1 else 2));
+    defer allocator.free(expected_y);
+    const measured_y = try allocator.alloc(u16, expected_y.len);
+    defer allocator.free(measured_y);
+    try download(&harness.stream, &scan_y, std.mem.sliceAsBytes(expected_y));
+    try download(&harness.stream, &fused_y, std.mem.sliceAsBytes(measured_y));
+    try std.testing.expectEqualSlices(u16, expected_y, measured_y);
+
+    const expected_hyper = try allocator.alloc(f32, elements * streams);
+    defer allocator.free(expected_hyper);
+    const measured_hyper = try allocator.alloc(f32, expected_hyper.len);
+    defer allocator.free(measured_hyper);
+    try download(&harness.stream, &scan_hyper, std.mem.sliceAsBytes(expected_hyper));
+    try download(&harness.stream, &fused_hyper, std.mem.sliceAsBytes(measured_hyper));
+    var differing: usize = 0;
+    var moved: usize = 0;
+    for (expected_hyper, measured_hyper, hyper_before) |expected, measured, before| {
+        if (@as(u32, @bitCast(expected)) != @as(u32, @bitCast(measured))) differing += 1;
+        if (measured != before) moved += 1;
+    }
+    std.debug.print(
+        "    q8 rows injected {s} {d}x{d} rows={d}: {d} of {d} residual words differ, {d} moved\n",
+        .{ @tagName(form), shape.n, shape.k, rows, differing, expected_hyper.len, moved },
+    );
+    try std.testing.expectEqual(@as(usize, 0), differing);
+    // Non-vacuity: every residual element is that row's own token, so a tail
+    // that wrote one token `rows` times - or none of them - cannot pass.
+    try std.testing.expectEqual(@as(usize, elements * streams), moved);
+    if (bf16_out) {
+        const expected_widen = try allocator.alloc(f32, elements);
+        defer allocator.free(expected_widen);
+        const measured_widen = try allocator.alloc(f32, expected_widen.len);
+        defer allocator.free(measured_widen);
+        try download(&harness.stream, &scan_widen, std.mem.sliceAsBytes(expected_widen));
+        try download(&harness.stream, &fused_widen, std.mem.sliceAsBytes(measured_widen));
+        try std.testing.expectEqualSlices(f32, expected_widen, measured_widen);
+    }
+}
+
+test "the rows out_proj gemv carries model_inject in the same launch" {
+    var harness = try Harness.open();
+    defer harness.close();
+    defer dense_int8.setFoldfreeForTest(null);
+    dense_int8.setFoldfreeForTest(false);
+
+    // A whole `hidden` row at column 0 out of a 256-deep contraction: the
+    // shape class a block's `out_proj` is, at every row count the decode form
+    // has. Rows 1 is the decode step's own row, so the rows launch and the
+    // one-token launch it is compared against are the same single row.
+    const forms = [_]RowInjectionForm{ .shared, .f32x, .f32x_split };
+    const row_counts = [_]u32{ 1, 2, 3, 5, 9 };
+    for (forms) |form| {
+        for (row_counts) |rows| {
+            try checkQ8RowsInjectedAgrees(&harness, form, .{ .n = 256, .k = 256 }, rows);
+        }
+        // A width that does not fill the last grid block, so the padding path
+        // is compared as well.
+        try checkQ8RowsInjectedAgrees(&harness, form, .{ .n = 200, .k = 128 }, 3);
+        try checkQ8RowsInjectedAgrees(&harness, form, .{ .n = 200, .k = 128 }, 9);
+    }
 }
 
 /// Byte-for-byte comparison of `gemv_q8_qsplit_f32x_shared` against the

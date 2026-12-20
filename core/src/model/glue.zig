@@ -14,6 +14,7 @@ const std = @import("std");
 const cuda_context = @import("../hw/api.zig").cuda_context;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const generated_cubins = @import("generated_cubins");
+const gemv = @import("../kernels/gemv.zig");
 const kernel = @import("../hw/kernel.zig");
 const placement = @import("../mem/placement.zig");
 const quant = @import("../weights/quant.zig");
@@ -2718,7 +2719,6 @@ test "the decode out_proj gemv carries model_inject in the same launch" {
     assert(glue_threads == 256);
     var gpu = try TestGpu.open();
     defer gpu.close();
-    const gemv = @import("../kernels/gemv.zig");
     const dense_int8 = @import("../weights/dense_int8.zig");
     var gemv_kernels = try gemv.Kernels.load();
     defer gemv_kernels.unload();
@@ -2918,6 +2918,305 @@ test "the decode out_proj gemv carries model_inject in the same launch" {
             try downloadF32(&gpu, &scan_widen, &scan_widened);
             try downloadF32(&gpu, &fused_widen, &fused_widened);
             try std.testing.expectEqualSlices(f32, &scan_widened, &fused_widened);
+        }
+    }
+}
+
+/// The rows forms' own comparison: a `k + 1`-row verify's `out_proj` with the
+/// residual injection as its GEMV's tail against the two launches it replaces
+/// (`gemv_q8_rows_shared` / `gemv_q8_rows_f32x` / `..._split`, then
+/// `model_inject_bf16` / `model_inject`), byte for byte over every row.
+///
+/// The scan side is the engine's present rows sequence, so a word here is the
+/// word the verify form writes today; the one-launch side is what it writes
+/// with the injection folded in. `case` 0 is the Gated DeltaNet's bf16
+/// destination with the f32 widen beside it, 1 the indexed attention's f32 row
+/// on the whole-block grid and 2 on the split grid.
+fn checkRowsInjectionFolded(
+    gpu: *TestGpu,
+    gemv_kernels: *const gemv.Kernels,
+    code_device: *const cuda_context.DeviceBuffer,
+    scale_device: *const cuda_context.DeviceBuffer,
+    hidden: u32,
+    k: u32,
+    streams: u32,
+    rows: u32,
+    case: u32,
+    activation_f32: []const f32,
+    activation_bf16: []const u16,
+    injection_values: []const f32,
+    hyper_before: []const f32,
+) !void {
+    assert(rows > 0 and rows <= gemv.shared_tokens_max);
+    assert(case < 3);
+    assert(activation_f32.len == @as(usize, rows) * k);
+    assert(activation_bf16.len == activation_f32.len);
+    assert(injection_values.len == @as(usize, rows) * streams);
+    assert(hyper_before.len == @as(usize, rows) * streams * hidden);
+
+    const bf16_out = case == 0;
+    const split = case == 2;
+    const shape = gemv.Shape{ .n = hidden, .k = k };
+    const injection_device = try uploadF32(gpu, injection_values);
+    const bf16_x = try uploadBf16(gpu, activation_bf16);
+    const f32_x = try uploadF32(gpu, activation_f32);
+    const y_bytes: u64 = @as(u64, rows) * hidden * (if (bf16_out) 2 else 4);
+    const widen_bytes: u64 = @as(u64, rows) * hidden * 4;
+
+    // The two launches the engine runs today: the product over every row, then
+    // the residual update over the same rows.
+    const scan_y = try gpu.allocate(y_bytes);
+    const scan_hyper = try uploadF32(gpu, hyper_before);
+    const scan_widen = try gpu.allocate(widen_bytes);
+    if (bf16_out) {
+        try gemv.launchGemvQ8RowsShared(
+            gemv_kernels,
+            &gpu.stream,
+            code_device,
+            scale_device,
+            &bf16_x,
+            &scan_y,
+            hidden,
+            0,
+            shape,
+            rows,
+            null,
+        );
+        try launchInjectBf16(
+            &gpu.kernels,
+            gpu.stream.handle,
+            scan_y.pointer,
+            injection_device.pointer,
+            scan_hyper.pointer,
+            scan_widen.pointer,
+            rows,
+            hidden,
+            streams,
+            null,
+        );
+    } else {
+        if (split) {
+            try gemv.launchGemvQ8RowsF32xSplit(
+                gemv_kernels,
+                &gpu.stream,
+                code_device,
+                scale_device,
+                &f32_x,
+                null,
+                &scan_y,
+                null,
+                hidden,
+                0,
+                shape,
+                rows,
+                null,
+            );
+        } else {
+            try gemv.launchGemvQ8RowsF32x(
+                gemv_kernels,
+                &gpu.stream,
+                code_device,
+                scale_device,
+                &f32_x,
+                null,
+                &scan_y,
+                null,
+                hidden,
+                0,
+                shape,
+                rows,
+                null,
+            );
+        }
+        try launchInject(
+            &gpu.kernels,
+            gpu.stream.handle,
+            scan_y.pointer,
+            injection_device.pointer,
+            scan_hyper.pointer,
+            rows,
+            hidden,
+            0,
+            hidden,
+            streams,
+            null,
+        );
+    }
+
+    // The one launch: the same product with the residual injection as its tail.
+    const fused_y = try gpu.allocate(y_bytes);
+    const fused_hyper = try uploadF32(gpu, hyper_before);
+    const fused_widen = try gpu.allocate(widen_bytes);
+    const record = gemv.RowInjection{
+        .weights = injection_device.pointer,
+        .residual = fused_hyper.pointer,
+        .block_f32 = if (bf16_out) fused_widen.pointer else 0,
+        .streams = streams,
+        .hidden = hidden,
+    };
+    if (bf16_out) {
+        try gemv.launchGemvQ8RowsShared(
+            gemv_kernels,
+            &gpu.stream,
+            code_device,
+            scale_device,
+            &bf16_x,
+            &fused_y,
+            hidden,
+            0,
+            shape,
+            rows,
+            record,
+        );
+    } else if (split) {
+        try gemv.launchGemvQ8RowsF32xSplit(
+            gemv_kernels,
+            &gpu.stream,
+            code_device,
+            scale_device,
+            &f32_x,
+            null,
+            &fused_y,
+            null,
+            hidden,
+            0,
+            shape,
+            rows,
+            record,
+        );
+    } else {
+        try gemv.launchGemvQ8RowsF32x(
+            gemv_kernels,
+            &gpu.stream,
+            code_device,
+            scale_device,
+            &f32_x,
+            null,
+            &fused_y,
+            null,
+            hidden,
+            0,
+            shape,
+            rows,
+            record,
+        );
+    }
+    try gpu.stream.synchronize();
+
+    const count: usize = @as(usize, rows) * hidden;
+    if (bf16_out) {
+        const scan_words = try std.testing.allocator.alloc(u16, count);
+        defer std.testing.allocator.free(scan_words);
+        const fused_words = try std.testing.allocator.alloc(u16, count);
+        defer std.testing.allocator.free(fused_words);
+        try downloadBf16(gpu, &scan_y, scan_words);
+        try downloadBf16(gpu, &fused_y, fused_words);
+        try std.testing.expectEqualSlices(u16, scan_words, fused_words);
+    } else {
+        const scan_words = try std.testing.allocator.alloc(f32, count);
+        defer std.testing.allocator.free(scan_words);
+        const fused_words = try std.testing.allocator.alloc(f32, count);
+        defer std.testing.allocator.free(fused_words);
+        try downloadF32(gpu, &scan_y, scan_words);
+        try downloadF32(gpu, &fused_y, fused_words);
+        try std.testing.expectEqualSlices(f32, scan_words, fused_words);
+    }
+
+    const scan_residual = try std.testing.allocator.alloc(f32, hyper_before.len);
+    defer std.testing.allocator.free(scan_residual);
+    const fused_residual = try std.testing.allocator.alloc(f32, hyper_before.len);
+    defer std.testing.allocator.free(fused_residual);
+    try downloadF32(gpu, &scan_hyper, scan_residual);
+    try downloadF32(gpu, &fused_hyper, fused_residual);
+    try std.testing.expectEqualSlices(f32, scan_residual, fused_residual);
+    // Non-vacuity: every row's every stream moved, so a tail that wrote one
+    // token's row `rows` times cannot pass.
+    var moved: u32 = 0;
+    for (fused_residual, hyper_before) |after, before| {
+        if (after != before) moved += 1;
+    }
+    std.debug.print(
+        "    rows injection folded rows={d} case={d}: {d} of {d} residual words moved\n",
+        .{ rows, case, moved, fused_residual.len },
+    );
+    try std.testing.expect(moved == fused_residual.len);
+    if (bf16_out) {
+        const scan_widened = try std.testing.allocator.alloc(f32, count);
+        defer std.testing.allocator.free(scan_widened);
+        const fused_widened = try std.testing.allocator.alloc(f32, count);
+        defer std.testing.allocator.free(fused_widened);
+        try downloadF32(gpu, &scan_widen, scan_widened);
+        try downloadF32(gpu, &fused_widen, fused_widened);
+        try std.testing.expectEqualSlices(f32, scan_widened, fused_widened);
+    }
+}
+
+test "the rows out_proj gemv carries model_inject in the same launch" {
+    assert(glue_threads == 256);
+    var gpu = try TestGpu.open();
+    defer gpu.close();
+    const dense_int8 = @import("../weights/dense_int8.zig");
+    var gemv_kernels = try gemv.Kernels.load();
+    defer gemv_kernels.unload();
+    dense_int8.setFoldfreeForTest(false);
+    defer dense_int8.setFoldfreeForTest(null);
+    var generator = Generator{ .state = 0x51ce_9008 };
+
+    // A block's `out_proj` shape class: a whole hidden row (256 columns) out of
+    // a 256-deep contraction, four residual streams.
+    const hidden: u32 = 256;
+    const k: u32 = 256;
+    const streams: u32 = 4;
+    const elements: usize = @as(usize, hidden) * k;
+    const blocks_per_row: u32 = k / dense_int8.block_elements;
+
+    const codes = try std.testing.allocator.alloc(i8, elements);
+    defer std.testing.allocator.free(codes);
+    for (codes) |*code| {
+        code.* = @intCast(@as(i32, @intFromFloat(generator.signed() * 100.0)));
+    }
+    const scales = try std.testing.allocator.alloc(f32, @as(usize, hidden) * blocks_per_row);
+    defer std.testing.allocator.free(scales);
+    for (scales) |*scale| scale.* = 0.001 + @abs(generator.signed()) * 0.01;
+    const code_device = try gpu.upload(std.mem.sliceAsBytes(codes));
+    const scale_device = try uploadF32(&gpu, scales);
+
+    // The verify's row counts: `k + 1` for k = 0, 1, 2, 4, 8.
+    const row_counts = [_]u32{ 1, 2, 3, 5, 9 };
+    for (row_counts) |rows| {
+        const tokens: usize = @intCast(rows);
+        const activation_f32 = try std.testing.allocator.alloc(f32, tokens * k);
+        defer std.testing.allocator.free(activation_f32);
+        const activation_bf16 = try std.testing.allocator.alloc(u16, tokens * k);
+        defer std.testing.allocator.free(activation_bf16);
+        for (activation_f32, activation_bf16) |*value, *bits| {
+            value.* = generator.signed();
+            bits.* = quant.f32_to_bf16(value.*);
+            value.* = quant.bf16_to_f32(bits.*);
+        }
+        const injection_values = try std.testing.allocator.alloc(f32, tokens * streams);
+        defer std.testing.allocator.free(injection_values);
+        for (injection_values) |*value| value.* = generator.signed();
+        const hyper_before = try std.testing.allocator.alloc(f32, tokens * streams * hidden);
+        defer std.testing.allocator.free(hyper_before);
+        for (hyper_before) |*value| value.* = generator.signed();
+
+        for (0..3) |case| {
+            try checkRowsInjectionFolded(
+                &gpu,
+                &gemv_kernels,
+                &code_device,
+                &scale_device,
+                hidden,
+                k,
+                streams,
+                rows,
+                @intCast(case),
+                activation_f32,
+                activation_bf16,
+                injection_values,
+                hyper_before,
+            );
         }
     }
 }

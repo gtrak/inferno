@@ -3434,29 +3434,33 @@ __device__ __forceinline__ void decode_q8_16(uint4 packed, float weight[16]) {
     }
 }
 
-// The residual-injection tail a one-token `out_proj` GEMV carries in
-// `model_inject`'s place: `value` is the row's product as the injection would
-// have read it back out of the destination, `column` the column it names, and
-// every stream of the residual receives `value * weight` - `model_inject_bf16`'s
-// own expression, in the thread that already holds the value. `block_f32` (the
-// f32 row a bf16 destination is widened into) is written when the launcher
-// names one; a f32 destination has none.
+// The residual-injection tail an `out_proj` GEMV carries in `model_inject`'s
+// place: `value` is the row's product as the injection would have read it back
+// out of the destination, `token` and `column` the element it names, and every
+// stream of the residual receives `value * weight` - `model_inject`'s own
+// expression, in the thread that already holds the value. A one-token decode
+// step is `token` 0; the rows form is the row's own `blockIdx.y` batch.
+// `block_f32` (the f32 row a bf16 destination is widened into) is written when
+// the launcher names one; a f32 destination has none.
 //
 // Nothing here runs when `inject_weight` is null, which is every prefill and
 // every projection that is not a block's output.
 __device__ __forceinline__ void gemv_inject_tail(
     const float *__restrict__ inject_weight, float *__restrict__ residual,
-    float *__restrict__ block_f32, int streams, int hidden, int column,
-    float value) {
+    float *__restrict__ block_f32, int streams, int hidden, int token,
+    int column, float value) {
     if (inject_weight == nullptr) {
         return;
     }
     if (block_f32 != nullptr) {
-        block_f32[column] = value;
+        block_f32[static_cast<long long>(token) * hidden + column] = value;
     }
+    const long long stream_width = static_cast<long long>(streams) * hidden;
     for (int stream = 0; stream < streams; ++stream) {
-        const long long index = static_cast<long long>(stream) * hidden + column;
-        const float weight = inject_weight[stream];
+        const long long index = static_cast<long long>(token) * stream_width +
+                                static_cast<long long>(stream) * hidden + column;
+        const float weight =
+            inject_weight[static_cast<long long>(token) * streams + stream];
         residual[index] += value * weight;
     }
 }
@@ -3473,7 +3477,7 @@ __device__ __forceinline__ void gemv_q8_block(
     const float *__restrict__ inject_weight,
     float *__restrict__ residual,
     float *__restrict__ block_f32,
-    int streams, int hidden, int y_first) {
+    int streams, int hidden, int token, int y_first) {
     const RowSlot slot = row_slot(gemv_rows_per_block);
     if (slot.row >= n) {
         return;
@@ -3519,7 +3523,7 @@ __device__ __forceinline__ void gemv_q8_block(
     if (slot.chunk_lane == 0) {
         store_bf16_row(y, slot.row, total);
         gemv_inject_tail(
-            inject_weight, residual, block_f32, streams, hidden,
+            inject_weight, residual, block_f32, streams, hidden, token,
             y_first + slot.row, __bfloat162float(__float2bfloat16(total)));
     }
 }
@@ -3551,7 +3555,7 @@ __device__ __forceinline__ void q8_rows_entry(
         w, w_scale,
         x + static_cast<size_t>(source) * static_cast<size_t>(k),
         y + destination, n, k, inject_weight, residual, block_f32, streams,
-        hidden, y_first);
+        hidden, batch, y_first);
 }
 
 // `q8_rows_entry` with no residual-injection tail, i.e. the head's f32 form.
@@ -3572,8 +3576,9 @@ __device__ __forceinline__ void q8_rows_f32_entry(
 // **A decode step's `out_proj` carries its residual injection here** when
 // `inject_weight` is not null: the thread that holds the row's product word is
 // the column `model_inject` would have read back out of the destination, so the
-// hyper-connection update is this launch's tail (`gemv_inject_tail`). The
-// launcher binds the arguments only for a one-token, whole-`hidden` row.
+// hyper-connection update is this launch's tail (`gemv_inject_tail`), whose
+// token is the row's own `blockIdx.y` batch. The launcher binds the arguments
+// only for a whole-`hidden` row at column 0 of an ungathered batch.
 extern "C" __global__ void __launch_bounds__(gemv_block_threads)
 gemv_q8_rows(const int8_t *__restrict__ w,
              const float *__restrict__ w_scale,
@@ -3904,7 +3909,11 @@ __device__ __forceinline__ void gemv_q8_rows_shared_block(
     const X *__restrict__ x,
     Out *__restrict__ y,
     int n, int k, int m,
-    int y_row_stride, int y_first) {
+    int y_row_stride, int y_first,
+    const float *__restrict__ inject_weight,
+    float *__restrict__ residual,
+    float *__restrict__ block_f32,
+    int streams, int hidden) {
     const RowSlot slot = row_slot_at(static_cast<int>(blockIdx.y),
                                      gemv_rows_per_block);
     if (slot.row >= n || m <= 0 || m > gemv_shared_tokens_max) {
@@ -3922,6 +3931,12 @@ __device__ __forceinline__ void gemv_q8_rows_shared_block(
                             static_cast<size_t>(y_row_stride) +
                         static_cast<size_t>(y_first),
                     slot.row, total);
+                // Every instantiation of this block stores the bf16 word
+                // (`store_bf16_row`), so the injection's value is the widened
+                // word and not `total` itself.
+                gemv_inject_tail(
+                    inject_weight, residual, block_f32, streams, hidden, t,
+                    y_first + slot.row, __bfloat162float(__float2bfloat16(total)));
             }
         }
     }
@@ -3938,7 +3953,8 @@ gemv_q8_rows_shared_f32(const int8_t *__restrict__ w,
                         int n, int k, int m,
                         int y_row_stride, int y_first) {
     gemv_q8_rows_shared_block<float, __nv_bfloat16, true, float>(
-        w, w_scale, x, y, n, k, m, y_row_stride, y_first);
+        w, w_scale, x, y, n, k, m, y_row_stride, y_first, nullptr, nullptr,
+        nullptr, 0, 0);
 }
 
 extern "C" __global__ void __launch_bounds__(gemv_block_threads)
@@ -3949,21 +3965,33 @@ gemv_q8_rows_shared_f32_f16(const int8_t *__restrict__ w,
                             int n, int k, int m,
                             int y_row_stride, int y_first) {
     gemv_q8_rows_shared_block<float, __nv_bfloat16, true, __half>(
-        w, w_scale, x, y, n, k, m, y_row_stride, y_first);
+        w, w_scale, x, y, n, k, m, y_row_stride, y_first, nullptr, nullptr,
+        nullptr, 0, 0);
 }
 
 // The same form into BF16 activation rows: the GDN projections' `in_proj_qkv`,
 // `in_proj_z` and `out_proj` at a `k + 1`-row verify, where `gemv_q8_rows` is a
 // weight re-read a row.
+//
+// **`out_proj` carries the `.attn` residual injection here** when
+// `inject_weight` is not null: the thread that holds row `t`'s product word is
+// the column `model_inject_bf16` would have read back out of the bf16
+// destination, so the hyper-connection update and the f32 widen beside it are
+// this launch's tail (`gemv_inject_tail`), and no `model_inject_bf16` follows.
 extern "C" __global__ void __launch_bounds__(gemv_block_threads)
 gemv_q8_rows_shared(const int8_t *__restrict__ w,
                     const float *__restrict__ w_scale,
                     const __nv_bfloat16 *__restrict__ x,
                     __nv_bfloat16 *__restrict__ y,
                     int n, int k, int m,
-                    int y_row_stride, int y_first) {
+                    int y_row_stride, int y_first,
+                    const float *__restrict__ inject_weight,
+                    float *__restrict__ residual,
+                    float *__restrict__ block_f32,
+                    int streams, int hidden) {
     gemv_q8_rows_shared_block<__nv_bfloat16, __nv_bfloat16, true, float>(
-        w, w_scale, x, y, n, k, m, y_row_stride, y_first);
+        w, w_scale, x, y, n, k, m, y_row_stride, y_first, inject_weight,
+        residual, block_f32, streams, hidden);
 }
 
 extern "C" __global__ void __launch_bounds__(gemv_block_threads)
@@ -3972,9 +4000,14 @@ gemv_q8_rows_shared_f16(const int8_t *__restrict__ w,
                         const __nv_bfloat16 *__restrict__ x,
                         __nv_bfloat16 *__restrict__ y,
                         int n, int k, int m,
-                        int y_row_stride, int y_first) {
+                        int y_row_stride, int y_first,
+                        const float *__restrict__ inject_weight,
+                        float *__restrict__ residual,
+                        float *__restrict__ block_f32,
+                        int streams, int hidden) {
     gemv_q8_rows_shared_block<__nv_bfloat16, __nv_bfloat16, true, __half>(
-        w, w_scale, x, y, n, k, m, y_row_stride, y_first);
+        w, w_scale, x, y, n, k, m, y_row_stride, y_first, inject_weight,
+        residual, block_f32, streams, hidden);
 }
 
 // The interleaved `q_proj` with its band shared across the verify's rows: the
@@ -4225,7 +4258,7 @@ __device__ __forceinline__ RowAccF32x gemv_q8_row_acc_f32x(
 // The **row-batched** f32-activation form: `m` f32 activation rows through one
 // int8 weight matrix in one launch.
 //
-// The residual-injection tail is `gemv_q8_rows`'s: a one-token `out_proj` whose
+// The residual-injection tail is `gemv_q8_rows`'s: an `out_proj` whose
 // destination row is already f32 passes the injection and the kernel adds it
 // after the store, so no `model_inject` follows the launch.
 template <typename Scale>
@@ -4257,7 +4290,7 @@ __device__ __forceinline__ void q8_rows_f32x_entry(
                                              static_cast<size_t>(y_first);
         y[destination + row.slot.row] = row.total;
         gemv_inject_tail(inject_weight, residual, block_f32, streams, hidden,
-                         y_first + row.slot.row, row.total);
+                         batch, y_first + row.slot.row, row.total);
     }
 }
 
@@ -4340,7 +4373,7 @@ __device__ __forceinline__ void q8_rows_f32x_split_entry(
                                              static_cast<size_t>(y_first);
         y[destination + row.slot.row] = row.total;
         gemv_inject_tail(inject_weight, residual, block_f32, streams, hidden,
-                         y_first + row.slot.row, row.total);
+                         batch, y_first + row.slot.row, row.total);
     }
 }
 
