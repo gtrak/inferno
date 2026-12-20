@@ -1063,9 +1063,13 @@ gemv_nvfp4_f32_split_grouped_gate_up(
 // slab**, so the tile is the widest one a group can need: an expert serving
 // three or four of a four-row verify's pairs read its 1.84 MB of gate/up (and
 // its 0.92 MB of down) twice at tile 2. The dispatch is by the group's own row
-// count, so a group of one or two rows stages and accumulates exactly the rows
-// it has - a wider tile never spends its arithmetic on a group that cannot fill
-// it, which is what the tile-2 bound was protecting.
+// count, so a group of one, two or three rows stages and accumulates exactly
+// the rows it has - a wider tile never spends its arithmetic on a group that
+// cannot fill it, which is what the tile-2 bound was protecting. Measured at
+// the three-row verify union (G = 21: m = 1 for 67 %, m = 2 for 22 %, m = 3 for
+// 11 % of groups): the exact three-row body on the down kernel reads 49.8 us a
+// layer against the four-row body's 52.7 us at the same grid (a dummy fourth
+// row is 33 % more dots for the 11 % three-row groups).
 //
 // **The bound is still rule 37's**: the gate/up stage is `k = hidden = 2560`,
 // so one row is 80 * 36 floats = 11,520 B and four is 46,080 B; `smem x 2` is
@@ -1254,6 +1258,12 @@ gemv_nvfp4_f32_split_grouped_gate_up_rows(
         gemv_nvfp4_f32_grouped_gate_up_rows_body<1>(group, x, y, stage, n, k);
     } else if (group.m <= 2) {
         gemv_nvfp4_f32_grouped_gate_up_rows_body<2>(group, x, y, stage, n, k);
+    } else if (group.m == 3) {
+        // The three-row exact body: the four-row one computes a fourth copy of
+        // the last row only to discard its write. Every written word is the
+        // same (row order, units, scales, reduce), so this is a pure arith-
+        // metic cut for an m = 3 group, not a new arithmetic path.
+        gemv_nvfp4_f32_grouped_gate_up_rows_body<3>(group, x, y, stage, n, k);
     } else {
         gemv_nvfp4_f32_grouped_gate_up_rows_body<gemv_group_rows_tile>(
             group, x, y, stage, n, k);
@@ -1368,6 +1378,10 @@ gemv_nvfp4_f32_split_grouped_rows(
         gemv_nvfp4_f32_grouped_rows_body<1>(group, x, y, stage, n, k);
     } else if (group.m <= 2) {
         gemv_nvfp4_f32_grouped_rows_body<2>(group, x, y, stage, n, k);
+    } else if (group.m == 3) {
+        // Same exact three-row body as the fused gate/up kernel's: a written
+        // word cannot move because only the discarded fourth row is not run.
+        gemv_nvfp4_f32_grouped_rows_body<3>(group, x, y, stage, n, k);
     } else {
         gemv_nvfp4_f32_grouped_rows_body<gemv_group_rows_tile>(
             group, x, y, stage, n, k);
