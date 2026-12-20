@@ -2000,3 +2000,17 @@ Night lanes (all deepseek-flash off trunk 25dce60):
 - Projected on the 25dce60 baseline: A 76.8→79.6, B 73.3→76.0, structured 59.8→61.8, fixed k=2 85.2→88.5;
   applied on the current served 79.48/75.81/61.66 → ~**82.3 / 78.5 / 63.7** (projection, not served-measured).
 - Left on the table: down's 0.407 ms (two output rows a warp / row-split reduction); rows-5 residual +7.7 µs.
+
+## 09:45 (12-20) — W15-GDNROW merged (c44599b): GDN verify excess attributed; last-row capture cut landed (small, exact)
+
+- **Attribution (1.743 vs 1.740 measured)**: recurrence rows kernel **+1.013 ms** + three q8 GDN
+  projections **+0.672** + rows prologue 0.058. The state shadow is 0.07 ms/row (not 0.34 — prediction
+  refuted): ~0.27 ms/row is serial recurrence (3 barriers + gate norm/row).
+- **Landed 09a1871**: skip the last verify row's restore-point capture (state/conv-ring/PLE-ring shadow
+  tile — 118 MB/verify forward that nothing reads) — bit-identical; measured **−0.065/−0.071 ms** at rows
+  2/3 (≈0.1 % of a round; dead-work removal, not a lever to 100).
+- Gates: test-cpu 0, host lib 213 passed, mtp_verify k=3 identity, digest dc85c99fe0092e4d ×2, ids; decode
+  burst 1,207.987/1,208.868/1,208.346 ms = 18.880 ms/token (reproduces trunk 18.98). test-gpu-support
+  150/160 (1 failed: model.runtime_check stop surface — unrelated).
+- Both real GDN-excess terms are hard (recurrence dependency + q8 projections). W15-CHOOSER is running its
+  served arm on the lock.
