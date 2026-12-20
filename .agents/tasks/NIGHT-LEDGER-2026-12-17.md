@@ -1891,3 +1891,16 @@ Night lanes (all deepseek-flash off trunk 25dce60):
   the 0.63–0.73 ms band rendezvous, the draft layer.
 - **W14-RAWBASE** (slot-15 `a127dbf3`): fresh corrected in-situ audit; selection readback 0.18,
   device transitions 0.65, bf16_rows grid, and any in-kernel room ≥0.38 ms.
+
+## 04:40 (12-20) — W14-ROUTEDROWS merged (484194e): routed verify-excess attribution + grid/tiling fix, Δverify −0.75…−2.82 ms
+
+- Attribution (reproduces 3.62 as 3.648 ms): **union bytes 2.586** (8.32 extra distinct experts/layer × 48
+  × 2.7648 MB at 427 GB/s) + **kernel gap 0.916** (gate_up 0.490, down 0.420, combine 0.006) + host growth
+  0.146 (resolver 0.176→0.322 ms). Rows 1/2/3/5 routed: 3.68/6.15/8.20/11.26 ms; distinct 10.0/16.1/20.6/23.8.
+- Landed: row-batched grouped launch grid fixed for real occupancy (gate/up 2 blocks/SM; down 3 blocks/SM)
+  + exact m==3 body dispatch. Bit-identical.
+- Gates: mtp_verify identity k=3 guard bands PASS; digest dc85c99fe0092e4d ×2; ids identical; paired
+  decode burst +0.004 ms/token; control walls reproduce D1ROWS 0.3–1.7 %.
+- **Δverify ctl→arm: k=1 −0.933 (24.95→24.02), k=2 −0.745 (29.45→28.70), k=4 −2.818 (41.20→38.39)**.
+- Projected served t/s on D1ROWS baselines: A 75.2→**77.3** (+2.1), B 71.0→**72.8** (+1.8),
+  structured 58.6→**60.0** (+1.4), B fixed k=2 85.2→**87.1** (+1.9).
