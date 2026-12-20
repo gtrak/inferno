@@ -2056,3 +2056,21 @@ Two lanes off trunk 48aa10e:
 - **W16-VERIFYFORM** (slot-16 `027a9f93`): attribute the **verify-form intercept ~1.82 ms/round** + host gap
   0.47–1.0 (what the multi-row verify form pays that the 1-row decode form does not) and attack it.
 Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31, ple 0.29.
+
+## 12:30 (12-20) — W16-VERIFYFORM merged (88785bd): the 1.82 ms intercept is spent (now −0.66); router fused; projected B ~96.9
+
+- Attribution: on trunk 48aa10e the clean verify walls are 23.224 / 27.414 / 37.472 ms at rows 2/3/5 →
+  LS fit V = 13.406 + 4.789·rows → one-row verify 18.195 vs 18.85–18.86 decode → **intercept −0.66 ms**
+  (W13-ROWCOST had +1.82 — the D1ROWS/ROUTEDROWS/HYPERROW/GDNROW merges ate it). Host gap spent too
+  (B round 31.31 = 2.80 draft + 28.37 verify + 0.14 host).
+- What is left at rows ≥ 2: +0.768 ms bracketed fixed kernel work + 108 fixed launches — biggest: router
+  second launch (gemm_row_rows 0.554 + topk 0.372 vs fused row_topk 0.679) **+0.247 / +48 launches**;
+  `.attn` residual injection (model_inject_bf16 + model_inject; attnInjectionRidesInOutProj refuses
+  tokens != 1) **+0.172 / +48 launches** (priced, NOT taken).
+- Landed a966b14: fused rows router (`moe_router_rows_topk`); Δverify k=1 +0.054, k=2 −0.062, k=4 −0.342;
+  family router 1.362→1.170 (rows 2), 1.449→1.279 (rows 3), 48 launches removed; projected B 91.81→91.96
+  — below the rule-44 bar (launch-count cut).
+- **Correction that matters**: W15-CHOOSER's served windows ran before HYPERROW/GDNROW → its 91.81 B was
+  stale. Applying their paired Δverify at the chooser's mixes: **B ≈ 96.9 t/s (R 29.66 ms), A ≈ 83.2,
+  structured auto ≈ 72.9 → B needs only −0.91 ms/round**, not −2.56. **W16-SERVED2** dispatched (slot-20
+  `cb033564`) to measure the served table on the merged trunk.
