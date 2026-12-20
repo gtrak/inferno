@@ -507,6 +507,10 @@ pub const Kernels = struct {
     /// stream read once per expert.
     nvfp4_f32_split_grouped_rows: kernel.Function,
     nvfp4_f32_split_grouped_gate_up_rows: kernel.Function,
+    /// The rows forms that read `distinct` from the resolver's status record
+    /// on the device (W14-A2ROWS): fixed one-wave grid, no host count.
+    nvfp4_f32_split_grouped_rows_counted: kernel.Function,
+    nvfp4_f32_split_grouped_gate_up_rows_counted: kernel.Function,
     fp8_blockwise: kernel.Function,
     fp8_blockwise_grouped_gate_up_rows: kernel.Function,
     fp8_blockwise_grouped_rows: kernel.Function,
@@ -671,6 +675,8 @@ pub const Kernels = struct {
             .nvfp4_f32_split_grouped_gate_up = try module.function("gemv_nvfp4_f32_split_grouped_gate_up"),
             .nvfp4_f32_split_grouped_rows = try module.function("gemv_nvfp4_f32_split_grouped_rows"),
             .nvfp4_f32_split_grouped_gate_up_rows = try module.function("gemv_nvfp4_f32_split_grouped_gate_up_rows"),
+            .nvfp4_f32_split_grouped_rows_counted = try module.function("gemv_nvfp4_f32_split_grouped_rows_counted"),
+            .nvfp4_f32_split_grouped_gate_up_rows_counted = try module.function("gemv_nvfp4_f32_split_grouped_gate_up_rows_counted"),
             .fp8_blockwise = try module.function("gemv_fp8_blockwise_bf16"),
             .fp8_blockwise_grouped_gate_up_rows = try module.function("gemv_fp8_blockwise_grouped_gate_up_rows"),
             .fp8_blockwise_grouped_rows = try module.function("gemv_fp8_blockwise_grouped_rows"),
@@ -1445,6 +1451,123 @@ pub fn launchGemvNvfp4F32SplitGroupedRows(
     const passes = groupedRowsPasses(false, row_blocks, group_count);
     try kernels.nvfp4_f32_split_grouped_rows.launch(
         .{ gridRows(row_blocks, passes), group_count, 1 },
+        .{ block_threads, 1, 1 },
+        nvfp4StageRowsBytes(k, group_rows_tile),
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_nvfp4_f32_split_grouped_gate_up_rows_counted`: the rows
+/// gate/up kernel for a no-readback step (W14-A2ROWS), where the host has not
+/// read `distinct` and so cannot shape a `(x, distinct)` grid.
+///
+/// The grid is one wave of `grouped_fused_target_blocks` blocks (or more when
+/// `group_capacity` - the route's pair count, an upper bound on `distinct` -
+/// exceeds it), with `gridDim.y` 1: each block reads `distinct` from
+/// `status[1]` (the resolver's `[miss_flag, distinct, ...]` record), takes
+/// `group = blockIdx.x % distinct` and `worker = blockIdx.x / distinct`, and
+/// spars its group's row blocks over the workers it has. Group slots past
+/// `distinct` are never indexed.
+pub fn launchGemvNvfp4F32SplitGroupedGateUpRowsCounted(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    groups: *const cuda_context.DeviceBuffer,
+    status: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    n: u32,
+    k: u32,
+    group_capacity: u32,
+) kernel.KernelError!void {
+    assert(n > 0);
+    assert(k > 0);
+    assert(group_capacity > 0);
+    assert(@intFromPtr(stream.handle) != 0);
+
+    assert(n % lanes_per_row == 0);
+    assert(k % 32 == 0);
+    assert(groups.pointer % @alignOf(F32GroupPairRows) == 0);
+    assert(groups.bytes >= @as(u64, group_capacity) * f32_group_pair_rows_bytes);
+    assert(status.pointer != 0 and status.pointer % @sizeOf(u32) == 0);
+    assert(status.bytes >= 2 * @sizeOf(u32));
+    assert(x.pointer % vector_alignment == 0);
+    assert(y.pointer % vector_alignment == 0);
+
+    var groups_arg = groups.pointer;
+    var status_arg = status.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(n);
+    var k_arg: c_int = @intCast(k);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&groups_arg),
+        @ptrCast(&status_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+    };
+    assert(parameters.len == 6);
+
+    const blocks = @max(grouped_fused_target_blocks, group_capacity);
+    try kernels.nvfp4_f32_split_grouped_gate_up_rows_counted.launch(
+        .{ blocks, 1, 1 },
+        .{ block_threads, 1, 1 },
+        nvfp4StageRowsBytes(k, group_rows_tile),
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_nvfp4_f32_split_grouped_rows_counted`: the rows down kernel
+/// for a no-readback step; the same device-read `distinct` mapping as
+/// `launchGemvNvfp4F32SplitGroupedGateUpRowsCounted` over one wave of
+/// `grouped_target_blocks`.
+pub fn launchGemvNvfp4F32SplitGroupedRowsCounted(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    groups: *const cuda_context.DeviceBuffer,
+    status: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    n: u32,
+    k: u32,
+    group_capacity: u32,
+) kernel.KernelError!void {
+    assert(n > 0);
+    assert(k > 0);
+    assert(group_capacity > 0);
+    assert(@intFromPtr(stream.handle) != 0);
+
+    assert(n % lanes_per_row == 0);
+    assert(k % 32 == 0);
+    assert(groups.pointer % @alignOf(F32GroupRows) == 0);
+    assert(groups.bytes >= @as(u64, group_capacity) * f32_group_rows_bytes);
+    assert(status.pointer != 0 and status.pointer % @sizeOf(u32) == 0);
+    assert(status.bytes >= 2 * @sizeOf(u32));
+    assert(x.pointer % vector_alignment == 0);
+    assert(y.pointer % vector_alignment == 0);
+
+    var groups_arg = groups.pointer;
+    var status_arg = status.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(n);
+    var k_arg: c_int = @intCast(k);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&groups_arg),
+        @ptrCast(&status_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+    };
+    assert(parameters.len == 6);
+
+    const blocks = @max(grouped_target_blocks, group_capacity);
+    try kernels.nvfp4_f32_split_grouped_rows_counted.launch(
+        .{ blocks, 1, 1 },
         .{ block_threads, 1, 1 },
         nvfp4StageRowsBytes(k, group_rows_tile),
         stream.handle,
@@ -12468,11 +12591,30 @@ fn checkNvfp4F32GroupedRowsAgree(
         allocBytes(@as(u64, total_rows) * down.n * f32_bytes),
     );
     defer down_grouped.free();
+    const act_counted = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, total_rows) * gate_up.n * f32_bytes),
+    );
+    defer act_counted.free();
+    const down_counted = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, total_rows) * down.n * f32_bytes),
+    );
+    defer down_counted.free();
+    // The resolver's `[miss_flag, distinct, ...]`: the device-counted launches
+    // read `distinct` from `status[1]`, not from the table's capacity.
+    const status_host = [2]u32{ 0, @intCast(groups) };
+    const status = try upload(&harness.stream, std.mem.sliceAsBytes(status_host[0..]));
+    defer status.free();
 
-    const pair_rows = try allocator.alloc(F32GroupPairRows, groups);
+    // Two all-zero trailing records stand where the resolver puts the groups
+    // past `distinct`; a no-readback step launches over the route's pair count
+    // without waiting for `distinct`, and an `m == 0` record must be a no-op.
+    const inert_trailing: usize = 2;
+    const pair_rows = try allocator.alloc(F32GroupPairRows, groups + inert_trailing);
     defer allocator.free(pair_rows);
-    const down_rows = try allocator.alloc(F32GroupRows, groups);
+    const down_rows = try allocator.alloc(F32GroupRows, groups + inert_trailing);
     defer allocator.free(down_rows);
+    @memset(pair_rows[groups..], std.mem.zeroes(F32GroupPairRows));
+    @memset(down_rows[groups..], std.mem.zeroes(F32GroupRows));
     {
         var first: u32 = 0;
         for (0..groups) |group| {
@@ -12556,7 +12698,7 @@ fn checkNvfp4F32GroupedRowsAgree(
         &act_fused,
         gate_up.n,
         gate_up.k,
-        group_count,
+        @intCast(groups + inert_trailing),
     );
     const down_table = try upload(&harness.stream, std.mem.sliceAsBytes(down_rows));
     defer down_table.free();
@@ -12568,7 +12710,31 @@ fn checkNvfp4F32GroupedRowsAgree(
         &down_grouped,
         down.n,
         down.k,
-        group_count,
+        @intCast(groups + inert_trailing),
+    );
+    // The same tables through the device-counted form: `status[1]` is the live
+    // group count and the trailing inert records are never indexed.
+    try launchGemvNvfp4F32SplitGroupedGateUpRowsCounted(
+        &harness.kernels,
+        &harness.stream,
+        &pair_table,
+        &status,
+        &x,
+        &act_counted,
+        gate_up.n,
+        gate_up.k,
+        @intCast(groups + inert_trailing),
+    );
+    try launchGemvNvfp4F32SplitGroupedRowsCounted(
+        &harness.kernels,
+        &harness.stream,
+        &down_table,
+        &status,
+        &act_counted,
+        &down_counted,
+        down.n,
+        down.k,
+        @intCast(groups + inert_trailing),
     );
 
     // The down reference: the row-batched launch per expert over its contiguous
@@ -12614,10 +12780,16 @@ fn checkNvfp4F32GroupedRowsAgree(
     defer allocator.free(want_down);
     const got_down = try allocator.alloc(f32, total_rows * down.n);
     defer allocator.free(got_down);
+    const got_act_counted = try allocator.alloc(f32, total_rows * gate_up.n);
+    defer allocator.free(got_act_counted);
+    const got_down_counted = try allocator.alloc(f32, total_rows * down.n);
+    defer allocator.free(got_down_counted);
     try download(&harness.stream, &act_reference, std.mem.sliceAsBytes(want_act));
     try download(&harness.stream, &act_fused, std.mem.sliceAsBytes(got_act));
     try download(&harness.stream, &down_reference, std.mem.sliceAsBytes(want_down));
     try download(&harness.stream, &down_grouped, std.mem.sliceAsBytes(got_down));
+    try download(&harness.stream, &act_counted, std.mem.sliceAsBytes(got_act_counted));
+    try download(&harness.stream, &down_counted, std.mem.sliceAsBytes(got_down_counted));
     const sides = [_]struct {
         name: []const u8,
         width: u32,
@@ -12626,6 +12798,8 @@ fn checkNvfp4F32GroupedRowsAgree(
     }{
         .{ .name = "gate_up", .width = gate_up.n, .want = want_act, .got = got_act },
         .{ .name = "down", .width = down.n, .want = want_down, .got = got_down },
+        .{ .name = "gate_up counted", .width = gate_up.n, .want = want_act, .got = got_act_counted },
+        .{ .name = "down counted", .width = down.n, .want = want_down, .got = got_down_counted },
     };
     for (sides) |side| {
         var magnitude: f32 = 0.0;
@@ -12660,7 +12834,7 @@ fn checkNvfp4F32GroupedRowsAgree(
     }
     std.debug.print(
         "  nvfp4_f32 grouped rows gate_up {d}x{d} down {d}x{d}: {d} rows over " ++
-            "{d} groups byte-identical to the row-batched launches\n",
+            "{d} groups (+{d} inert trailing) byte-identical to the row-batched launches\n",
         .{
             gate_up.n,
             gate_up.k,
@@ -12668,6 +12842,7 @@ fn checkNvfp4F32GroupedRowsAgree(
             down.k,
             total_rows,
             group_count,
+            inert_trailing,
         },
     );
 }

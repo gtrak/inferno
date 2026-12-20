@@ -1207,20 +1207,21 @@ __device__ __forceinline__ void gemv_nvfp4_f32_rows_block_gate_up_rows_at(
     }
 }
 
-// Stages `kRows` of a group's activation rows and runs every row block of the
-// group's matrix over them. A group past the tile loops a tile at a time.
+// Stages `kRows` of a group's activation rows and runs the row blocks in
+// `[block_start, row_blocks)` with `block_stride` over them. A group past the
+// tile loops a tile at a time.
 template <int kRows>
 __device__ __forceinline__ void gemv_nvfp4_f32_grouped_gate_up_rows_body(
     const GemvF32GroupPairRows &group,
     const float *__restrict__ x,
     float *__restrict__ y,
     float *stage,
-    int n, int k) {
+    int n, int k, int block_start, int block_stride) {
+    assert(block_stride > 0);
     const int units = k / 32;
     const int row_stride = units * nvfp4_stage_stride;
     const int rows_per_launch_block = gemv_warps_per_block * gemv_rows_per_warp;
     const int row_blocks = (n + rows_per_launch_block - 1) / rows_per_launch_block;
-    const int stride = static_cast<int>(gridDim.x);
     for (int base = 0; base < group.m; base += kRows) {
         const int remaining = group.m - base;
         const int rows_here = (remaining < kRows) ? remaining : kRows;
@@ -1234,8 +1235,7 @@ __device__ __forceinline__ void gemv_nvfp4_f32_grouped_gate_up_rows_body(
                 k);
         }
         __syncthreads();
-        for (int block = static_cast<int>(blockIdx.x); block < row_blocks;
-             block += stride) {
+        for (int block = block_start; block < row_blocks; block += block_stride) {
             gemv_nvfp4_f32_rows_block_gate_up_rows_at<gemv_warps_per_block, kRows>(
                 group.w_packed_gate, group.w_scales_gate, group.gate_scale_2,
                 group.w_packed_up, group.w_scales_up, group.up_scale_2,
@@ -1254,19 +1254,69 @@ gemv_nvfp4_f32_split_grouped_gate_up_rows(
     int n, int k) {
     extern __shared__ __align__(16) float stage[];
     const GemvF32GroupPairRows group = groups[static_cast<int>(blockIdx.y)];
+    const int block_start = static_cast<int>(blockIdx.x);
+    const int block_stride = static_cast<int>(gridDim.x);
     if (group.m <= 1) {
-        gemv_nvfp4_f32_grouped_gate_up_rows_body<1>(group, x, y, stage, n, k);
+        gemv_nvfp4_f32_grouped_gate_up_rows_body<1>(
+            group, x, y, stage, n, k, block_start, block_stride);
     } else if (group.m <= 2) {
-        gemv_nvfp4_f32_grouped_gate_up_rows_body<2>(group, x, y, stage, n, k);
+        gemv_nvfp4_f32_grouped_gate_up_rows_body<2>(
+            group, x, y, stage, n, k, block_start, block_stride);
     } else if (group.m == 3) {
         // The three-row exact body: the four-row one computes a fourth copy of
         // the last row only to discard its write. Every written word is the
         // same (row order, units, scales, reduce), so this is a pure arith-
         // metic cut for an m = 3 group, not a new arithmetic path.
-        gemv_nvfp4_f32_grouped_gate_up_rows_body<3>(group, x, y, stage, n, k);
+        gemv_nvfp4_f32_grouped_gate_up_rows_body<3>(
+            group, x, y, stage, n, k, block_start, block_stride);
     } else {
         gemv_nvfp4_f32_grouped_gate_up_rows_body<gemv_group_rows_tile>(
-            group, x, y, stage, n, k);
+            group, x, y, stage, n, k, block_start, block_stride);
+    }
+}
+
+// **The device-counted form of the rows gate/up launch** (W14-A2ROWS). A
+// no-readback step launches the grouped kernels before the host knows how many
+// distinct experts the resolver found, so the grid cannot be shaped by
+// `distinct` the way the sync launch's `groupedRowBlockPasses` shapes it. This
+// kernel reads the resolver's `[miss_flag, distinct, ...]` status record
+// instead: a fixed one-wave grid (`gridDim.x` blocks, `gridDim.y` 1) maps each
+// block to `group = blockIdx.x % distinct`, `worker = blockIdx.x / distinct`,
+// and spreads that group's row blocks over the workers it has. Groups past
+// `distinct` are never indexed, and a missing group's `m == 0` record stages
+// and writes nothing.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_nvfp4_f32_split_grouped_gate_up_rows_counted(
+    const GemvF32GroupPairRows *__restrict__ groups,
+    const uint32_t *__restrict__ group_status,
+    const float *__restrict__ x,
+    float *__restrict__ y,
+    int n, int k) {
+    extern __shared__ __align__(16) float stage[];
+    const int distinct = static_cast<int>(group_status[1]);
+    if (distinct <= 0) {
+        return;
+    }
+    const int index = static_cast<int>(blockIdx.x);
+    const int total = static_cast<int>(gridDim.x);
+    const int group_index = index % distinct;
+    const int worker = index / distinct;
+    const int workers = (total - group_index + distinct - 1) / distinct;
+    const int rows_per_launch_block = gemv_warps_per_block * gemv_rows_per_warp;
+    const int row_blocks = (n + rows_per_launch_block - 1) / rows_per_launch_block;
+    if (worker >= row_blocks) {
+        return;
+    }
+    const GemvF32GroupPairRows group = groups[group_index];
+    if (group.m <= 1) {
+        gemv_nvfp4_f32_grouped_gate_up_rows_body<1>(
+            group, x, y, stage, n, k, worker, workers);
+    } else if (group.m <= 2) {
+        gemv_nvfp4_f32_grouped_gate_up_rows_body<2>(
+            group, x, y, stage, n, k, worker, workers);
+    } else {
+        gemv_nvfp4_f32_grouped_gate_up_rows_body<gemv_group_rows_tile>(
+            group, x, y, stage, n, k, worker, workers);
     }
 }
 
@@ -1328,20 +1378,20 @@ __device__ __forceinline__ void gemv_nvfp4_f32_rows_block_rows_at(
     }
 }
 
-// Stages `kRows` of a group's contiguous `act` rows and runs every row block of
-// the group's matrix over them.
+// Stages `kRows` of a group's contiguous `act` rows and runs the row blocks in
+// `[block_start, row_blocks)` with `block_stride` over them.
 template <int kRows>
 __device__ __forceinline__ void gemv_nvfp4_f32_grouped_rows_body(
     const GemvF32GroupRows &group,
     const float *__restrict__ x,
     float *__restrict__ y,
     float *stage,
-    int n, int k) {
+    int n, int k, int block_start, int block_stride) {
+    assert(block_stride > 0);
     const int units = k / 32;
     const int row_stride = units * nvfp4_stage_stride;
     const int rows_per_launch_block = gemv_warps_per_block * gemv_rows_per_warp;
     const int row_blocks = (n + rows_per_launch_block - 1) / rows_per_launch_block;
-    const int stride = static_cast<int>(gridDim.x);
     for (int base = 0; base < group.m; base += kRows) {
         const int remaining = group.m - base;
         const int rows_here = (remaining < kRows) ? remaining : kRows;
@@ -1355,8 +1405,7 @@ __device__ __forceinline__ void gemv_nvfp4_f32_grouped_rows_body(
                 k);
         }
         __syncthreads();
-        for (int block = static_cast<int>(blockIdx.x); block < row_blocks;
-             block += stride) {
+        for (int block = block_start; block < row_blocks; block += block_stride) {
             gemv_nvfp4_f32_rows_block_rows_at<gemv_warps_per_block, kRows>(
                 group.w_packed, group.w_scales, group.scale_2,
                 stage, row_stride, base, group.m, group.y_rows, y, n, k,
@@ -1374,17 +1423,59 @@ gemv_nvfp4_f32_split_grouped_rows(
     int n, int k) {
     extern __shared__ __align__(16) float stage[];
     const GemvF32GroupRows group = groups[static_cast<int>(blockIdx.y)];
+    const int block_start = static_cast<int>(blockIdx.x);
+    const int block_stride = static_cast<int>(gridDim.x);
     if (group.m <= 1) {
-        gemv_nvfp4_f32_grouped_rows_body<1>(group, x, y, stage, n, k);
+        gemv_nvfp4_f32_grouped_rows_body<1>(
+            group, x, y, stage, n, k, block_start, block_stride);
     } else if (group.m <= 2) {
-        gemv_nvfp4_f32_grouped_rows_body<2>(group, x, y, stage, n, k);
+        gemv_nvfp4_f32_grouped_rows_body<2>(
+            group, x, y, stage, n, k, block_start, block_stride);
     } else if (group.m == 3) {
         // Same exact three-row body as the fused gate/up kernel's: a written
         // word cannot move because only the discarded fourth row is not run.
-        gemv_nvfp4_f32_grouped_rows_body<3>(group, x, y, stage, n, k);
+        gemv_nvfp4_f32_grouped_rows_body<3>(
+            group, x, y, stage, n, k, block_start, block_stride);
     } else {
         gemv_nvfp4_f32_grouped_rows_body<gemv_group_rows_tile>(
-            group, x, y, stage, n, k);
+            group, x, y, stage, n, k, block_start, block_stride);
+    }
+}
+
+// The device-counted form of the rows down launch; see
+// `gemv_nvfp4_f32_split_grouped_gate_up_rows_counted` for the grid mapping.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_nvfp4_f32_split_grouped_rows_counted(
+    const GemvF32GroupRows *__restrict__ groups,
+    const uint32_t *__restrict__ group_status,
+    const float *__restrict__ x,
+    float *__restrict__ y,
+    int n, int k) {
+    extern __shared__ __align__(16) float stage[];
+    const int distinct = static_cast<int>(group_status[1]);
+    if (distinct <= 0) {
+        return;
+    }
+    const int index = static_cast<int>(blockIdx.x);
+    const int total = static_cast<int>(gridDim.x);
+    const int group_index = index % distinct;
+    const int worker = index / distinct;
+    const int workers = (total - group_index + distinct - 1) / distinct;
+    const int rows_per_launch_block = gemv_warps_per_block * gemv_rows_per_warp;
+    const int row_blocks = (n + rows_per_launch_block - 1) / rows_per_launch_block;
+    if (worker >= row_blocks) {
+        return;
+    }
+    const GemvF32GroupRows group = groups[group_index];
+    if (group.m <= 1) {
+        gemv_nvfp4_f32_grouped_rows_body<1>(
+            group, x, y, stage, n, k, worker, workers);
+    } else if (group.m <= 2) {
+        gemv_nvfp4_f32_grouped_rows_body<2>(
+            group, x, y, stage, n, k, worker, workers);
+    } else {
+        gemv_nvfp4_f32_grouped_rows_body<gemv_group_rows_tile>(
+            group, x, y, stage, n, k, worker, workers);
     }
 }
 

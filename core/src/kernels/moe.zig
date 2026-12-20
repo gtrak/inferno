@@ -10862,8 +10862,8 @@ test "the fp8 blockwise route resolver's grouped gemv is bit-identical to the on
 // order, one `F32GroupPairRows` + `F32GroupRows` record per expert pointing into
 // the route-pair table. What is checked here is that the device tables are the
 // host plan's words - pair order, spans, activation rows, destinations and the
-// status slots - and that a miss is a flag and an inert record, as on the
-// one-row path.
+// status slots - and that a miss is a flag, an inert record and a zeroed
+// destination row, as on the one-row path.
 // ---------------------------------------------------------------------------
 
 /// The host's `planRoutedPairs` + `routedExpertSlabGroupedRows` for a
@@ -11167,10 +11167,47 @@ test "the rows route resolver's miss is a flag and an inert record" {
     try std.testing.expectEqual(missing, plan.distinct[missing_index]);
 
     var status: [2 + route_fixture_pairs]u32 = undefined;
+    // A finite sentinel in every destination row: the resolver zeroes a miss's
+    // rows, which is what keeps a no-readback step's void token finite.
+    try harness.stream.fill_byte(&fixture.expert_out, 0x3f);
     try fixture.resolveRows(&harness, 0, ids, tokens, false, status[0..]);
     try std.testing.expectEqual(@as(u32, 1), status[0]);
     try std.testing.expectEqual(@as(u32, @intCast(plan.distinct_len)), status[1]);
     try std.testing.expectEqual(route_no_slot, status[2 + missing_index]);
+
+    // Every pair of the missing expert (rows 3 and 4 select it) has its
+    // destination row zeroed, and a live pair's row is left as it was.
+    const allocator = std.testing.allocator;
+    const row = try allocator.alloc(f32, @intCast(fixture.hidden));
+    defer allocator.free(row);
+    var missing_pairs: usize = 0;
+    for (ids, 0..) |expert, index| {
+        if (expert != missing) continue;
+        missing_pairs += 1;
+        // The `.slot` combine row the resolver names: router slot times the
+        // token count plus the token.
+        const destination: u32 = @as(u32, @intCast(index % fixture.top_k)) *
+            tokens + @as(u32, @intCast(index / fixture.top_k));
+        try downloadAt(
+            &harness.stream,
+            std.mem.sliceAsBytes(row),
+            &fixture.expert_out,
+            @as(u64, destination) * @as(u64, fixture.hidden) * @sizeOf(f32),
+        );
+        for (row) |value| try std.testing.expectEqual(@as(f32, 0), value);
+    }
+    try std.testing.expectEqual(@as(usize, 2), missing_pairs);
+    try std.testing.expect(ids[0] != missing);
+    try downloadAt(
+        &harness.stream,
+        std.mem.sliceAsBytes(row),
+        &fixture.expert_out,
+        0,
+    );
+    for (row) |value| try std.testing.expectEqual(
+        @as(u32, 0x3f3f3f3f),
+        @as(u32, @bitCast(value)),
+    );
 
     // The miss's records are inert (`m == 0`) and its live neighbours are not:
     // the row loops of the two grouped GEMV kernels never touch the miss.

@@ -2963,10 +2963,12 @@ static_assert(route_pairs_max <= route_rows_threads,
 // GEMV kernels test before staging an activation - they zero the destination
 // row and read nothing through a pointer this kernel did not resolve. In the
 // rows form the expert's records carry `m = 0` (the row-batched kernel's row
-// loop does not run) and the host discards the table on a miss (A1's
-// readback). That is also what lets a no-readback step (A2) launch the
-// products before the host knows the route missed: the void token stays finite
-// and the end-of-step flag reruns it.
+// loop does not run) and the resolver zeroes the miss's destination rows. A
+// no-readback step (A2) launches the grouped kernels before the host knows the
+// route missed; those kernels read `distinct` from `status[1]` on the device,
+// so a slot past `distinct` is never indexed and no pointer the miss left
+// unresolved is read (the void rows stay finite, and the end-of-step flag
+// reruns the step).
 //
 // **`status[0]` is cleared here, not by the host.** One launch, one flag: the
 // clearing store is thread 0's and comes before the barrier every miss's
@@ -3111,6 +3113,21 @@ moe_route_resolve(const uint32_t *__restrict__ indices,
         route_table[s_rank[i]] = token_i;
         route_table[pair_count + s_rank[i]] =
             combine_row * static_cast<uint32_t>(tokens) + token_i;
+        if (s_slot[i] == route_no_slot) {
+            // A miss's destination row stays finite: a no-readback step (A2)
+            // launches the products before the host sees `status[0]`, and the
+            // walk's finiteness guard reads the combine's residual. Zero this
+            // pair's row; the retry recomputes it eagerly. Each pair's row is
+            // its own, so no two threads write the same destination.
+            float *const row =
+                expert_out +
+                static_cast<int64_t>(
+                    route_table[pair_count + s_rank[i]]) *
+                    hidden;
+            for (int c = 0; c < hidden; ++c) {
+                row[c] = 0.0f;
+            }
+        }
     }
     __syncthreads();
 
@@ -3139,7 +3156,7 @@ moe_route_resolve(const uint32_t *__restrict__ indices,
     RouteGroupRows *row_groups = reinterpret_cast<RouteGroupRows *>(groups);
     if (s_slot[i] == route_no_slot) {
         // No row loop runs on `m == 0`, so nothing reads a pointer the miss
-        // left unresolved; the host takes the eager path on `status[0]`.
+        // left unresolved; the destination rows were zeroed above.
         RouteGroupPairRows inert_pair{};
         inert_pair.m = 0;
         row_pairs[group] = inert_pair;

@@ -2656,11 +2656,27 @@ pub const route_status_stride_words: u32 = route_status_stride_bytes / 4;
 /// expert count, then the resolved slot of each distinct expert ascending. A
 /// verify's union is up to `dense_row_rows_max * top_k` = 90 experts (144 at
 /// the kernel's top-k bound), which does not fit the 80-byte one-row record in
-/// the finiteness mask's page, so the rows form owns its own region: one
-/// `route_rows_status_stride_bytes` record per layer, 48 layers = 30,720 B.
+/// the finiteness mask's page, so the rows form gets its own region past that
+/// page: one `route_rows_status_stride_bytes` record per layer, 48 layers =
+/// 30,720 B. Both regions share the model's `finite_mask` page, so a
+/// speculative step reads the mask and each form's records in one copy.
 pub const route_rows_status_stride_bytes: u64 = 640;
 pub const route_rows_status_stride_words: u32 =
     @intCast(route_rows_status_stride_bytes / @sizeOf(u32));
+
+/// Where the rows status records start inside the model's `finite_mask` page:
+/// past the one-row region's first 4 KiB.
+pub const route_rows_status_offset_bytes: u64 = 4096;
+
+/// Bytes of the model's guard/status page: the 8-byte finiteness mask, the
+/// one-row status records in the first 4 KiB, and the rows status records
+/// from `route_rows_status_offset_bytes` on, rounded to whole device pages.
+pub const finite_mask_page_bytes: u64 = std.mem.alignForward(
+    u64,
+    route_rows_status_offset_bytes +
+        @as(u64, placement.layer_count) * route_rows_status_stride_bytes,
+    placement.page_bytes,
+);
 
 /// The most distinct experts one rows route can resolve: the kernel's own
 /// thread bound (`route_rows_threads` 160 is at least this many).
@@ -2668,10 +2684,15 @@ pub const route_rows_slots_max: usize =
     @intCast(moe.dense_row_rows_max * moe.route_resolve_max_topk);
 
 comptime {
+    assert(route_status_offset_bytes +
+        @as(u64, placement.layer_count) * route_status_stride_bytes <=
+        route_rows_status_offset_bytes);
     assert((2 + route_rows_slots_max) * @sizeOf(u32) <=
         route_rows_status_stride_bytes);
     assert(moe.dense_row_rows_max * moe.route_resolve_max_topk <=
         moe.route_rows_threads);
+    assert(finite_mask_page_bytes >= placement.page_bytes);
+    assert(finite_mask_page_bytes % placement.page_bytes == 0);
 }
 
 /// The contiguous expert range one rank owns, as the routed pair plan needs it.
@@ -2901,18 +2922,25 @@ pub const Model = struct {
     /// Bit per **local** layer that ran the no-sync device path this attempt,
     /// so the end-of-step booking calls `resolved` only for them.
     route_spec_mask: u64 = 0,
-    /// The token and the position a spec attempt ran with; the retry needs both
-    /// (position goes back into `state.length`).
-    route_spec_token: i64 = 0,
+    /// The ids, row count and position a spec attempt ran with; the retry
+    /// needs all of them (position goes back into `state.length`). One row for
+    /// a decode step, 2..=`dense_row_rows_max` for a verify.
+    route_spec_ids: [moe.dense_row_rows_max]i64 = undefined,
+    route_spec_tokens: u32 = 0,
     route_spec_past: u32 = 0,
     /// The PLE n-gram stream as it stood when the attempt captured (host
     /// state, restored with the conv ring).
     route_saved_id_stream: ple.IdStream = undefined,
-    /// Per local layer, the `top_k` resolved slot numbers the end-of-step
-    /// status parse read; `bookRouteSpec` uses them once the step is known to
-    /// have no miss on any rank. Host scratch, sized for the widest route.
-    route_spec_slots: [placement.layer_count * moe.route_resolve_max_topk]u32 =
+    /// Per local layer, the resolved slot numbers the end-of-step status parse
+    /// read; `bookRouteSpec` uses them once the step is known to have no miss
+    /// on any rank. A one-row step stores `top_k`; a rows step stores the
+    /// `distinct` union slots (up to `route_rows_slots_max`). Host scratch,
+    /// sized for the widest route.
+    route_spec_slots: [placement.layer_count * route_rows_slots_max]u32 =
         undefined,
+    /// Per local layer, how many entries of that layer's `route_spec_slots`
+    /// slice `route.resolved` books (`top_k` one-row, `distinct` rows form).
+    route_spec_slot_counts: [placement.layer_count]u32 = undefined,
     /// The provider face the attempt resolved against, for the end-of-step
     /// status parse and booking.
     route_spec_route: ?RouteProvider = null,
@@ -3601,19 +3629,22 @@ pub const Model = struct {
         self.ple.deinit();
     }
 
-    /// Allocates the one-page mask the walk's per-layer finiteness reductions
-    /// clear.
+    /// Allocates the guard/status page the walk's per-layer finiteness
+    /// reductions clear and the speculative route status records share.
     ///
     /// It sits beside the arena rather than inside the carve: the carve's bytes
-    /// are the plan's reservation term for term, and adding a page to that
+    /// are the plan's reservation term for term, and adding the page to that
     /// arithmetic would move the prefill chunk the expert-parallel deployment
-    /// derives from it. A page is what it costs either way.
+    /// derives from it. The one-row records fit the first 4 KiB; the rows
+    /// records extend it to `finite_mask_page_bytes`.
     fn allocateFinitenessMask(self: *Model) !void {
         assert(self.finite_mask.pointer == 0);
         assert(self.finite_mask.bytes == 0);
 
-        self.finite_mask = try cuda_context.DeviceBuffer.allocate(4096);
-        assert(self.finite_mask.bytes >= @sizeOf(u64));
+        self.finite_mask = try cuda_context.DeviceBuffer.allocate(
+            finite_mask_page_bytes,
+        );
+        assert(self.finite_mask.bytes >= finite_mask_page_bytes);
     }
 
     /// Allocates the scratch of the split hyper-connection launch: one row per
@@ -4170,16 +4201,18 @@ pub const Model = struct {
         errdefer self.moe_span.abandonForward();
         const past = self.state.length;
         assert(past + tokens <= self.config.max_position_embeddings);
-        // **A2: arm the no-sync route step.** A single-token step over a
-        // provider with the device route's shape captures its pre-token
-        // recurrent state first (stream-ordered ahead of the walk) so a miss
-        // found at the end of the walk can restore and rerun the token. The
-        // flags are per-forward; the retry clears `route_spec_active` so the
-        // rerun takes the A1/eager path.
+        // **A2: arm the no-sync route step.** A single-token step or a
+        // verify's `k + 1` rows (2..=`dense_row_rows_max`) over a provider with
+        // the device route's shape captures its pre-token recurrent state first
+        // (stream-ordered ahead of the walk) so a miss found at the end of the
+        // walk can restore and rerun the same rows. The flags are per-forward;
+        // the retry clears `route_spec_active` so the rerun takes the A1/eager
+        // path.
         self.route_spec_active = false;
         self.route_spec_attempted = false;
         self.route_spec_miss = false;
         self.route_spec_mask = 0;
+        self.route_spec_tokens = 0;
         self.route_spec_route = null;
         self.route_spec_user = null;
         defer {
@@ -4190,7 +4223,9 @@ pub const Model = struct {
         if (self.routeSpecArmed(tokens)) {
             const provider = self.expert_provider.?;
             assert(provider.route != null);
-            self.route_spec_token = ids[0];
+            assert(tokens <= moe.dense_row_rows_max);
+            @memcpy(self.route_spec_ids[0..tokens], ids[0..tokens]);
+            self.route_spec_tokens = tokens;
             self.route_spec_past = past;
             self.route_spec_route = provider.route.?;
             self.route_spec_user = provider.user;
@@ -4926,28 +4961,38 @@ pub const Model = struct {
         assert(self.finite_mask.bytes >= @sizeOf(u64));
 
         // **The end-of-step route status read.** A speculative step's resolver
-        // leaves one status record per local layer in the mask page's tail
-        // (`route_status_offset_bytes`), so this copy returns the finiteness
-        // word and every layer's record together: one copy and the same
-        // barrier, no second drain. Every other step reads the 8-byte word it
-        // always did.
+        // leaves one status record per local layer past the finiteness word in
+        // the same page (`route_status_offset_bytes` for the one-row records,
+        // `route_rows_status_offset_bytes` for the rows records), so this copy
+        // returns the mask word and every layer's record together: one copy
+        // and the same barrier, no second drain. Every other step reads the
+        // 8-byte word it always did.
         const route: ?RouteProvider = if (self.route_spec_active)
             self.route_spec_route
         else
             null;
-        var page: [
-            @intCast(route_status_offset_bytes +
-                placement.layer_count * route_status_stride_bytes)
-        ]u8 align(8) = undefined;
+        var page: [@intCast(finite_mask_page_bytes)]u8 align(8) = undefined;
+        const top_k: u32 = self.config.num_experts_per_tok;
         const bytes: usize = if (route) |r| blk: {
             assert(r.layers <= placement.layer_count);
-            assert(route_status_offset_bytes +
-                @as(u64, r.layers) * route_status_stride_bytes <=
+            if (self.route_spec_tokens == 1) {
+                assert(route_status_offset_bytes +
+                    @as(u64, r.layers) * route_status_stride_bytes <=
+                    self.finite_mask.bytes);
+                assert(1 + top_k <= route_status_stride_words);
+                break :blk @intCast(route_status_offset_bytes +
+                    @as(u64, r.layers) * route_status_stride_bytes);
+            }
+            assert(self.route_spec_tokens > 1 and
+                self.route_spec_tokens <= moe.dense_row_rows_max);
+            assert((@as(u64, 2) +
+                @as(u64, self.route_spec_tokens) * top_k) *
+                @sizeOf(u32) <= route_rows_status_stride_bytes);
+            assert(route_rows_status_offset_bytes +
+                @as(u64, r.layers) * route_rows_status_stride_bytes <=
                 self.finite_mask.bytes);
-            assert(1 + self.config.num_experts_per_tok <=
-                route_status_stride_words);
-            break :blk @intCast(route_status_offset_bytes +
-                @as(u64, r.layers) * route_status_stride_bytes);
+            break :blk @intCast(route_rows_status_offset_bytes +
+                @as(u64, r.layers) * route_rows_status_stride_bytes);
         } else @sizeOf(u64);
         try self.state.downloadRawAt(
             &self.finite_mask,
@@ -4981,7 +5026,10 @@ pub const Model = struct {
 
     /// Reads every speculative layer's status record from the mask page and
     /// stores the slots `bookRouteSpec` will book; sets `route_spec_miss` when
-    /// any layer recorded a miss.
+    /// any layer recorded a miss. The one-row form parses the 80-byte records
+    /// at `route_status_offset_bytes`; the rows form parses the 640-byte
+    /// records at `route_rows_status_offset_bytes` (`miss_flag`, `distinct`,
+    /// then the distinct experts' slots ascending).
     ///
     /// **Nothing is booked here.** A miss on any rank voids the token on every
     /// rank (the residual chain makes a miss on stage r wrong from r onward),
@@ -4996,22 +5044,50 @@ pub const Model = struct {
         assert(route.layers > 0 and route.layers <= placement.layer_count);
         const top_k: u32 = self.config.num_experts_per_tok;
         assert(top_k > 0 and top_k <= moe.route_resolve_max_topk);
-        assert(1 + top_k <= route_status_stride_words);
-        assert(page.len >= @as(usize, @intCast(route_status_offset_bytes)) +
-            @as(usize, route.layers) * route_status_stride_bytes);
         const words: [*]const u32 = @ptrCast(@alignCast(page.ptr));
-        const base: usize = @intCast(route_status_offset_bytes / @sizeOf(u32));
-        const stride: usize = route_status_stride_words;
         var any_miss = false;
-        for (0..route.layers) |local| {
-            if (self.route_spec_mask & (@as(u64, 1) << @intCast(local)) == 0) continue;
-            const at = base + local * stride;
-            if (words[at] != 0) {
-                any_miss = true;
-                continue;
+        if (self.route_spec_tokens == 1) {
+            assert(1 + top_k <= route_status_stride_words);
+            assert(page.len >= @as(usize, @intCast(route_status_offset_bytes)) +
+                @as(usize, route.layers) * route_status_stride_bytes);
+            const base: usize = @intCast(route_status_offset_bytes / @sizeOf(u32));
+            const stride: usize = route_status_stride_words;
+            for (0..route.layers) |local| {
+                if (self.route_spec_mask & (@as(u64, 1) << @intCast(local)) == 0) continue;
+                const at = base + local * stride;
+                if (words[at] != 0) {
+                    any_miss = true;
+                    continue;
+                }
+                const slot_base: usize = @as(usize, local) * route_rows_slots_max;
+                const stored = self.route_spec_slots[slot_base..][0..top_k];
+                @memcpy(stored, words[at + 1 ..][0..top_k]);
+                self.route_spec_slot_counts[local] = top_k;
             }
-            const stored = self.route_spec_slots[local * moe.route_resolve_max_topk ..][0..top_k];
-            @memcpy(stored, words[at + 1 ..][0..top_k]);
+        } else {
+            assert(self.route_spec_tokens > 1 and
+                self.route_spec_tokens <= moe.dense_row_rows_max);
+            const pairs: usize = @intCast(self.route_spec_tokens * top_k);
+            assert(2 + pairs <= route_rows_status_stride_words);
+            assert(page.len >=
+                @as(usize, @intCast(route_rows_status_offset_bytes)) +
+                    @as(usize, route.layers) * route_rows_status_stride_bytes);
+            const base: usize = @intCast(route_rows_status_offset_bytes / @sizeOf(u32));
+            const stride: usize = route_rows_status_stride_words;
+            for (0..route.layers) |local| {
+                if (self.route_spec_mask & (@as(u64, 1) << @intCast(local)) == 0) continue;
+                const at = base + local * stride;
+                if (words[at] != 0) {
+                    any_miss = true;
+                    continue;
+                }
+                const distinct: usize = @intCast(words[at + 1]);
+                assert(distinct > 0 and distinct <= pairs);
+                const slot_base: usize = @as(usize, local) * route_rows_slots_max;
+                const stored = self.route_spec_slots[slot_base..][0..distinct];
+                @memcpy(stored, words[at + 2 ..][0..distinct]);
+                self.route_spec_slot_counts[local] = @intCast(distinct);
+            }
         }
         self.route_spec_miss = any_miss;
     }
@@ -5032,7 +5108,11 @@ pub const Model = struct {
         assert(top_k > 0 and top_k <= moe.route_resolve_max_topk);
         for (0..route.layers) |local| {
             if (self.route_spec_mask & (@as(u64, 1) << @intCast(local)) == 0) continue;
-            const slots = self.route_spec_slots[local * moe.route_resolve_max_topk ..][0..top_k];
+            const count: usize = @intCast(self.route_spec_slot_counts[local]);
+            assert(count > 0 and count <= route_rows_slots_max);
+            if (self.route_spec_tokens == 1) assert(count == top_k);
+            const slot_base: usize = @as(usize, local) * route_rows_slots_max;
+            const slots = self.route_spec_slots[slot_base..][0..count];
             try route.resolved(
                 user,
                 route.first_layer + @as(u32, @intCast(local)),
@@ -5042,14 +5122,15 @@ pub const Model = struct {
     }
 
     /// Whether this forward runs the A2 route-speculative step: the env
-    /// switch, a reserved pre-token snapshot, a single-token loaded step whose
-    /// provider is the device route's exact shape, and the guard walk that
-    /// reads the mask page the status records share (`check_layers`).
+    /// switch, a reserved pre-token snapshot, a single-token step or a
+    /// verify's rows whose provider is the device route's exact shape, and the
+    /// guard walk that reads the mask page the status records share
+    /// (`check_layers`).
     fn routeSpecArmed(self: *Model, tokens: u32) bool {
         if (!self.route_speculative_enabled) return false;
         if (self.route_points == null) return false;
         if (!self.check_layers) return false;
-        if (tokens != 1) return false;
+        if (tokens == 0 or tokens > moe.dense_row_rows_max) return false;
         const provider = self.expert_provider orelse return false;
         const top_k: u32 = self.config.num_experts_per_tok;
         return self.routeTermsHold(tokens, provider, top_k);
@@ -5090,8 +5171,8 @@ pub const Model = struct {
     }
 
     /// Restores the pre-token state the speculative attempt advanced and
-    /// re-runs its one token with the speculative path off, so the rerun is the
-    /// eager/A1 path every deployment already trusts.
+    /// re-runs its token (or its verify rows) with the speculative path off, so
+    /// the rerun is the eager/A1 path every deployment already trusts.
     ///
     /// The restore copies queue on the compute stream before the rerun's
     /// kernels, so stream order is the ordering and no extra barrier is paid.
@@ -5099,9 +5180,9 @@ pub const Model = struct {
     /// rows at that position are overwritten by the rerun, which is the whole
     /// of their rollback (position-addressed rows; the snapshot's own contract).
     fn retryRouteSpec(self: *Model) !void {
-        // Every rank that armed the step reruns the token when the agreement
-        // says some rank missed, so `route_spec_miss` may be false here: this
-        // rank's own layers may all have hit while a peer's did not.
+        // Every rank that armed the step reruns when the agreement says some
+        // rank missed, so `route_spec_miss` may be false here: this rank's own
+        // layers may all have hit while a peer's did not.
         assert(self.route_spec_attempted);
         const points = self.route_points orelse
             return error.RouteSnapshotMissing;
@@ -5129,14 +5210,15 @@ pub const Model = struct {
         } else {
             assert(!self.ple_open);
         }
+        const tokens = self.route_spec_tokens;
+        assert(tokens >= 1 and tokens <= moe.dense_row_rows_max);
         self.state.length = self.route_spec_past;
         // The rerun is the non-speculative path: it books its own layers and
         // takes the eager fallback for any layer that still misses.
         self.route_spec_active = false;
         self.route_spec_miss = false;
-        var ids = [_]i64{self.route_spec_token};
-        try self.forwardSlice(ids[0..], 1, 0);
-        assert(self.state.length == self.route_spec_past + 1);
+        try self.forwardSlice(self.route_spec_ids[0..tokens], tokens, 0);
+        assert(self.state.length == self.route_spec_past + tokens);
     }
 
     /// The lowest layer the last guarded walk found non-finite, or null when
@@ -7329,9 +7411,11 @@ pub const Model = struct {
         /// The **rows** route form's per-layer status records, one
         /// `route_rows_status_stride_bytes` a layer: `miss_flag`, the distinct
         /// expert count, then the resolved slot per distinct expert ascending.
-        /// The one-row step keeps `status` (the mask page's 80-byte records);
-        /// a verify's union of up to 90 experts does not fit one of those, so
-        /// it has its own region and its own one-copy readback a layer.
+        /// A verify's union of up to 90 experts does not fit one of the
+        /// one-row's 80-byte records, so it starts at
+        /// `route_rows_status_offset_bytes` in the same `finite_mask` page and
+        /// the speculative step reads it in the one copy `finishFiniteness`
+        /// makes.
         rows_status: cuda_context.DeviceBuffer,
         /// The hot region and the fetch pool are two allocations
         /// (`multi.ExpertTier.deviceSlot`): a slot below `hot_slots` is
@@ -8182,7 +8266,9 @@ pub const Model = struct {
     /// unchanged, exactly as the one-row form does. On a hit the two
     /// row-batched grouped launches run over `distinct` groups in one launch
     /// each, and the distinct experts' slots are booked through
-    /// `route.resolved`.
+    /// `route.resolved`. With `route_spec_active` no status readback happens:
+    /// the resolver zeroes a miss's destination rows so the void rows stay
+    /// finite and `finishFiniteness` retries the step.
     fn moeRoutedDeviceRows(
         self: *Model,
         layer: LoadedLayer,
@@ -8193,7 +8279,6 @@ pub const Model = struct {
         assert(tokens > 1 and tokens <= moe.dense_row_rows_max);
         assert(tokens <= self.mtp_rows_max);
         assert(self.decodeForm(tokens));
-        assert(!self.route_spec_active);
         assert(layer.index < self.plan.layer_count);
         assert(provider.purpose == .slab);
         assert(provider.capacity == top_k);
@@ -8273,6 +8358,45 @@ pub const Model = struct {
                 .route_table = &route_table,
             },
         );
+        if (self.route_spec_active) {
+            // **A2 on the rows form.** No status readback and no host wait:
+            // the shared expert and the two row-batched grouped launches queue
+            // straight behind the resolver on the compute stream. The grouped
+            // launches read `distinct` from the resolver's status record on
+            // the device (`launchGemv...RowsCounted`), so the grid is a one
+            // wave shaped from the real count instead of the route's pair
+            // bound; a miss's destination rows are zeroed by the resolver, so
+            // the void rows stay finite until `finishFiniteness` reads the
+            // miss flag and retries the step eagerly.
+            try self.pumpIncomingHop();
+            try self.loadedSharedExpert(layer, tokens);
+            self.cost_family.setPhase(.routed_experts);
+            try gemv.launchGemvNvfp4F32SplitGroupedGateUpRowsCounted(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &pair_table,
+                &status_record,
+                &self.state.stream_in.raw,
+                &self.state.moe_act.raw,
+                intermediate,
+                hidden,
+                pairs,
+            );
+            try gemv.launchGemvNvfp4F32SplitGroupedRowsCounted(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &group_table,
+                &status_record,
+                &self.state.moe_act.raw,
+                &self.state.moe_expert_out.raw,
+                hidden,
+                intermediate,
+                pairs,
+            );
+            assert(local_layer < 64);
+            self.route_spec_mask |= @as(u64, 1) << @intCast(local_layer);
+            return true;
+        }
         // The shared expert is route-independent, so it is queued before the
         // status readback wait and overlaps the router and resolver on the
         // device (the one-row form's order, MOESEAM B).

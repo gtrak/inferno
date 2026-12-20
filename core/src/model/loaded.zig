@@ -6212,14 +6212,16 @@ pub const Model = struct {
                 ),
             );
             errdefer route.extents.free();
-            // **The status records share the model's `finite_mask` page**, past
-            // the 8-byte finiteness word: one per layer inside the page's tail,
-            // so a speculative step reads the mask and every layer's record in
-            // the one copy `finishFiniteness` already makes. The provider
-            // borrows the page (the model owns it and outlives the provider),
-            // so there is no fourth allocation to free.
+            // **The status records share the model's `finite_mask` page.** The
+            // one-row records take the page's first 4 KiB past the 8-byte
+            // finiteness word; the rows form's 640-byte records follow past
+            // them (`route_rows_status_offset_bytes`). Both are borrowed views
+            // of the page the model owns and outlives the provider, so a
+            // speculative step reads the mask and every layer's record in the
+            // one copy `finishFiniteness` already makes and there are no
+            // extra allocations to free.
             const mask = provider.model.exec_model.finite_mask;
-            assert(mask.pointer != 0 and mask.bytes >= placement.page_bytes);
+            assert(mask.pointer != 0 and mask.bytes >= exec.finite_mask_page_bytes);
             assert(exec.route_status_offset_bytes +
                 @as(u64, layers) * exec.route_status_stride_bytes <= mask.bytes);
             assert((@as(u64, top_k) + 1) * 4 <= exec.route_status_stride_bytes);
@@ -6228,22 +6230,18 @@ pub const Model = struct {
                 exec.route_status_offset_bytes,
                 mask.bytes - exec.route_status_offset_bytes,
             );
-            // The rows form's status records are their own region - a verify's
-            // union of up to `dense_row_rows_max * top_k` experts does not fit
-            // the one-row record's 80 bytes. One record a layer, one copy a
-            // layer read back by the executor.
             assert(top_k <= @import("../kernels/moe.zig").route_resolve_max_topk);
             assert((@as(u64, 2) +
                 @as(u64, @import("../kernels/moe.zig").dense_row_rows_max) * top_k) *
                 4 <= exec.route_rows_status_stride_bytes);
-            route.rows_status = try cuda_context.DeviceBuffer.allocate(
-                std.mem.alignForward(
-                    u64,
-                    @as(u64, layers) * exec.route_rows_status_stride_bytes,
-                    placement.page_bytes,
-                ),
+            assert(exec.route_rows_status_offset_bytes +
+                @as(u64, layers) * exec.route_rows_status_stride_bytes <=
+                mask.bytes);
+            route.rows_status = state_module.view(
+                &mask,
+                exec.route_rows_status_offset_bytes,
+                @as(u64, layers) * exec.route_rows_status_stride_bytes,
             );
-            errdefer route.rows_status.free();
             assert(route.dir.bytes >= entries * 4);
             assert(route.scale2.bytes >= entries * 8);
             assert(route.extents.bytes >=
@@ -6475,9 +6473,8 @@ pub const Model = struct {
                 route.dir.free();
                 route.scale2.free();
                 route.extents.free();
-                route.rows_status.free();
-                // `route.status` borrows the model's `finite_mask` page; the
-                // model frees it.
+                // `route.status` and `route.rows_status` borrow the model's
+                // `finite_mask` page; the model frees it.
                 provider.route = null;
             } else {
                 assert(provider.route_host.len == 0);
