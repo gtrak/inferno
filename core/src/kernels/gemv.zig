@@ -53,6 +53,13 @@ const split_warps: u32 = 2;
 const split_block_threads: u32 = split_warps * warp_threads;
 const split_rows_per_block: u32 = split_warps * (warp_threads / lanes_per_row);
 
+/// Most output rows for which a row-batched BF16 projection takes the split
+/// grid (`split_rows_per_block` rows a block). The full-width grid puts 32 rows
+/// a block, so the GDN `in_proj_a`+`in_proj_b` pair - one 96-row launch - is
+/// three blocks on a 36-SM card; the split grid carries the same 96 rows on
+/// twelve. Larger BF16 projections already fill the card at the full width.
+pub const bf16_rows_split_max_rows: u32 = 512;
+
 /// One group of the grouped decode GEMV (`GemvF32Group` in `kernels/gemv.cu`):
 /// a whole projection of one expert with its activation row and its destination
 /// row already resolved, i.e. the five operands one `gemv_nvfp4_f32_split`
@@ -638,6 +645,7 @@ pub const Kernels = struct {
     q8_quantize_rows_f32: kernel.Function,
     bf16: kernel.Function,
     bf16_rows: kernel.Function,
+    bf16_rows_split: kernel.Function,
     bf16_rows_tiled: kernel.Function,
     bf16_rows_tiled_f32: kernel.Function,
     bf16_rows_f32: kernel.Function,
@@ -731,6 +739,7 @@ pub const Kernels = struct {
             .q8_quantize_rows_f32 = try module.function("gemv_q8_quantize_rows_f32"),
             .bf16 = try module.function("gemv_bf16"),
             .bf16_rows = try module.function("gemv_bf16_rows"),
+            .bf16_rows_split = try module.function("gemv_bf16_rows_split"),
             .bf16_rows_tiled = try module.function("gemv_bf16_rows_tiled"),
             .bf16_rows_tiled_f32 = try module.function("gemv_bf16_rows_tiled_f32"),
             .bf16_rows_f32 = try module.function("gemv_bf16_rows_f32"),
@@ -4300,12 +4309,14 @@ pub fn launchGemvBf16(
     );
 }
 
-/// Launches `gemv_bf16_rows`: `m` bf16 activation rows through one weight, each
-/// product written where `x_rows`/`y_rows` say (or `y_row_stride` **elements**
-/// apart). One launch replaces the per-token `gemv_bf16` launches the dense
-/// path used to issue for the same projection.
-pub fn launchGemvBf16Rows(
-    kernels: *const Kernels,
+/// Launches `gemv_bf16_rows` (or its split grid): `m` bf16 activation rows
+/// through one weight, each product written where `x_rows`/`y_rows` say (or
+/// `y_row_stride` **elements** apart). One launch replaces the per-token
+/// `gemv_bf16` launches the dense path used to issue for the same projection.
+fn emitGemvBf16Rows(
+    function: *const kernel.Function,
+    block_rows: u32,
+    threads: u32,
     stream: *const cuda_context.Stream,
     weight: *const cuda_context.DeviceBuffer,
     x: *const cuda_context.DeviceBuffer,
@@ -4322,6 +4333,9 @@ pub fn launchGemvBf16Rows(
     assert(k % lanes_per_row == 0);
     assert(rows > 0);
     assert(y_row_stride > 0);
+    assert(block_rows > 0);
+    assert(block_rows % (warp_threads / lanes_per_row) == 0);
+    assert(threads == block_rows / (warp_threads / lanes_per_row) * warp_threads);
 
     assert(weight.bytes >= @as(u64, n) * k * bf16_bytes);
     assert(x.bytes >= @as(u64, rows) * k * bf16_bytes);
@@ -4358,12 +4372,77 @@ pub fn launchGemvBf16Rows(
     };
     assert(parameters.len == 9);
 
-    try kernels.bf16_rows.launch(
-        .{ gridRows(n, rows_per_block), rows, 1 },
-        .{ block_threads, 1, 1 },
+    try function.launch(
+        .{ gridRows(n, block_rows), rows, 1 },
+        .{ threads, 1, 1 },
         0,
         stream.handle,
         parameters[0..],
+    );
+}
+
+pub fn launchGemvBf16Rows(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    n: u32,
+    k: u32,
+    rows: u32,
+) kernel.KernelError!void {
+    try emitGemvBf16Rows(
+        &kernels.bf16_rows,
+        rows_per_block,
+        block_threads,
+        stream,
+        weight,
+        x,
+        x_rows,
+        y,
+        y_rows,
+        y_row_stride,
+        n,
+        k,
+        rows,
+    );
+}
+
+/// Launches `gemv_bf16_rows_split`: the same product on the split grid,
+/// `split_rows_per_block` output rows a block. A pure grid change - the
+/// eight lanes that share a row and their ascending k order are untouched, so
+/// every output word is the full-width launch's (the test `the split bf16 rows
+/// grid is bit-identical to the full-width grid`).
+pub fn launchGemvBf16RowsSplit(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    n: u32,
+    k: u32,
+    rows: u32,
+) kernel.KernelError!void {
+    try emitGemvBf16Rows(
+        &kernels.bf16_rows_split,
+        split_rows_per_block,
+        split_block_threads,
+        stream,
+        weight,
+        x,
+        x_rows,
+        y,
+        y_rows,
+        y_row_stride,
+        n,
+        k,
+        rows,
     );
 }
 
@@ -8981,6 +9060,12 @@ fn checkBf16RowsAgree(harness: *Harness, shape: Shape, m: u32) !void {
         allocBytes(@as(u64, m) * row_stride * bf16_bytes),
     );
     defer strided.free();
+    // The split grid: the same gathered + scattered launch on eight rows a
+    // block instead of thirty-two. Every word must be the reference's.
+    const split = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * m * bf16_bytes),
+    );
+    defer split.free();
 
     for (0..m) |index| {
         const row = subView(x, @as(u64, index) * shape.k * bf16_bytes, @as(u64, shape.k) * bf16_bytes);
@@ -9021,6 +9106,19 @@ fn checkBf16RowsAgree(harness: *Harness, shape: Shape, m: u32) !void {
         shape.k,
         m,
     );
+    try launchGemvBf16RowsSplit(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &x,
+        source_device,
+        &split,
+        destination_device,
+        1,
+        shape.n,
+        shape.k,
+        m,
+    );
     // The head's f32 form: the same product, widened where it is written.
     const head_stride: u32 = shape.n + 3;
     const head_first: u32 = 2;
@@ -9050,11 +9148,14 @@ fn checkBf16RowsAgree(harness: *Harness, shape: Shape, m: u32) !void {
     defer allocator.free(batched_host);
     const strided_host = try allocator.alloc(u16, @as(usize, m) * row_stride);
     defer allocator.free(strided_host);
+    const split_host = try allocator.alloc(u16, @as(usize, m) * shape.n);
+    defer allocator.free(split_host);
     const head_host = try allocator.alloc(f32, @as(usize, m) * head_stride);
     defer allocator.free(head_host);
     try download(&harness.stream, &reference, std.mem.sliceAsBytes(reference_host));
     try download(&harness.stream, &batched, std.mem.sliceAsBytes(batched_host));
     try download(&harness.stream, &strided, std.mem.sliceAsBytes(strided_host));
+    try download(&harness.stream, &split, std.mem.sliceAsBytes(split_host));
     try download(&harness.stream, &head, std.mem.sliceAsBytes(head_host));
 
     var magnitude: u16 = 0;
@@ -9082,6 +9183,14 @@ fn checkBf16RowsAgree(harness: *Harness, shape: Shape, m: u32) !void {
             );
             return error.Bf16RowsMismatch;
         }
+        const split_got = std.mem.sliceAsBytes(split_host[to..][0..shape.n]);
+        if (!std.mem.eql(u8, want, split_got)) {
+            std.debug.print(
+                "  FAIL bf16 rows split {d}x{d} m={d}: row {d} -> {d} differs\n",
+                .{ shape.n, shape.k, m, source[index], destination[index] },
+            );
+            return error.Bf16RowsMismatch;
+        }
         // The f32 head form is the bf16 word widened exactly, `head_first`
         // elements into its own (unscattered) batch row.
         for (0..shape.n) |column| {
@@ -9098,7 +9207,7 @@ fn checkBf16RowsAgree(harness: *Harness, shape: Shape, m: u32) !void {
     }
     std.debug.print(
         "  bf16 rows {d}x{d} m={d}: byte-identical to {d} single-row launches " ++
-            "(gathered + scattered, strided by {d}, and f32 head form)\n",
+            "(gathered + scattered, strided by {d}, split grid, and f32 head form)\n",
         .{ shape.n, shape.k, m, m, row_stride },
     );
 }
@@ -11860,6 +11969,18 @@ test "the row-batched bf16 gemv is bit-identical to one launch per row" {
     try checkBf16RowsAgree(&harness, .{ .n = 2560, .k = 640 }, 13);
     try checkBf16RowsAgree(&harness, .{ .n = 6144, .k = 2560 }, 5);
     try checkBf16RowsAgree(&harness, .{ .n = 2560, .k = 640 }, 1);
+}
+
+test "the split bf16 rows grid is bit-identical to the full-width grid" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    // The GDN `in_proj_a`+`in_proj_b` pair at decode: 96 rows is three
+    // full-width blocks and twelve split ones. `checkBf16RowsAgree` compares
+    // the split launch's bytes against the reference launch for every shape the
+    // row-batched test runs, so this call adds the small shape the split grid
+    // is chosen for.
+    try checkBf16RowsAgree(&harness, .{ .n = 96, .k = 2560 }, 1);
 }
 
 test "the row-batched f32 nvfp4 gemv is bit-identical to one launch per row" {

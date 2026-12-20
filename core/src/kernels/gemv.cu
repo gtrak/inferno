@@ -1794,13 +1794,18 @@ __device__ __forceinline__ void store_bf16_row(
 // spelling below runs, so the batched forms cannot drift from the single-row
 // one (the test `the row-batched bf16 gemv is bit-identical to one launch per
 // row` compares every word under a permuted gather and scatter).
-template <typename Out>
+//
+// `kWarps` is the block's warp count, so it fixes the block's row coverage:
+// a row is computed by eight lanes whose k-strided accumulator never leaves
+// the row, and `row_slot_at` only decides which block a row belongs to, so a
+// narrower block is a pure grid change with byte-identical output.
+template <typename Out, int kWarps>
 __device__ __forceinline__ void gemv_bf16_block(
     const __nv_bfloat16 *__restrict__ w,
     const __nv_bfloat16 *__restrict__ x,
     Out *__restrict__ y,
     int n, int k) {
-    const RowSlot slot = row_slot(gemv_rows_per_block);
+    const RowSlot slot = row_slot(kWarps * gemv_rows_per_warp);
     if (slot.row >= n) {
         return;
     }
@@ -1827,7 +1832,7 @@ gemv_bf16(const __nv_bfloat16 *__restrict__ w,
           const __nv_bfloat16 *__restrict__ x,
           __nv_bfloat16 *__restrict__ y,
           int n, int k) {
-    gemv_bf16_block(w, x, y, n, k);
+    gemv_bf16_block<__nv_bfloat16, gemv_warps_per_block>(w, x, y, n, k);
 }
 
 // The **row-batched** BF16 form of `gemv_bf16`: `m` activation rows through one
@@ -1859,7 +1864,43 @@ gemv_bf16_rows(const __nv_bfloat16 *__restrict__ w,
                                          static_cast<size_t>(n)
                                    : static_cast<size_t>(batch) *
                                          static_cast<size_t>(y_row_stride);
-    gemv_bf16_block(
+    gemv_bf16_block<__nv_bfloat16, gemv_warps_per_block>(
+        w,
+        x + static_cast<size_t>(source) * static_cast<size_t>(k),
+        y + destination, n, k);
+}
+
+// The **split** decode grid of `gemv_bf16_rows`: the same product with
+// `gemv_split_warps` warps per block, i.e. eight output rows a block instead
+// of thirty-two.
+//
+// The GDN block's `in_proj_a` and `in_proj_b` are one 96-row launch
+// (`combineBf16Rows`), which the full-width grid puts on three blocks of a
+// 36-SM card; the split puts the same 96 rows on twelve. Every product word
+// is the full-width launch's (`the split bf16 rows grid is bit-identical to
+// the full-width grid`, gemv.zig): the eight lanes that share a row and their
+// ascending k order are untouched, and `row_slot_at` only says which block a
+// row lands in.
+extern "C" __global__ void __launch_bounds__(gemv_split_threads)
+gemv_bf16_rows_split(const __nv_bfloat16 *__restrict__ w,
+                     const __nv_bfloat16 *__restrict__ x,
+                     __nv_bfloat16 *__restrict__ y,
+                     int n, int k, int m,
+                     const int *__restrict__ x_rows,
+                     const int *__restrict__ y_rows,
+                     int y_row_stride) {
+    const int batch = static_cast<int>(blockIdx.y);
+    if (batch >= m) {
+        return;
+    }
+
+    const int source = (x_rows != nullptr) ? x_rows[batch] : batch;
+    const size_t destination = (y_rows != nullptr)
+                                   ? static_cast<size_t>(y_rows[batch]) *
+                                         static_cast<size_t>(n)
+                                   : static_cast<size_t>(batch) *
+                                         static_cast<size_t>(y_row_stride);
+    gemv_bf16_block<__nv_bfloat16, gemv_split_warps>(
         w,
         x + static_cast<size_t>(source) * static_cast<size_t>(k),
         y + destination, n, k);
@@ -1890,7 +1931,7 @@ gemv_bf16_rows_f32(const __nv_bfloat16 *__restrict__ w,
                                    : static_cast<size_t>(batch) *
                                              static_cast<size_t>(y_row_stride) +
                                          static_cast<size_t>(y_first);
-    gemv_bf16_block(
+    gemv_bf16_block<float, gemv_warps_per_block>(
         w,
         x + static_cast<size_t>(source) * static_cast<size_t>(k),
         y + destination, n, k);

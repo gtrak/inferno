@@ -163,8 +163,9 @@ pub const layer_cost_rows: usize = placement.layer_count;
 /// that make it up: the hop pump, `planRoutedPairs`, the tier's `prepare`, the
 /// shared expert, the routed group tables and launches, then the gather and
 /// the combine. `sel_ns` is the second window a step drains the stream in - the
-/// selection-list readback of an indexed layer, once per indexed layer - and is
-/// the host work from that sync's return to the end of the attention block.
+/// selection-list readback of an indexed layer that reads its union lists on
+/// the host (a prefill tail; a decode-form step reads none) - and is the host
+/// work from that sync's return to the end of the attention block.
 ///
 /// Attribution only: nothing is gated on it, and a run without the variable
 /// pays one `enabled` test per lap site and one `getenv` per forward.
@@ -2035,19 +2036,39 @@ fn launchBf16Rows(
         );
     } else {
         assert(rows < gemv.tile_tokens);
-        try gemv.launchGemvBf16Rows(
-            kernels,
-            stream,
-            weight,
-            x,
-            null,
-            y,
-            null,
-            row_width,
-            n,
-            k,
-            rows,
-        );
+        // The full-width grid covers 32 rows a block: the GDN `in_proj_a` +
+        // `in_proj_b` pair is one 96-row launch, i.e. three blocks on a 36-SM
+        // card. The split grid carries eight rows a block (twelve), the same
+        // arithmetic per row - a pure grid change (`gemv.zig`).
+        if (n <= gemv.bf16_rows_split_max_rows) {
+            try gemv.launchGemvBf16RowsSplit(
+                kernels,
+                stream,
+                weight,
+                x,
+                null,
+                y,
+                null,
+                row_width,
+                n,
+                k,
+                rows,
+            );
+        } else {
+            try gemv.launchGemvBf16Rows(
+                kernels,
+                stream,
+                weight,
+                x,
+                null,
+                y,
+                null,
+                row_width,
+                n,
+                k,
+                rows,
+            );
+        }
     }
 }
 
@@ -14698,14 +14719,17 @@ pub const Model = struct {
             self.config.num_key_value_heads * self.config.head_dim;
         // The union gather reads its batch's selection lists on the host, so it
         // is a host round trip per m-tile unless the chunk's tail is read once.
-        // `unionFirstRow` names the first row whose batch takes the union, and
+        // `unionListsFirst` names the first row whose batch takes the union, and
         // the lists from there to the end of the chunk are **one** download and
         // one barrier for the layer instead of 127 at chunk 4,096 (I-129).
-        self.union_lists_first = unionFirstRow(
+        // A decode-form step never enters the union loop - every row is its own
+        // `attendRow`, reading the list on the device - so it downloads none.
+        self.union_lists_first = unionListsFirst(
             tokens,
             past,
             ratio,
             block_topk,
+            self.decodeForm(tokens),
         );
         if (self.union_lists_first < tokens) {
             try self.downloadUnionLists(self.union_lists_first, tokens);
@@ -14755,7 +14779,11 @@ pub const Model = struct {
             try self.attendRow(first, past, cache);
             first += 1;
         }
-        if (self.host_gap.enabled) self.host_gap.lapSelection();
+        // The selection window is the download's own: a step that read no list
+        // (decode-form, or a prefill whose batches all nest) has no window.
+        if (self.host_gap.enabled and self.union_lists_first < tokens) {
+            self.host_gap.lapSelection();
+        }
         try self.attentionReturnToCompute();
         const union_slots: u32 = attention.unionSlotsOf(
             self.attentionShapes(),
@@ -14764,23 +14792,33 @@ pub const Model = struct {
         assert(self.state.gather_index.bytes >= @as(u64, union_slots) * 4);
     }
 
-    /// The first row whose batch takes the union gather, or `tokens` when every
-    /// batch of the chunk shares one selection.
+    /// The first row whose selection lists this step's union gather reads, or
+    /// `tokens` when it reads none.
     ///
     /// `selectionsNest` is monotone in the visible count, so the batches split
     /// into a nesting prefix and a union tail with one boundary; naming it up
     /// front is what lets the tail's selection lists be read in one copy. The
     /// loop still decides each batch, because a tail batch too short for a full
     /// m-tile keeps the per-row launch.
-    fn unionFirstRow(
+    ///
+    /// **A decode-form step reads none.** Every row runs through `attendRow`,
+    /// which gathers with the device-written `index_selected` list and never
+    /// calls `attendUnion`. The batch predicate cannot say so: at one row
+    /// `batch > 1` is false, so the prefill loop's boundary test named row 0
+    /// and every decode step paid a D2H copy and stream synchronise per
+    /// indexed layer - the `indexer_expand -> model_gather_key_value_bf16`
+    /// seam - to download a list nothing read.
+    fn unionListsFirst(
         tokens: u32,
         past: u32,
         ratio: u32,
         block_topk: u32,
+        decode: bool,
     ) u32 {
         assert(tokens > 0);
         assert(ratio > 0);
 
+        if (decode) return tokens;
         if (!unionPrefillEnabled()) return tokens;
         var first: u32 = 0;
         while (first < tokens) {
@@ -16879,6 +16917,35 @@ test "a prefill batch shares one gather exactly while no block is dropped" {
     // groups nest and the rest fall back to one row per launch.
     try std.testing.expect(selectionsNest(1792 + 256, ratio, block_topk));
     try std.testing.expect(!selectionsNest(1792 + 272, ratio, block_topk));
+
+    // `unionListsFirst` names the row the selection-list download starts at.
+    // A decode-form step never enters the union loop - every row is its own
+    // `attendRow`, reading the list on the device - so it asks for no lists.
+    // The prefill loop's boundary test alone cannot say that: at one row
+    // `batch > 1` is false, so it names row 0 and the decode step paid a D2H
+    // copy and synchronise per indexed layer for a list nothing read.
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        Model.unionListsFirst(1, 0, ratio, block_topk, true),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 9),
+        Model.unionListsFirst(9, 4 * block_topk + 7, ratio, block_topk, true),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 0),
+        Model.unionListsFirst(1, 0, ratio, block_topk, false),
+    );
+    // A prefill chunk whose batches all nest downloads nothing; the first
+    // batch past the nesting window starts the download at its own row.
+    try std.testing.expectEqual(
+        @as(u32, 16),
+        Model.unionListsFirst(16, 0, ratio, block_topk, false),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 0),
+        Model.unionListsFirst(16, 4 * block_topk + ratio - 16, ratio, block_topk, false),
+    );
 }
 
 test "the four head bands' pairs reduce to the whole row's argmax across band boundaries" {
