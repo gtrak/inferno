@@ -2113,3 +2113,18 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
 - Watchdog finding: a REAL warm-up (perfbench 6×64 steps) makes 5/5 engine starts green; --samples 1 is
   refused so earlier warm-ups never executed. Attempt 1 died at arm 2's first forward with barrier_timeout.
 - Since this window, ATTNROW merged (Δverify k=2 −0.729 → B ~98.3); PAIRSPLIT + QSAATTN in flight.
+
+## 15:10 (12-20) — W16-PAIRSPLIT merged (eb61793): the shared pair is n=640×2,560 — split grid price is −0.024 ms (nil), q8 rows family exhausted
+
+- Corrected shape: shared expert's gate/up pair is n=640 × k=2,560 (intermediate 640), not 2,560² → grid
+  already 120 blocks at 3 rows; the brief's −0.4…−0.5 ms price was ~14× optimistic. Bench whole→split:
+  10.85/14.40/18.35/26.40 → 9.30/12.00/16.30/25.25 µs at rows 1/2/3/5 = 1.17×/1.20×/1.13×/1.05×,
+  bit-identical; engine rank-0 0.286→0.262 (−0.024). Δverify k=2 −0.320/−0.162 but k=4 +0.120/+0.048
+  — quoted **nil** (box spread 0.2–0.3 ms around 0.024). **B 97.4 → ~97.5.**
+- Merged clean; test-cpu 0; release build green. Gates in lane: digest dc85c99fe0092e4d ×2, 65-id chain
+  identical, paired burst 18.907 vs 18.877, host lib 215 passed.
+- **q8 rows-form family exhausted**: `gemv_q8_rows_shared_f16` at 88–92 % of 460 GB/s floor, k/v/out and
+  q_proj on split grid; remaining ideas ~0.15 ms rank 0 (rule-44 hill-climbs). B's remaining ~0.74 ms/round
+  is elsewhere: **W16-QSAATTN's `qsa_attention` rows form (−0.6 ms, in flight on the lock now: sessionC
+  verify walls k=1/2/4 + paired KLD at --kld-t 3 --chunks 30 with INFERNO_MTP_K=2; T=66 vacuity proven
+  byte-identical rows.tsv)** or the draft wall (2.81 ms).
