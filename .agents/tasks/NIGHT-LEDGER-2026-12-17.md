@@ -1841,3 +1841,15 @@ Goal stays basalt production 100+ t/s (measured 101.8 / 161–184 / 104–121). 
   qsa_proj bf16-activation ~+1.3 t/s (quality decision).
 - Dispatched **W13-D1ROWS** (slot-20 `4bc9a1f9`) and **W13-DRAFTFP8** (slot-16 `43028844`), both
   off trunk f280131 (lane/w13-kdepth merged into trunk), bit-identical gates.
+
+## 01:00 (12-20) — W13-DRAFTFP8 landed (merged): grouped FP8 draft MoE, C_draft −0.158 ms/pass (≈+0.64–1.09 t/s projected)
+
+- 80 launches + 1 host readback → 3 launches (device route resolver + grouped gate/up with silu*up epilogue +
+  grouped down; bit-identical arithmetic). Identity gates pass (mtp_verify/mtp_draft identity, digest ×2
+  dc85c99fe0092e4d, ids, tests).
+- **C_draft Δ = −0.14…−0.19 ms/pass (mean −0.158)** over 6 interleaved mtp_measure pairs k=1/2/4 on A/B;
+  mtp_draft clean step median 1.39 → 1.22 ms.
+- Projected round Δ −0.32…−0.79 ms → **+0.64…+1.09 t/s** (A 71.38→72.27, B 68.12→68.99, struct 55.76→56.40)
+  — ~half the +1.7–2.2 projection (draft pass is dominated by the draft layer, 2 blocking uploadRawAt
+  copies, and the 0.63–0.73 ms band rendezvous, not MoE launch grouping).
+- W13-D1ROWS now running its gate session on the lock (2:40 in).
