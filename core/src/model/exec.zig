@@ -12936,15 +12936,18 @@ pub const Model = struct {
             );
         } else {
             assert(tokens < gemv.tile_tokens);
-            // A `k + 1`-row verify takes the **split** grid: the full-width
-            // grid puts 32 rows in a block, which leaves the attention's
-            // 640-row `out_proj` on 20 blocks of a 36-SM card and its 512-row
-            // `k`/`v` on 16, and the rows form is latency-bound rather than
-            // byte-bound there. Every output word is the full grid's (pinned by
-            // `the split int8 f32x rows gemv is bit-identical to the whole-block
-            // grid`); one row keeps the whole-block grid the decode step has
-            // always measured.
-            if (tokens > 1 and tokens <= gemv.shared_tokens_max) {
+            // A `k + 1`-row verify takes the **split** grid for a small `n`: the
+            // full-width grid puts 32 rows in a block, which leaves the
+            // attention's 640-row `out_proj` on 20 blocks of a 36-SM card and its
+            // 512-row `k`/`v` on 16, and the rows form is latency-bound rather
+            // than byte-bound there. Every output word is the full grid's (pinned
+            // by `the split int8 f32x rows gemv is bit-identical to the
+            // whole-block grid`); one row keeps the whole-block grid the decode
+            // step has always measured, and a wide `n` keeps it because the
+            // grid is no longer the cost (`gemv.rows_split_max_n`).
+            if (tokens > 1 and tokens <= gemv.shared_tokens_max and
+                shape.n <= gemv.rows_split_max_n)
+            {
                 try gemv.launchGemvQ8RowsF32xSplit(
                     &self.gemv_kernels,
                     &self.ple.stream,

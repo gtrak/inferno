@@ -3082,6 +3082,18 @@ pub fn launchGemvQ8RowsTiled(
 /// pass over the weight, 61-62 registers a thread, no shared memory.
 pub const shared_tokens_max: u32 = 9;
 
+/// Most output rows for which the f32-activation rows gemv takes the split grid
+/// (`split_rows_per_block` rows a block) at the decode form's rows.
+///
+/// The split grid exists for a **small** `n`: the attention's `out_proj` (640
+/// rows) and `k`/`v` (512) are 20 and 16 blocks of 32 rows on a 36-SM card, so
+/// 16 SMs idle, and the rows form is latency-bound there. At the shared
+/// expert's 2,560-row `down` the whole-block grid is already 80 blocks and the
+/// split grid measured **6 % slower** in the engine's family table (0.156 ->
+/// 0.166 ms on rank 0 at three rows), so the bound is where the block count
+/// stops being the cost.
+pub const rows_split_max_n: u32 = 640;
+
 /// Launches `gemv_q8_rows_shared_f32`: the head's f32 product over `rows`
 /// BF16 activation rows with the band shared across them, one accumulator a
 /// row - the `k + 1`-row verify form of `launchGemvQ8RowsF32`.
