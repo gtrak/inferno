@@ -2960,7 +2960,8 @@ fn checkRowsInjectionFolded(
     const injection_device = try uploadF32(gpu, injection_values);
     const bf16_x = try uploadBf16(gpu, activation_bf16);
     const f32_x = try uploadF32(gpu, activation_f32);
-    const y_bytes: u64 = @as(u64, rows) * hidden * (if (bf16_out) 2 else 4);
+    const element_bytes: u64 = if (bf16_out) 2 else 4;
+    const y_bytes: u64 = @as(u64, rows) * hidden * element_bytes;
     const widen_bytes: u64 = @as(u64, rows) * hidden * 4;
 
     // The two launches the engine runs today: the product over every row, then

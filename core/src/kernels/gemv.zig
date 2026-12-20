@@ -11773,7 +11773,8 @@ fn checkQ8RowsInjectedAgrees(
     }
     try harness.stream.synchronize();
 
-    const expected_y = try allocator.alloc(u16, elements * (if (bf16_out) 1 else 2));
+    const output_words: usize = if (bf16_out) 1 else 2;
+    const expected_y = try allocator.alloc(u16, elements * output_words);
     defer allocator.free(expected_y);
     const measured_y = try allocator.alloc(u16, expected_y.len);
     defer allocator.free(measured_y);
