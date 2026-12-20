@@ -1932,3 +1932,21 @@ Night lanes (all deepseek-flash off trunk 25dce60):
 - **Measured C_draft Δ: median −0.100 ms/pass** (control 1.23 → arm 1.13; module 0.49→0.39; band 0.74→0.74;
   5 pairs −0.10…−0.11). Projected served: A +0.62, B +0.60, structured +0.45 t/s.
 - Residual draft items: uploads pair (~0.011 ms), band sync/launch ≤57 µs; the band argmax_dl at 99 % roofline.
+
+## 06:45 (12-20) — W14-A2ROWS merged (9882165) + the MEASURED served baseline on the merged trunk
+
+- **Served baseline (control binary 25dce60 = stack + D1ROWS + DRAFTFP8), medians of 6:**
+  off 52.83/52.64/50.37; mtp k=1 66.37/65.68/62.11; **mtp k=2 68.85 / 86.39 / 59.53**;
+  **k=2 adaptive 76.80 / 73.27 / 59.80** (A/B/structured); bracket off 52.77/52.52/50.33.
+  Adaptive round walls A 29.95 / B 31.39 / structured 34.56 ms. vs W13-KDEPTH (71.38/68.12/55.76):
+  **+5.42 / +5.15 / +4.04 t/s** — the D1ROWS+DRAFTFP8 gains are confirmed on the served harness.
+- **W14-A2ROWS (code 3b64566, note ceb9e06): A2 no-sync extended to the rows path — MEASURED PARITY**:
+  Δverify k=1 −0.224, k=2 +0.001, k=4 +0.145 ms → projected +0.29/+0.16/+0.13 t/s; default OFF;
+  miss gate fails on a fresh prompt as A2 (46.56 cold fetches/token, 27/27 retried). Also fixes a
+  grouped-grid defect exposed pre-fix (device-counted rows kernels reading `distinct` from status[1]).
+  Conclusion: A2-rows is NOT a lever; keep `INFERNO_ROUTE_SPECULATIVE` OFF.
+- Merged with a gemv.cu conflict resolution: kept ROUTEDROWS' m==3 body dispatch, routed every body call
+  through A2ROWS' (block_start, block_stride) signature. test-cpu 0, release build green.
+- Note: `test-gemm-gemv` has 9 pre-existing int8/q8 failures on trunk (also seen by W14-RAWBASE) to bisect.
+- Merged since the baseline binary (not yet served-measured): ROUTEDROWS (proj +2.1/+1.8/+1.4), RAWBASE
+  (−0.12 ms raw), DRAFT2 (+0.62/+0.60/+0.45) → projected current served ~79.5 / 75.7 / 61.6.
