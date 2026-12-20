@@ -8,9 +8,15 @@
 //!
 //! 1. **Suffix** (`INFERNO_SUFFIX_DRAFT`, default `0`): when the trailing
 //!    history has an earlier occurrence of at least `suffix_min_match` tokens,
-//!    the continuation that followed that occurrence is the round's drafts. No
-//!    model pass: [`super::suffix::SuffixDrafter`] is a pure function of the
-//!    stream. Structured output (JSON, tool calls, code) is where it pays.
+//!    the continuation that followed that occurrence is the round's drafts —
+//!    as far as every other occurrence of the same gram agrees with it, and
+//!    nothing at all when they disagree on the next id
+//!    ([`super::suffix::SuffixDrafter`]'s agreement bound: a gram the history
+//!    shows more than one continuation for is a gram the history says is
+//!    variable). No model pass: the drafter is a pure function of the stream.
+//!    Structured output (JSON, tool calls, code) is where it pays, and the
+//!    agreement bound is what keeps a round from spending `suffix_depth` verify
+//!    rows on the continuation of a *differing* field.
 //! 2. **MTP** (`INFERNO_MTP_K`, default `0`, proposed at `INFERNO_MTP_DRAFT`,
 //!    default `INFERNO_MTP_K`): the draft module's `k` chained passes
 //!    ([`super::mtp::run_mtp_round`]).

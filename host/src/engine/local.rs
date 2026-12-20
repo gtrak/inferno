@@ -123,7 +123,8 @@ use crate::cache::{
     BlockPayload, CacheBudget, CacheConfig, CacheShape, HitPlan, PrefixCache, RowBytes,
 };
 use crate::engine::drafter::{
-    DraftedRound, DrafterPortfolio, MtpSeed, RoundDevice, SpeculationConfig, run_drafted_round,
+    DraftedRound, DrafterKind, DrafterPortfolio, MtpSeed, RoundDevice, SpeculationConfig,
+    run_drafted_round,
 };
 use crate::engine::loaded::{BlockBytes, Checkpoint, OpenReport, Sequence, StepReport};
 use crate::engine::mtp::{MTP_K_MAX, MtpRound, RoundError, RoundOutcome};
@@ -376,6 +377,8 @@ impl Engine for LocalEngine {
             "inferno_gpu_local_cache_sessions": cache.sessions.load(Ordering::Relaxed),
             "inferno_gpu_local_cache_ladder": cache.ladder.load(Ordering::Relaxed),
             "inferno_gpu_local_spec_rounds": spec_rounds,
+            "inferno_gpu_local_spec_suffix_rounds":
+                spec.suffix_rounds.load(Ordering::Relaxed),
             "inferno_gpu_local_spec_drafts": spec_drafts,
             "inferno_gpu_local_spec_accepted": spec_accepted,
             "inferno_gpu_local_spec_emitted": spec_emitted,
@@ -549,6 +552,10 @@ struct SpecCounters {
     verify_ns: AtomicU64,
     /// Wall of the draft module's KV fill over the prompts.
     draft_prefill_ns: AtomicU64,
+    /// Rounds the suffix drafter proposed the drafts for (the rest ran the
+    /// module or a plain step): the served counterpart of the offline
+    /// evaluator's matched-round count.
+    suffix_rounds: AtomicU64,
     /// Rounds that reached draft position `i` (every draft before it stood).
     position_tested: [AtomicU64; MTP_K_MAX],
     /// Rounds where draft position `i` itself stood.
@@ -582,6 +589,9 @@ impl SpecCounters {
             if (index as u64) < stood {
                 self.position_accepted[index].fetch_add(1, Ordering::Relaxed);
             }
+        }
+        if round.kind == DrafterKind::Suffix {
+            self.suffix_rounds.fetch_add(1, Ordering::Relaxed);
         }
         self.rounds.fetch_add(1, Ordering::Relaxed);
         self.drafts.fetch_add(depth, Ordering::Relaxed);

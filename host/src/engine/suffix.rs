@@ -27,6 +27,16 @@
 //! else is exact: the hash only selects candidates, every candidate's gram is
 //! compared token for token, and every extension step compares actual ids.
 //!
+//! **The drafts are bounded by agreement, not by the winner alone**
+//! ([`SuffixDrafter::agreed_prefix`]): a trailing gram that occurs more than
+//! once with *different* continuations is a gram the history says is variable,
+//! so only the prefix the occurrences agree on is drafted — and when they
+//! disagree on the very next id, nothing is proposed and the portfolio falls
+//! through to the module or a plain step. Without that bound a round spent
+//! `drafts` verify rows on the continuation of a differing field and kept none
+//! of them: on the served structured prompt half of the matched rounds did
+//! exactly that (`.agents/tasks/w15-structdraft-2026-12-20.md`).
+//!
 //! **Determinism.** A pure function of the history and the config: no clock, no
 //! randomness, and no iteration over a hash map's order (the candidate list is
 //! a `VecDeque` in insertion order), so every rank of a layer split proposes
@@ -139,8 +149,9 @@ impl SuffixDrafter {
 
     /// Proposes the continuation of the longest trailing suffix that occurs
     /// earlier in the history, or `None` when the drafter is off, the history
-    /// is too short, or no earlier occurrence of a `min_match`-token suffix has
-    /// a continuation left inside the history.
+    /// is too short, no earlier occurrence of a `min_match`-token suffix has a
+    /// continuation left inside the history, or the occurrences disagree on the
+    /// id that follows ([`Self::agreed_prefix`]).
     pub fn propose(&self) -> Option<SuffixMatch> {
         if self.config.drafts == 0 {
             return None;
@@ -193,13 +204,72 @@ impl SuffixDrafter {
             }
         }
         let (take, matched, end) = best?;
+        let agreed = self.agreed_prefix(ends, trailing, end, take, min_match);
+        if agreed == 0 {
+            return None;
+        }
         assert!(matched >= min_match && matched <= self.config.max_match);
-        assert!(take >= 1 && take <= self.config.drafts);
+        assert!(agreed <= take && agreed <= self.config.drafts);
         Some(SuffixMatch {
             matched,
             occurrence_end: end,
-            drafts: self.tokens[end + 1..end + 1 + take].to_vec(),
+            drafts: self.tokens[end + 1..end + 1 + agreed].to_vec(),
         })
+    }
+
+    /// How many of the chosen occurrence's `take` drafted tokens the rest of
+    /// the trailing gram's occurrences agree with.
+    ///
+    /// **The agreement bound.** A gram that occurs more than once with
+    /// different continuations is a gram the history says is *variable* — a
+    /// JSON field's value, a row's differing cell — and a draft past the point
+    /// where the occurrences part is a guess the round pays rows to verify and
+    /// cannot keep. So position `j` of the continuation is drafted only when
+    /// every occurrence that *reaches* that position holds the same token
+    /// there; an occurrence too close to the history's end to reach it does not
+    /// vote. The first disagreement ends the proposal, and a disagreement at
+    /// position 0 proposes nothing at all: the drafter falls through to the
+    /// module (portfolio) or to a plain step instead of spending `drafts`
+    /// verify rows on ids the history already contradicts.
+    ///
+    /// Measured on the served structured prompt (`.agents/tasks/\
+    /// w15-structdraft-2026-12-20.md`): of the rounds that matched, half
+    /// drafted the continuation of a *differing* field and kept nothing, at 5
+    /// verify rows each; they are plain steps now.
+    fn agreed_prefix(
+        &self,
+        ends: &VecDeque<u32>,
+        trailing: &[u32],
+        end: usize,
+        take: usize,
+        min_match: usize,
+    ) -> usize {
+        assert!(take >= 1, "a proposal carries a draft");
+        assert!(!trailing.is_empty(), "a trailing gram has a token");
+        let count = self.tokens.len();
+        let mut agreed = 0usize;
+        while agreed < take {
+            let wanted = self.tokens[end + 1 + agreed];
+            for &position in ends.iter() {
+                let other = usize::try_from(position).expect("a history position");
+                if other + 1 >= count {
+                    continue;
+                }
+                if !self.tokens[other + 1 - min_match..=other].eq(trailing) {
+                    continue;
+                }
+                // An occurrence that ends too near the history's end to reach
+                // this position has nothing to say about it.
+                if other + 1 + agreed >= count {
+                    continue;
+                }
+                if self.tokens[other + 1 + agreed] != wanted {
+                    return agreed;
+                }
+            }
+            agreed += 1;
+        }
+        agreed
     }
 }
 
@@ -258,10 +328,9 @@ mod tests {
     #[test]
     fn the_longest_suffix_match_wins() {
         let mut drafter = enabled(2, 2);
-        // `7 8` occurs just before the tail, `5 6 7 8` earlier still; the
-        // tail's last four tokens are `5 6 7 8`? No: the tail is `5 6 7 8 5 6 7 8`,
-        // so the longest trailing suffix with an earlier occurrence is `5 6 7 8`
-        // (the earlier copy), not the one-token-shorter `6 7 8`.
+        // The tail is a verbatim repeat of the earlier block, so the only
+        // occurrence of the two-token tail gram that reaches a continuation is
+        // the earlier copy: `5 6 7 8` matches and its continuation is drafted.
         drafter.push_all(&[5, 6, 7, 8, 5, 6, 7, 8]);
         let found = drafter.propose().expect("the block repeats");
         assert_eq!(found.matched, 4);
@@ -274,18 +343,59 @@ mod tests {
         assert_eq!(found.drafts, vec![8, 9]);
     }
 
-    /// Equal-length matches keep the more recent occurrence.
+    /// One `min_match`-gram with two *different* continuations is a gram the
+    /// history says is variable: the drafter has no evidence for the next id and
+    /// proposes nothing, however recent an occurrence is.
     #[test]
-    fn equal_length_matches_keep_the_most_recent_occurrence() {
+    fn occurrences_that_disagree_on_the_next_id_propose_nothing() {
         let mut drafter = enabled(2, 3);
         // `9 8 7` ends at index 2 (continuation `6 5`) and at index 7
-        // (continuation `4 3`); the tail ends with `9 8 7`, and the extension
-        // backwards stops at the history's start and the diverging neighbours.
+        // (continuation `4 3`); the tail ends with `9 8 7`.
         drafter.push_all(&[6, 5, 9, 8, 7, 6, 5, 9, 8, 7, 4, 3, 9, 8, 7]);
-        let found = drafter.propose().expect("two occurrences exist");
+        assert_eq!(
+            drafter.propose(),
+            None,
+            "the two occurrences disagree on the id after the gram"
+        );
+    }
+
+    /// Occurrences that agree keep the most recent one as the occurrence: the
+    /// fresher context names the same continuation either way.
+    #[test]
+    fn agreeing_occurrences_keep_the_most_recent_occurrence() {
+        let mut drafter = enabled(2, 3);
+        // `9 8 7` ends at index 2 (followed by `4 3 6 5`) and at index 9
+        // (followed by `4 3`): both continuations are the same two tokens.
+        drafter.push_all(&[9, 8, 7, 4, 3, 6, 5, 9, 8, 7, 4, 3, 9, 8, 7]);
+        let found = drafter.propose().expect("both occurrences agree");
         assert_eq!(found.matched, 3);
         assert_eq!(found.occurrence_end, 9, "the more recent occurrence");
         assert_eq!(found.drafts, vec![4, 3]);
+    }
+
+    /// A draft stops where two occurrences of the trailing gram part company,
+    /// and the occurrence too close to the history's end to reach a later
+    /// position does not veto it.
+    #[test]
+    fn the_drafts_stop_where_the_occurrences_part_company() {
+        let mut drafter = enabled(4, 2);
+        // `7 8` ends at index 1 (continuation `9 1 2 3`) and at index 7
+        // (continuation `9 1 4`): they agree on `9 1` and differ at `4`, and the
+        // tail `7 8` itself is the third occurrence with no continuation.
+        drafter.push_all(&[7, 8, 9, 1, 2, 3, 7, 8, 9, 1, 4, 7, 8]);
+        let found = drafter.propose().expect("the two occurrences agree twice");
+        assert_eq!(found.drafts, vec![9, 1], "the agreed prefix only");
+        // A repeating block whose earlier occurrence is shorter than `drafts`
+        // still drafts the full depth: past its own end an occurrence has no
+        // token to vote with.
+        let mut cyclic = enabled(4, 2);
+        cyclic.push_all(&[1, 2, 3, 1, 2, 3, 1, 2]);
+        let found = cyclic.propose().expect("the cycle repeats");
+        assert_eq!(
+            found.drafts,
+            vec![3, 1, 2, 3],
+            "a periodic history drafts the whole depth"
+        );
     }
 
     /// No earlier occurrence of a `min_match`-token suffix: no proposal.
@@ -385,24 +495,30 @@ mod tests {
     }
 
     /// A shorter match with a full continuation beats a longer one that ends
-    /// too close to the history's end to supply the drafts.
+    /// too close to the history's end to supply the drafts — and a trailing gram
+    /// that repeats itself is two occurrences that disagree on the id after it,
+    /// which earns nothing.
     #[test]
     fn more_continuation_beats_a_longer_match_that_runs_out() {
-        // The trailing gram `10 11 12` occurs at index 3..=5 (seven tokens of
-        // continuation) and at index 8..=10 (three tokens of continuation, and
-        // its match extends one token further backwards). The round verifies
-        // the ids it gets: four drafts from the earlier occurrence beat three
-        // from the longer match.
-        let mut drafter = enabled(4, 3);
-        drafter.push_all(&[7, 8, 9, 10, 11, 12, 13, 12, 10, 11, 12, 10, 11, 12]);
-        let found = drafter.propose().expect("both occurrences are matches");
+        // `10 11 12` occurs at index 3..=5 (continuation `13 12 10 11`) and at
+        // index 8..=10 (continuation `10 11 12` — the gram running into a copy
+        // of itself): the two disagree on the id after it, so nothing is
+        // proposed.
+        let mut ambiguous = enabled(4, 3);
+        ambiguous.push_all(&[7, 8, 9, 10, 11, 12, 13, 12, 10, 11, 12, 10, 11, 12]);
         assert_eq!(
-            found.drafts,
-            vec![13, 12, 10, 11],
-            "the occurrence with four tokens of continuation wins"
+            ambiguous.propose(),
+            None,
+            "the occurrences disagree on the id after `10 11 12`"
         );
-        assert_eq!(found.matched, 3);
-        assert_eq!(found.occurrence_end, 5);
+        // Two agreeing occurrences whose continuations both span the draft
+        // depth: the longer match names the occurrence.
+        let mut drafter = enabled(4, 3);
+        drafter.push_all(&[1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3]);
+        let found = drafter.propose().expect("both occurrences agree");
+        assert_eq!(found.matched, 8, "the tail repeats two tokens of the block");
+        assert_eq!(found.occurrence_end, 7);
+        assert_eq!(found.drafts, vec![4, 5, 1, 2]);
     }
 
     /// A JSON-shaped transcript: the boilerplate of the previous record is

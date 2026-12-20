@@ -1,8 +1,14 @@
 //! **The drafted decode loop's end-to-end measurement over HTTP** (SRV-6,
-//! `PLAN-production-server-2026-12-18.md` §6): speculation off against fixed
-//! MTP depths k = 1, 2, 3, 4, 8, the k = 2 adaptive arm, and the off control
-//! bracketed at the start, middle and end, on prompt A, prompt B and the
-//! structured (repeated-JSON) prompt.
+//! `PLAN-production-server-2026-12-18.md` §6): the speculation-off control
+//! against the trunk's production config (`mtp k=2 adaptive`), the suffix
+//! drafter alone at k=4, and the portfolio's `auto` order (suffix → MTP → plain),
+//! on prompt A, prompt B and the structured (repeated-JSON) prompt.
+//!
+//! W15-STRUCTDRAFT (`lane/w15-structdraft`) owns this window: it prices the
+//! suffix drafter's **agreement bound** (`.agents/tasks/w15-structdraft-\
+//! 2026-12-20.md`) on the served path, and prints the structured prompt's
+//! control text and its ids so the offline evaluator can be run over the exact
+//! stream the served loop produced.
 //!
 //! **What it measures.** One streamed greedy `/v1/chat/completions` per sample:
 //! `TTFT` is the wall from the request being written to the first content
@@ -101,21 +107,37 @@ fn load_average() -> String {
         .unwrap_or_else(|| "?".to_owned())
 }
 
-/// A fixed-depth MTP arm: the module drafts `k` ids every round, no suffix.
-fn fixed_mtp(k: u32) -> SpeculationConfig {
+/// The arm's drafter config: what the window prices.
+///
+/// * `off` — the speculation-off control.
+/// * `mtp k=2 adaptive` — the trunk's production config, the arm the suffix
+///   drafter has to beat.
+/// * `suffix k=4` — the suffix drafter alone: no model pass, a plain step where
+///   the history does not repeat.
+/// * `auto` — the portfolio's order (suffix when it has a proposal, else the
+///   module at k = 2 adaptive, else a plain step).
+fn suffix_only(depth: u32) -> SpeculationConfig {
     SpeculationConfig {
         enabled: true,
-        k,
+        k: 0,
         adaptive: false,
-        drafter: DrafterChoice::Mtp,
+        drafter: DrafterChoice::Suffix,
+        suffix_depth: depth,
+        suffix_min_match: 3,
+    }
+}
+
+fn auto() -> SpeculationConfig {
+    SpeculationConfig {
+        enabled: true,
+        k: 2,
+        adaptive: true,
+        drafter: DrafterChoice::Auto,
         suffix_depth: 4,
         suffix_min_match: 3,
     }
 }
 
-/// The arms of the depth sweep: the control, fixed MTP depths 1/2/3/4/8, the
-/// k = 2 adaptive arm, and the control again between and after them so the
-/// window's drift is visible twice (rule 16).
 fn arms() -> Vec<(&'static str, SpeculationConfig)> {
     let adaptive = SpeculationConfig {
         enabled: true,
@@ -127,14 +149,10 @@ fn arms() -> Vec<(&'static str, SpeculationConfig)> {
     };
     vec![
         ("off", SpeculationConfig::default()),
-        ("mtp k=1", fixed_mtp(1)),
-        ("mtp k=2", fixed_mtp(2)),
         ("mtp k=2 adaptive", adaptive),
-        ("off (bracket A)", SpeculationConfig::default()),
-        ("mtp k=3", fixed_mtp(3)),
-        ("mtp k=4", fixed_mtp(4)),
-        ("mtp k=8", fixed_mtp(8)),
-        ("off (bracket B)", SpeculationConfig::default()),
+        ("suffix k=4", suffix_only(4)),
+        ("auto", auto()),
+        ("off (bracket)", SpeculationConfig::default()),
     ]
 }
 
@@ -561,6 +579,22 @@ async fn the_drafted_arms_serve_the_control_text_and_the_window_reports_their_wa
                         );
                     }
                     None => {
+                        if prompt.name == "structured" {
+                            // The exact stream the drafted arms must reproduce:
+                            // the offline suffix evaluator runs over these ids.
+                            let ids = tokenizer
+                                .encode(&sample.text)
+                                .expect("the control text re-encodes");
+                            eprintln!("  control structured text: {:?}", sample.text);
+                            eprintln!(
+                                "  control structured ids ({}): {}",
+                                ids.len(),
+                                ids.iter()
+                                    .map(u32::to_string)
+                                    .collect::<Vec<String>>()
+                                    .join(",")
+                            );
+                        }
                         control.insert(prompt.name, (sample.text.clone(), sample.tokens));
                     }
                 }
@@ -628,6 +662,11 @@ async fn the_drafted_arms_serve_the_control_text_and_the_window_reports_their_wa
                     &before_samples,
                     "inferno_gpu_local_spec_draft_prefill_ns",
                 ) / 1e6;
+                let suffix_rounds = metric_delta(
+                    &after_samples,
+                    &before_samples,
+                    "inferno_gpu_local_spec_suffix_rounds",
+                );
                 let rounds_per_request = rounds / SAMPLES as f64;
                 let streamed_tokens = f64::from(tokens.saturating_sub(1));
                 let t_stream = streamed_tokens / rounds_per_request;
@@ -659,7 +698,8 @@ async fn the_drafted_arms_serve_the_control_text_and_the_window_reports_their_wa
                      drafts {drafts:.0}, accepted {accepted:.0}, emitted {emitted:.0}, \
                      accept {:.3}, depth {:.2}, T_stream {t_stream:.3}, T_count {t_count:.3}, \
                      T_model {:.3}, round {round_ms:.2} ms, draft/rd {:.2} ms, verify/rd {:.2} ms, \
-                     refills {refills:.0} ({:.3} ms), draft prefill {prefill_ms:.1} ms; positions{positions}",
+                     refills {refills:.0} ({:.3} ms), draft prefill {prefill_ms:.1} ms, \
+                     suffix rounds {suffix_rounds:.0}/{rounds:.0}; positions{positions}",
                     prompt.name,
                     if drafts > 0.0 { accepted / drafts } else { 0.0 },
                     depth,
