@@ -2128,3 +2128,22 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   is elsewhere: **W16-QSAATTN's `qsa_attention` rows form (−0.6 ms, in flight on the lock now: sessionC
   verify walls k=1/2/4 + paired KLD at --kld-t 3 --chunks 30 with INFERNO_MTP_K=2; T=66 vacuity proven
   byte-identical rows.tsv)** or the draft wall (2.81 ms).
+
+## 15:55 (12-20) — W16-QSAATTN merged (feb5a99, default OFF): the qsa_attention rows form is not lossless and backward — 1-ulp arithmetic breaks prompt A's warm loop
+
+- `INFERNO_QSA_ATTN_ROWS=1` routes decode-form 2..9 rows qsa attention via `attn_prefill_rows`
+  (one launch a layer, grid (rows, kv_heads), KV read direct, no gather). NOT bit-identical: 1 bf16
+  ulp (1218/12288, 1874/18432, 2968/30720 words at rows 2/3/5, max abs 9.77e-4).
+- **T=66 gate is vacuous for this switch** (proved by execution: `--chunks 1 --kld-t 66` off vs on,
+  rows.tsv md5 72cd359b… identical). KLD arm run where it applies: `--chunks 30 --kld-t 3 --warmup 1`
+  with `INFERNO_MTP_K=2` — ctl 0.06062, arm 0.06220, Δ +0.001584, SE 0.001163, z +1.36,
+  CI [−0.000630, +0.003921] (7,650 rows), top-1 93.32→93.54 %. mtp_verify ids RED at k=1/2/3.
+- **Speed: slower.** Kernel itself won (qsa_attn family 0.14→0.03 ms, 4.7×; device sum 9.12→8.95)
+  but fixed-id verify walls (r1): k=1 23.31→23.09, k=2 27.29→27.56, k=4 37.25→37.71. In
+  `mtp_measure` (prompt A) the 1-ulp flip breaks the control's degenerate warm loop → cold fetches:
+  k=2 verify 62.74→65.48 ms, tok/s 45.95→24.88; k=1 47.53→89.63. At fixed ids wall/fetches match.
+- **Crossing 100 is elsewhere.** After ATTNROW+PAIRSPLIT, B ≈ 97.2–97.5, needs ~−0.5…−0.75 ms/round
+  (or +0.12 T). Remaining itemised pools: hyper down rows 0.407 ms (residual of W15-HYPERROW's 1.710
+  excess), `.attn` residual injection (+0.172, +48 launches, fold work priced in W16-VERIFYFORM §7),
+  `gdn_decode_reg_state_rows` fixed 0.243, `moe_route_resolve` fixed 0.180, ple rows 0.29, shared
+  0.31. Dispatched: **W17-ATTNFOLD** (slot-15), **W17-HYPERDOWN** (slot-16), **W17-PLESHARED** (slot-18).
