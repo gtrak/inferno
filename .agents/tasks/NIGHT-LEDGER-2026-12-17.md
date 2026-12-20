@@ -1918,3 +1918,17 @@ Night lanes (all deepseek-flash off trunk 25dce60):
   (gemv_q8_rows_f16 0.415 at bench floor; hyper_up 0.424 / 0.303 vs its 435 floor) — neither a bounded fix.
 - **Gap census (arm)**: **1.4925 ms** (was 2.90); largest remaining seam = **route readback ≈ 0.50 ms**
   (48 × 10.4 µs; A2-rows targets it); 900 sub-2µs transitions = 0.652 ms.
+
+## 06:25 (12-20) — W14-DRAFT2 merged (7468514): one-launch BF16 qsplit q_proj for draft attention — C_draft −0.100 ms/pass
+
+- Decomposition of the 1.23 ms/pass draft pass: layer kernel ~0.79 ms (attention block 441 µs of which **48
+  `ple_project_bf16_rows` launches for the BF16 q_proj = ~0.24 ms**; MoE 214 µs; front 91 µs), band
+  rendezvous 0.44 ms (`argmax_dl` 381.6 µs = lm_head band GEMV at 418 GB/s = 99 % roofline), uploads 10.8 µs
+  (pure), host launch issue 0.41 ms mostly overlapped.
+- Landed: `ple_project_bf16_qsplit` (one launch 1536 blocks × 256 threads) replaces 48 launches (2×heads),
+  bit-identical fmaf/shfl order; byte-identity test added.
+- Gates: test-cpu 0; host lib 211 passed; mtp_verify k=3 guard bands both pass; digest dc85c99fe0092e4d ×2;
+  64-step ids identical; perfbench median 1217.293 ms (18.86 ms/token).
+- **Measured C_draft Δ: median −0.100 ms/pass** (control 1.23 → arm 1.13; module 0.49→0.39; band 0.74→0.74;
+  5 pairs −0.10…−0.11). Projected served: A +0.62, B +0.60, structured +0.45 t/s.
+- Residual draft items: uploads pair (~0.011 ms), band sync/launch ≤57 µs; the band argmax_dl at 99 % roofline.
