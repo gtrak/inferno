@@ -1870,3 +1870,24 @@ Goal stays basalt production 100+ t/s (measured 101.8 / 161–184 / 104–121). 
 - Together with DRAFTFP8 (+0.64–1.09): **A ~76.3, B ~72–73, structured ~59.2–59.5 t/s** (from the 71/67/55
   baseline) — still ~0.72–0.76× of 100.
 - Residuals: A2 not extended to rows; miss layers re-run the shared-expert launch (recoverable); k=4 −0.76.
+
+## 03:30 (12-20) — operator to bed: "what's the plan to beat basalt" → 4 lanes dispatched (W14)
+
+State at bedtime: trunk 25dce60 — raw 18.98 ms/token (52.7 t/s); KLD 0.05581 (B-RN, parity within CI);
+served production measured pre-D1ROWS/DRAFTFP8: A 71.0 / B 67.1 / structured 55.5 t/s (adaptive MTP k=2);
+after D1ROWS (+4.2/+3.9/+3.1 projected) + DRAFTFP8 (+0.64–1.09): ~76.3 / 72.5 / 59.3 t/s (projected).
+Target: basalt served spec-8 — prose 101.8–102.7, conv 104.5–121, struct 161–184.5 measured (published 121/203/102).
+
+Path to 100 on prose: A round 30.6 ms → ~22.8 ms (need −7.8): raw base 19.1→17 (−2.1); verify excess
+9.6→~5 (−4.6: routed 3.62, hyper 1.67, gdn 1.41, qsa_proj 0.77, indexer 0.55, qsa_attn 0.47, shared 0.31,
+ple 0.29); draft ~2.0→1.0 (−1.0); host 0.47. Structured needs the suffix/drafter acceptance (their
+161–184 = 98 % accept at T 7.74; ours 42–64 %).
+Night lanes (all deepseek-flash off trunk 25dce60):
+- **W14-A2ROWS** (slot-20 `ed6e4736`): served-harness baseline on merged trunk + extend A2 (no-sync
+  route) to the rows path (rows_status read at finishFiniteness; retry on miss) + gates + Δverify.
+- **W14-ROUTEDROWS** (slot-16 `7d7506ed`): attribute the routed 3.62 ms verify excess (union bytes vs
+  kernel vs host) and attack it (rows-specialised grouped GEMV, batch capacity, silu fusion).
+- **W14-DRAFT2** (slot-19 `0bc9c020`): draft pass residuals — the two blocking uploadRawAt copies,
+  the 0.63–0.73 ms band rendezvous, the draft layer.
+- **W14-RAWBASE** (slot-15 `a127dbf3`): fresh corrected in-situ audit; selection readback 0.18,
+  device transitions 0.65, bf16_rows grid, and any in-kernel room ≥0.38 ms.
