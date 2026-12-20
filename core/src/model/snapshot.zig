@@ -260,6 +260,13 @@ pub const Snapshot = struct {
 /// state they hold at each row boundary into this region when it is asked for;
 /// nothing is recomputed on a restore.
 ///
+/// **Every row but the last.** A round restores only when a draft failed, to the
+/// row its last standing draft ended on (`host/src/engine/mtp.rs`'s
+/// `run_round`), so the row it never asks for is the last one: the state after
+/// the last row is the live state the forward leaves in place. No shadow is
+/// written for it — one full recurrent tile a head a layer of traffic nothing
+/// reads (118 MB a verify forward across the 36 layers).
+///
 /// **What a row holds.** One contiguous slot per owned GatedDeltaNet layer — its
 /// conv ring and its recurrent state in `Snapshot`'s own order — and, on the
 /// rank that owns the PLE block, its conv ring. The n-gram stream is host state
@@ -293,8 +300,9 @@ pub const RowPoints = struct {
     ple_conv_bytes: u64 = 0,
     /// The n-gram stream after each row (host state), when the block is owned.
     streams: [rows_max]ple.IdStream = undefined,
-    /// Rows the last verify captured, and the position its first row was
-    /// appended at: row `m` is the state at `start + m + 1`.
+    /// Rows the last verify captured (its row count minus the last row), and
+    /// the position its first row was appended at: row `m` is the state at
+    /// `start + m + 1`.
     captured: u32 = 0,
     start: u32 = 0,
 

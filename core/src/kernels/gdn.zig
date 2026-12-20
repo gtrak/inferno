@@ -852,7 +852,10 @@ pub fn launchDecode(
 /// Row `r`'s state starts `base + r * stride_bytes`; `base == 0` is no capture
 /// and is the ordinary path. The store is folded into the update's own register
 /// loop in `gdn_decode_reg_state_rows`, so a capture costs one store a register
-/// per row.
+/// per row. **Every row but the last is captured**: the state after the last
+/// row is the live state the kernel writes in place, and a round never rewinds
+/// to it (`gdn.cu`'s `gdn_decode_reg_state_rows`). The per-row loop below (a
+/// shape the register form does not serve) still copies every row it runs.
 pub const RowStateShadow = struct {
     base: cuda_driver.DevicePtr = 0,
     /// Bytes between one row's state and the next.
@@ -929,10 +932,11 @@ pub fn launchDecodeRows(
         // This path launches a row at a time, so the row's state is in the
         // live buffer when its launch is queued: the shadow is one copy on a
         // stream `launchDecode` did not run on, so the copy waits for a fence.
-        if (shadow.active()) {
+        // Every row but the last, the rows kernel's own rule.
+        if (shadow.active() and row + 1 < shape.tokens) {
             try copyRowState(stream, tensors.state, shadow, row, state_bytes);
         } else {
-            assert(!shadow.active());
+            assert(!shadow.active() or row + 1 == shape.tokens);
         }
     }
     assert(row == shape.tokens);
@@ -1469,6 +1473,17 @@ const Harness = struct {
         try harness.stream.synchronize();
         harness.staged = 0;
         harness.allocated = 0;
+    }
+
+    /// Rewinds the pinned staging arena alone, after the copies that used it
+    /// have completed: a case whose host reads or writes more than
+    /// `staging_bytes` in total (one whole restore-point shadow) takes them in
+    /// two acts rather than enlarging the arena every other case shares.
+    fn resetStaging(harness: *Harness) !void {
+        assert(harness.staged <= harness.staging.bytes);
+
+        try harness.stream.synchronize();
+        harness.staged = 0;
     }
 };
 
@@ -3745,5 +3760,245 @@ test "the row-batched decode is bit-identical to one launch a row" {
         );
         try std.testing.expectEqual(@as(usize, 0), differing);
         try std.testing.expectEqual(@as(usize, 0), differing_state);
+    }
+}
+
+/// What one row-batched decode with an active restore-point shadow leaves
+/// behind: the live final state and the whole shadow region.
+const DecodeShadowResult = struct {
+    state: []f32,
+    shadow: []f32,
+
+    fn deinit(self: *DecodeShadowResult, allocator: std.mem.Allocator) void {
+        assert(self.state.len > 0);
+        assert(self.shadow.len >= self.state.len);
+        allocator.free(self.state);
+        allocator.free(self.shadow);
+    }
+};
+
+/// Runs `gdn_decode_reg_state_rows` over `shape.tokens` rows with the verify's
+/// per-row shadow active (`RowStateShadow`), and reads the live state and the
+/// shadow back. The last slot starts at `canary`, so it is the canary on return
+/// exactly when the kernel did not write it.
+fn decodeRowsShadowRun(
+    harness: *Harness,
+    allocator: std.mem.Allocator,
+    shape: DeltaShape,
+    inputs: DecodeTestInputs,
+    canary: f32,
+) !DecodeShadowResult {
+    shape.check();
+    assert(decodeRegServes(shape));
+    assert(shape.tokens > 1);
+    assert(inputs.state.len == @as(usize, shape.num_v_heads) * shape.k_head * shape.v_head);
+    assert(inputs.norm_weight.len == shape.v_head);
+
+    const state_elements: usize = @as(usize, shape.num_v_heads) * shape.k_head * shape.v_head;
+    const value_elements: usize = @as(usize, shape.tokens) * shape.num_v_heads * shape.v_head;
+    const key_elements: usize = @as(usize, shape.tokens) * shape.num_k_heads * shape.k_head;
+    const gate_elements: usize = @as(usize, shape.tokens) * shape.num_v_heads;
+    assert(inputs.value.len == value_elements);
+    assert(inputs.gate.len == value_elements);
+    assert(inputs.query.len == key_elements and inputs.key.len == key_elements);
+    assert(inputs.beta.len == gate_elements and inputs.decay.len == gate_elements);
+
+    const query = try harness.upload(f32, inputs.query);
+    const key = try harness.upload(f32, inputs.key);
+    const value = try harness.upload(f32, inputs.value);
+    const beta = try harness.upload(f32, inputs.beta);
+    const decay = try harness.upload(f32, inputs.decay);
+    const state = try harness.upload(f32, inputs.state);
+    const gate = try harness.upload(u16, inputs.gate);
+    const norm_weight = try harness.upload(f32, inputs.norm_weight);
+    const shadow_values = @as(u64, shape.tokens) * state_elements * @sizeOf(f32);
+    const shadow = try harness.allocate(shadow_values);
+    // Only the last slot is prefilled: the slots below it are the kernel's to
+    // write, and the canary is what tells a slot it left alone from one it
+    // wrote.
+    const canary_row = try allocator.alloc(f32, state_elements);
+    defer allocator.free(canary_row);
+    @memset(canary_row, canary);
+    try harness.write(
+        shadow + @as(u64, shape.tokens - 1) * state_elements * @sizeOf(f32),
+        f32,
+        canary_row,
+    );
+    const device_out = try harness.zeros(u16, @intCast(value_elements));
+
+    try launchDecodeRows(
+        &harness.kernels,
+        harness.stream.handle,
+        .{
+            .query = query,
+            .key = key,
+            .value = value,
+            .beta = beta,
+            .decay = decay,
+            .state = state,
+            .gate = gate,
+            .norm_weight = norm_weight,
+            .out = device_out,
+        },
+        shape,
+        1e-6,
+        @intFromEnum(ref_ops.Activation.sigmoid),
+        .{
+            .base = shadow,
+            .stride_bytes = @as(u64, state_elements) * @sizeOf(f32),
+        },
+    );
+
+    const state_out = try allocator.alloc(f32, state_elements);
+    errdefer allocator.free(state_out);
+    const shadow_out = try allocator.alloc(f32, @as(usize, shape.tokens) * state_elements);
+    errdefer allocator.free(shadow_out);
+    try harness.download(f32, state, state_out);
+    // The whole shadow is one read this case's uploads have already used the
+    // staging arena for.
+    try harness.resetStaging();
+    try harness.download(f32, shadow, shadow_out);
+    try harness.reset();
+    return .{ .state = state_out, .shadow = shadow_out };
+}
+
+/// The state the one-launch-a-row form holds after `count` rows: `decodeTestRun`
+/// for one row, the per-row form of `decodeRowsTestRun` for more.
+fn decodePrefixStateRun(
+    harness: *Harness,
+    allocator: std.mem.Allocator,
+    shape: DeltaShape,
+    inputs: DecodeTestInputs,
+    count: u32,
+) !DecodeTestResult {
+    assert(count >= 1 and count <= shape.tokens);
+    var prefix_shape = shape;
+    prefix_shape.tokens = count;
+    const key_per_token: usize = @as(usize, shape.num_k_heads) * shape.k_head;
+    const value_per_token: usize = @as(usize, shape.num_v_heads) * shape.v_head;
+    const prefix = DecodeTestInputs{
+        .query = inputs.query[0 .. key_per_token * count],
+        .key = inputs.key[0 .. key_per_token * count],
+        .value = inputs.value[0 .. value_per_token * count],
+        .beta = inputs.beta[0 .. @as(usize, shape.num_v_heads) * count],
+        .decay = inputs.decay[0 .. @as(usize, shape.num_v_heads) * count],
+        .state = inputs.state,
+        .gate = inputs.gate[0 .. value_per_token * count],
+        .norm_weight = inputs.norm_weight,
+    };
+    if (count == 1) {
+        return decodeTestRun(
+            harness,
+            allocator,
+            prefix_shape,
+            prefix,
+            harness.kernels.decode_reg_state,
+            decode_reg_threads,
+            decodeRegSharedBytes(prefix_shape),
+        );
+    }
+    return decodeRowsTestRun(harness, allocator, prefix_shape, prefix, false);
+}
+
+test "the row-batched decode captures the restore points and not the last row" {
+    const allocator = std.testing.allocator;
+    var harness = try Harness.init();
+    defer harness.deinit();
+
+    const base = DeltaShape{
+        .tokens = 2,
+        .num_k_heads = 16,
+        .num_v_heads = 48,
+        .k_head = head_dim_max,
+        .v_head = head_dim_max,
+    };
+    base.check();
+    try std.testing.expect(decodeRegServes(base));
+
+    const state_elements: usize = @as(usize, base.num_v_heads) * base.k_head * base.v_head;
+    const state = try decodeTestRamp(allocator, state_elements, 53, 0.00390625);
+    defer allocator.free(state);
+    const weight = try decodeTestRamp(allocator, base.v_head, 61, 0.004);
+    defer allocator.free(weight);
+    const key_per_token: usize = @as(usize, base.num_k_heads) * base.k_head;
+    const value_per_token: usize = @as(usize, base.num_v_heads) * base.v_head;
+    // Nowhere near any value the rule's inputs and state can reach, so a slot
+    // the kernel wrote and one it left alone are told apart by one comparison.
+    const canary: f32 = -4096.0;
+
+    for ([_]u32{ 2, 3, 5 }) |tokens| {
+        var shape = base;
+        shape.tokens = tokens;
+        const query = try decodeTestRamp(allocator, key_per_token * tokens, 11, 0.0078125);
+        defer allocator.free(query);
+        const key = try decodeTestRamp(allocator, key_per_token * tokens, 23, 0.0078125);
+        defer allocator.free(key);
+        const value = try decodeTestRamp(allocator, value_per_token * tokens, 31, 0.0078125);
+        defer allocator.free(value);
+        const beta = try decodeTestRamp(allocator, base.num_v_heads * tokens, 7, 0.02);
+        defer allocator.free(beta);
+        const decay = try decodeTestRamp(allocator, base.num_v_heads * tokens, 41, 0.02);
+        defer allocator.free(decay);
+        const gate_values = try decodeTestRamp(allocator, value_per_token * tokens, 67, 0.03125);
+        defer allocator.free(gate_values);
+        const gate = try allocator.alloc(u16, value_per_token * tokens);
+        defer allocator.free(gate);
+        for (gate, gate_values) |*element, item| {
+            element.* = bf16Bits(item);
+        }
+        const inputs = DecodeTestInputs{
+            .query = query,
+            .key = key,
+            .value = value,
+            .beta = beta,
+            .decay = decay,
+            .state = state,
+            .gate = gate,
+            .norm_weight = weight,
+        };
+
+        var captured = try decodeRowsShadowRun(&harness, allocator, shape, inputs, canary);
+        defer captured.deinit(allocator);
+
+        // Slots 0 .. tokens-2 are the state the one-launch-a-row form holds
+        // after 1 .. tokens-1 rows.
+        var slot: u32 = 0;
+        while (slot + 1 < tokens) : (slot += 1) {
+            var prefix = try decodePrefixStateRun(
+                &harness,
+                allocator,
+                shape,
+                inputs,
+                slot + 1,
+            );
+            defer prefix.deinit(allocator);
+            const shadow_slot = captured.shadow[@as(usize, slot) * state_elements ..][0..state_elements];
+            var differing: usize = 0;
+            for (prefix.state, shadow_slot) |left, right| {
+                if (@as(u32, @bitCast(left)) != @as(u32, @bitCast(right))) differing += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 0), differing);
+        }
+        // The last slot is untouched: the state after the last row is the live
+        // state, and no round rewinds to it.
+        const last_slot = captured.shadow[@as(usize, tokens - 1) * state_elements ..][0..state_elements];
+        var untouched: usize = 0;
+        for (last_slot) |word| {
+            if (@as(u32, @bitCast(word)) != @as(u32, @bitCast(canary))) untouched += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 0), untouched);
+
+        // The live state is the state after every row.
+        var full = try decodePrefixStateRun(&harness, allocator, shape, inputs, tokens);
+        defer full.deinit(allocator);
+        var live_differing: usize = 0;
+        for (full.state, captured.state) |left, right| {
+            if (@as(u32, @bitCast(left)) != @as(u32, @bitCast(right))) live_differing += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 0), live_differing);
+        std.debug.print(
+            "  gdn_decode_reg_state_rows  tokens={d}  {d} restore points captured, last slot untouched, live state equal\n",
+            .{ tokens, tokens - 1 },
+        );
     }
 }

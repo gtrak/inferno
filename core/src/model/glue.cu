@@ -622,6 +622,10 @@ model_gdn_decode_prologue(const __nv_bfloat16 *__restrict__ conv_in,
 // `value` is `[tokens][v_heads][v_head]`, and `gate_a`/`gate_b`, `beta` and
 // `decay` are `[tokens][v_heads]`. `glue.cu`'s one-token form is untouched and
 // stays the decode step's launch.
+//
+// **The restore-point capture skips the last row**, for the reason
+// `gdn.cu`'s `gdn_decode_reg_state_rows` states: a round never rewinds to the
+// last row, whose conv ring is the live ring this kernel writes below.
 extern "C" __global__ void __launch_bounds__(prepare_threads_per_row)
 model_gdn_decode_prologue_rows(const __nv_bfloat16 *__restrict__ conv_in,
                                const float *__restrict__ conv_weight,
@@ -752,8 +756,9 @@ model_gdn_decode_prologue_rows(const __nv_bfloat16 *__restrict__ conv_in,
             }
             // The verify's per-row restore point for the conv ring: the ring
             // after this row, in the row's own shadow slot (`row_conv_states`
-            // null on every other forward).
-            if (row_conv_states != nullptr) {
+            // null on every other forward). Every row but the last - see the
+            // header.
+            if (row_conv_states != nullptr && token + 1 < tokens) {
                 float *destination_row =
                     row_conv_states + (long long)token * row_conv_stride +
                     (long long)channel * glue_conv_history;

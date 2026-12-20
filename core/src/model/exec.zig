@@ -5569,7 +5569,10 @@ pub const Model = struct {
         // row at a time and keeps the stream and the ring after each row, so a
         // rejected round restores row `m` without a re-append. One PLE layer a
         // rank, so this is `k` extra block calls on the verify and nothing on a
-        // decode step.
+        // decode step. **Every row but the last** is captured: a round never
+        // rewinds to the last row, whose ring is the one the block leaves in
+        // place (`gdn.cu`'s `gdn_decode_reg_state_rows` holds the same rule for
+        // the recurrence).
         if (self.row_capture) |points| {
             if (tokens > 1) {
                 assert(snapshots == null);
@@ -5593,14 +5596,18 @@ pub const Model = struct {
                         self.state.hyper.pointer + offset,
                         null,
                     );
-                    const shadow = points.pleConvOf(row) orelse
-                        return error.SnapshotLayoutMismatch;
-                    try cuda_context.Stream.copy_d_to_d(
-                        &self.ple.stream,
-                        &shadow,
-                        &self.ple_block.buffers.conv_state,
-                        conv_bytes,
-                    );
+                    if (row + 1 < tokens) {
+                        const shadow = points.pleConvOf(row) orelse
+                            return error.SnapshotLayoutMismatch;
+                        try cuda_context.Stream.copy_d_to_d(
+                            &self.ple.stream,
+                            &shadow,
+                            &self.ple_block.buffers.conv_state,
+                            conv_bytes,
+                        );
+                    } else {
+                        assert(row + 1 == tokens);
+                    }
                 }
                 assert(row == tokens);
                 assert(self.id_stream.count >= tokens);
