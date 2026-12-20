@@ -1853,3 +1853,20 @@ Goal stays basalt production 100+ t/s (measured 101.8 / 161–184 / 104–121). 
   — ~half the +1.7–2.2 projection (draft pass is dominated by the draft layer, 2 blocking uploadRawAt
   copies, and the 0.63–0.73 ms band rendezvous, not MoE launch grouping).
 - W13-D1ROWS now running its gate session on the lock (2:40 in).
+
+## 01:55 (12-20) — W13-D1ROWS landed + merged: rows-form device route + indexer staged rows, −1.83…−1.89 ms/round
+
+- Code 208917d / note 9142eef (lane/w13-d1rows), merged onto trunk (moe.zig test-block conflict resolved bby
+  keeping both; test-cpu exit 0, host lib 211 passed, release build green).
+- `moe_route_resolve` tokens 2..=9: union group table on device in planRoutedPairs order (bit-identical),
+  status record, miss → eager fallback; `moeRoutedDeviceRows`; forward_arena groups sizing; indexer
+  `indexer_project_staged` rows 1..=9 (replaces `indexer_project` at rows ≥ 2).
+- Gates (all pass): test-cpu; host lib 211; test-moe/test-attn-ew + new tests (rows-resolver byte-identical
+  to host plan; rows indexer bit-identical); mtp_verify identity k=3 guard bands; digest dc85c99fe0092e4d
+  ×2; ids identical; paired decode burst ctl 18.982 vs arm 19.023 (+0.04 ms, unchanged).
+- Measured verify-wall Δ (mtp_verify teacher-forced, ctl vs arm): k=1 −1.773, k=2 −1.894, k=4 −0.761 ms.
+- **Projected served (adaptive depths)**: A 71.0 → **75.2–75.5** (+4.2), B 67.1 → **71.0–72.1** (+3.9),
+  structured 55.5 → **58.6–58.9** (+3.1); B fixed k=2 80.67 → **85.2** (+4.5).
+- Together with DRAFTFP8 (+0.64–1.09): **A ~76.3, B ~72–73, structured ~59.2–59.5 t/s** (from the 71/67/55
+  baseline) — still ~0.72–0.76× of 100.
+- Residuals: A2 not extended to rows; miss layers re-run the shared-expert launch (recoverable); k=4 −0.76.
