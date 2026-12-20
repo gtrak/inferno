@@ -9034,7 +9034,10 @@ pub const Model = struct {
         const rows_expected: u32 = @intCast(ids.len);
         // **The per-row points**: the verify's forward writes the state it holds
         // at each of its rows into the reserved region, so a rejected round can
-        // restore row `m` without a forward.
+        // restore row `m` without a forward. **Every row but the last**: the
+        // state after the last row is the live state the forward leaves, and a
+        // round only restores when a draft failed, so `restoreRow` is never
+        // asked for that row (`snapshot.zig`'s `RowPoints`).
         if (self.row_points) |*points| {
             assert(rows_expected <= points.rows);
             points.captured = 0;
@@ -9050,7 +9053,7 @@ pub const Model = struct {
         const rows: u32 = @intCast(ids.len);
         if (self.row_points) |*points| {
             points.start = position;
-            points.captured = rows;
+            points.captured = rows - 1;
         } else {
             assert(rows == 1);
         }

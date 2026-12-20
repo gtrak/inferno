@@ -714,6 +714,16 @@ gdn_decode_reg_state(
 // query and key rows, the output row and the reduction scratch. Row layouts:
 // `query`/`key` are `num_k_heads * k_head` wide, `value`/`gate`/`out` are
 // `gridDim.x * v_head` wide and `beta`/`decay` are `gridDim.x` wide.
+//
+// **The restore-point capture skips the last row.** `row_states`, when it is
+// not null, is the verify's per-row edit log: row `r`'s slot holds the state
+// the recurrence holds **after** row `r`, which is the state a rejected round
+// rewinds to (`model/snapshot.zig`'s `RowPoints`). A round restores to the row
+// the last standing draft ended on and only when a draft failed, so the row it
+// can never ask for is the last one - whose state is the live state this same
+// kernel writes below. Storing it would be one full `k_head x v_head` f32 tile
+// per head per layer of traffic nothing reads (`gdn.zig`'s `the row-batched
+// decode captures the restore points and not the last row` pins the contract).
 extern "C" __global__ void __launch_bounds__(head_dim_max)
 gdn_decode_reg_state_rows(
     const float *__restrict__ query,
@@ -788,6 +798,9 @@ gdn_decode_reg_state_rows(
             const float expected =
                 value[(long)token * value_row + (long)head * v_head + column];
             const float delta = (expected - memory) * learning_rate;
+            // One predicate for the whole dim loop: every row but the last
+            // keeps its restore point (the header's contract).
+            const bool capture = row_states != nullptr && token + 1 < tokens;
 
             #pragma unroll
             for (int dim = 0; dim < head_dim_max; ++dim) {
@@ -797,7 +810,7 @@ gdn_decode_reg_state_rows(
                     // row, in the row's own shadow slot (`row_states` null on
                     // every other forward). Folded into the update's own loop,
                     // so a capture costs one store per register.
-                    if (row_states != nullptr) {
+                    if (capture) {
                         row_states[(long long)token * row_stride + state_base +
                                    (long long)dim * v_head + column] =
                             state_reg[dim];
