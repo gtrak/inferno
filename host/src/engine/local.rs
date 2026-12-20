@@ -411,10 +411,10 @@ impl Engine for LocalEngine {
                     serde_json::json!(spec.position_accepted[index].load(Ordering::Relaxed)),
                 );
             }
-            for depth in 0..=MTP_K_MAX {
+            for (depth, counter) in spec.rounds_at_depth.iter().enumerate() {
                 fields.insert(
                     format!("inferno_gpu_local_spec_rounds_k{depth}"),
-                    serde_json::json!(spec.rounds_at_depth[depth].load(Ordering::Relaxed)),
+                    serde_json::json!(counter.load(Ordering::Relaxed)),
                 );
             }
         }
