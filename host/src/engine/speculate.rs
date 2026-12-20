@@ -280,12 +280,12 @@ impl RoundCost {
 /// the rounds that actually compared it (rate 0.25): a round compares index `i`
 /// only when every earlier draft stood, so an untested index is not evidence
 /// against itself, and an index never compared keeps its prior. Index 0 starts
-/// at 0.5; later indices start at the **measured chain prior**, 0.73 — the
+/// at 0.5; later indices start at the **measured chain prior**, 0.714 — the
 /// pooled conditional acceptance of a second draft over the served fixed-k
 /// sweep's k=2/3/4 arms (`p2 = .750/.875/.545/.833/.714/.778/.667/.667/.750`,
 /// W15-SERVED §2). The prior is what lets the served cost ask for a second
 /// draft as soon as the first one stands on text the sweep measured the chain at
-/// ~0.73, without starting every prompt deeper than 1. `mtp_measure` reports
+/// ~0.72, without starting every prompt deeper than 1. `mtp_measure` reports
 /// the cumulative conditional α̂ beside it.
 ///
 /// **Why a rolling mean and not a cumulative posterior.** MTP-4 measured prompt
@@ -325,22 +325,34 @@ impl AdaptiveDepth {
     /// which is most of a 64-id burst spent at k = 1 (measured 19:15, 21 of 31
     /// rounds at k = 1, 32.9 tok/s against 51.5). Four rounds climbs in five.
     ///
-    /// **The measured chain prior: index 0 at 0.5, later indices at 0.73.** The
-    /// served fixed-k sweep measures a second draft's conditional acceptance at
-    /// `p2 = .750/.875/.545/.833/.714/.778/.667/.667/.750` across the k=2/3/4
+    /// **The measured chain prior: index 0 at 0.5, later indices at 0.714.**
+    /// The served fixed-k sweep measures a second draft's conditional acceptance
+    /// at `p2 = .750/.875/.545/.833/.714/.778/.667/.667/.750` across the k=2/3/4
     /// arms (mean 0.73). With the served cost (`R2/R1 = 1.271`, so a second draft
-    /// needs `a0*a1 > 0.2706*(1+a0)`) that prior sits in the window that
-    /// preserves prompt A's measured ten-round trace — `a1 ≤ 0.764` keeps the
-    /// rule at k=1 for A's first five rounds (the tightest bound is the round-5
-    /// choice after the fourth accept), `a1 > 0.680` turns it to k=2 at round 6
-    /// after the fifth accept — and turns prompt B to k=2 right after its first
-    /// draft stands (`a1 > 0.704` at `a0 = 0.625`). A flat 0.5 prior sits below
-    /// that window and is the reason the trunk arm paid two k=1 warm-up rounds on
-    /// B; a prior at or above 0.812 would start every prompt at k=2, which the
-    /// start-k=2 feasible traces show costs A 3.5-8 tok/s. 0.73 is the middle of
-    /// the window and the sweep's own p2.
+    /// needs `a0*a1 > 0.2706*(1+a0)`) the window that preserves prompt A's
+    /// measured trace and turns prompt B to k=2 after its first stand is narrow
+    /// and exact:
+    ///
+    /// * **A's measured trace** (W15-CHOOSER window: `M,M,A,A,A` at k=1 —
+    ///   `r = 0,0,1,1,1` — then five k=2 rounds that stand both drafts) reaches
+    ///   `a0 = 0.59570` after its fourth round; staying at k=1 for round 5 needs
+    ///   `a1 ≤ 0.2706*(1+0.59570)/0.59570 = 0.7249`. A prior of 0.73 is 0.005
+    ///   over that bound and turned A one round early (4 k=1 + 6 k=2, 75.8 tok/s
+    ///   against 79.3) — the first W15-CHOOSER window measured it.
+    /// * **B after its first standing draft** is at `a0 = 0.625`; turning k=2
+    ///   there needs `a1 > 0.2706*1.625/0.625 = 0.7036`. With the prior in the
+    ///   window B rides the 8-round `1 k=1 + 7 k=2` trace: 91.7 tok/s against
+    ///   the trunk's 75.6 (W15-CHOOSER window).
+    ///
+    /// So the window is `a1 ∈ (0.7036, 0.7249]`, only 3 % wide (both bounds are
+    /// `c` times 2.60 and 2.68 — the two states are that close), and 0.714 is
+    /// its geometric middle: 1.5 % of margin on each side, inside the sweep's
+    /// measured p2 range. A flat 0.5 prior sits below the window and is the
+    /// reason the trunk arm paid two k=1 warm-up rounds on B; a prior at or
+    /// above 0.812 would start every prompt at k=2, which the start-k=2
+    /// feasible traces show costs A 3.5-8 tok/s.
     const PRIOR_ALPHA: [f64; crate::engine::mtp::MTP_K_MAX] =
-        [0.5, 0.73, 0.73, 0.73, 0.73, 0.73, 0.73, 0.73];
+        [0.5, 0.714, 0.714, 0.714, 0.714, 0.714, 0.714, 0.714];
     const RATE: f64 = 0.25;
 
     /// A fresh request's tracker: no evidence yet, the measured per-index prior.
@@ -780,19 +792,19 @@ mod tests {
         // An index never compared keeps its prior: 0.5 for the first draft, the
         // measured chain prior 0.73 for the later ones.
         assert_eq!(tracker.alpha(0), 0.5);
-        assert_eq!(tracker.alpha(1), 0.73);
-        assert_eq!(tracker.alpha(2), 0.73);
+        assert_eq!(tracker.alpha(1), 0.714);
+        assert_eq!(tracker.alpha(2), 0.714);
         // Three drafts proposed, none stood: index 0 moves a quarter of the way
         // to a miss, indices 1 and 2 were never compared and stay at the prior.
         tracker.observe(3, 0);
         assert!((tracker.alpha(0) - 0.375).abs() < 1e-12);
-        assert_eq!(tracker.alpha(1), 0.73);
-        assert_eq!(tracker.alpha(2), 0.73);
+        assert_eq!(tracker.alpha(1), 0.714);
+        assert_eq!(tracker.alpha(2), 0.714);
         // A round where one draft stood moves index 0 up and index 1 down.
         tracker.observe(3, 1);
         assert!((tracker.alpha(0) - 0.53125).abs() < 1e-12);
-        assert!((tracker.alpha(1) - 0.5475).abs() < 1e-12);
-        assert_eq!(tracker.alpha(2), 0.73);
+        assert!((tracker.alpha(1) - 0.5355).abs() < 1e-12);
+        assert_eq!(tracker.alpha(2), 0.714);
         // Twenty rounds where every draft stood: all three approach 1. Index 2
         // started at the higher prior, so it ends above index 0.
         for _ in 0..20 {
@@ -847,11 +859,11 @@ mod tests {
     /// pattern, and over B's first stand it asks for a second draft at once.
     #[test]
     fn the_served_rule_preserves_the_measured_a_trace_and_turns_b_after_one_stand() {
-        // Prompt A's recorded adaptive trace (W13-KDEPTH §4, per-forward log):
-        // five k=1 rounds (`M-A-M-A-A`) whose accepted count is 0/1/0/1/1, then
-        // five k=2 rounds that stand both drafts.
+        // Prompt A's recorded per-round trace (W15-CHOOSER served window, the
+        // trunk chooser): five k=1 rounds whose accepted count is 0/0/1/1/1,
+        // then five k=2 rounds that stand both drafts.
         let mut tracker = AdaptiveDepth::new(2);
-        let accepted = [0u32, 1, 0, 1, 1, 2, 2, 2, 2, 2];
+        let accepted = [0u32, 0, 1, 1, 1, 2, 2, 2, 2, 2];
         let mut chosen = Vec::new();
         for drafted in accepted {
             let k = tracker.depth(&RoundCost::SERVED);
