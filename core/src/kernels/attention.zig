@@ -6228,6 +6228,165 @@ test "the fp16 KV arm's attention kernels match the fp32 oracle" {
     }
 }
 
+/// The verify rows' attention in its two forms, over the same cache rows, the
+/// same selection lists and the same query rows: the rows kernel
+/// (`attn_prefill_rows`, the prefill form, which `INFERNO_QSA_ATTN_ROWS` puts a
+/// `k + 1`-row verify on) against the per-row launch (`attn_prefill_row` over a
+/// gather of the row's own selection, the decode form's).
+///
+/// Both are the same attention; they differ in how the arithmetic is grouped —
+/// the MMA tile with its fp16 P against the streaming f32 softmax — so what the
+/// print answers is **how far apart** their outputs are, and the switch is the
+/// reason it is a question worth a number: a word-for-word agreement would make
+/// the arm a pure scheduling change, anything else is the arithmetic price it
+/// owes the KLD leg.
+fn checkRowsAgainstPerRow(harness: *Harness, rows: u32, past: u32, seed: u64) !void {
+    assert(rows > 1);
+    assert(past > 0);
+
+    const allocator = harness.allocator;
+    const shapes = Shapes.real;
+    const ratio: u32 = shapes.compress_ratio;
+    const block_topk: u32 = shapes.blockTopk();
+    const kv_dim: usize = @as(usize, shapes.kv_heads) * shapes.head_dim;
+    const slots: u32 = shapes.slots();
+    const cache_rows: u32 = past + rows;
+    const width: usize = @as(usize, shapes.heads) * shapes.head_dim;
+
+    // The cache the rows kernel reads itself: every row of the prefix is a
+    // selectable cell, and the queries are one step's `rows` rows.
+    const cache_k = try randomValues(allocator, @as(usize, cache_rows) * kv_dim, seed + 1);
+    defer allocator.free(cache_k);
+    const cache_v = try randomValues(allocator, @as(usize, cache_rows) * kv_dim, seed + 2);
+    defer allocator.free(cache_v);
+    roundTripBf16(cache_k);
+    roundTripBf16(cache_v);
+    const queries = try randomValues(allocator, @as(usize, rows) * width, seed);
+    defer allocator.free(queries);
+    roundTripBf16(queries);
+
+    // One selection list a row, in the rule `indexer_expand` writes them with:
+    // `min(completed blocks, block_topk)` blocks of `ratio` tokens then the
+    // trailing tail. Below the block budget the selection is the row's prefix,
+    // and the two forms read it in the same order.
+    const selected = try allocator.alloc(i32, @as(usize, rows) * slots);
+    defer allocator.free(selected);
+    @memset(selected, -1);
+    for (0..rows) |at_row| {
+        const visible = past + @as(u32, @intCast(at_row)) + 1;
+        const held = selectionHeld(visible, ratio, block_topk);
+        assert(held <= visible);
+        for (0..held) |at| {
+            selected[at_row * slots + at] = @intCast(at);
+        }
+    }
+
+    const rows_out = try harness.allocate(@as(u64, queries.len) * 2);
+    try harness.attention.prefillRows(.{
+        .queries = try harness.uploadBf16(queries),
+        .keys = try (if (harness.attention.kv_fp16)
+            harness.uploadFp16(cache_k)
+        else
+            harness.uploadBf16(cache_k)),
+        .values = try (if (harness.attention.kv_fp16)
+            harness.uploadFp16(cache_v)
+        else
+            harness.uploadBf16(cache_v)),
+        .selected = try harness.uploadI32(selected),
+        .out = rows_out,
+        .rows = rows,
+        .past = past,
+        .slots = slots,
+        .shapes = shapes,
+    });
+
+    // The decode form's own launch: one row, its selected cache rows gathered
+    // into the buffers `attn_prefill_row` reads.
+    const row_out = try harness.allocate(@as(u64, queries.len) * 2);
+    const violations = try harness.uploadI32(&[_]i32{0});
+    for (0..rows) |at_row| {
+        const visible = past + @as(u32, @intCast(at_row)) + 1;
+        const count = selectionHeld(visible, ratio, block_topk);
+        const list = selected[at_row * slots ..][0..count];
+        const gathered_k = try allocator.alloc(f32, @as(usize, count) * kv_dim);
+        defer allocator.free(gathered_k);
+        const gathered_v = try allocator.alloc(f32, @as(usize, count) * kv_dim);
+        defer allocator.free(gathered_v);
+        for (list, 0..) |index, at| {
+            assert(index >= 0);
+            const slot: usize = @intCast(index);
+            @memcpy(
+                gathered_k[at * kv_dim ..][0..kv_dim],
+                cache_k[slot * kv_dim ..][0..kv_dim],
+            );
+            @memcpy(
+                gathered_v[at * kv_dim ..][0..kv_dim],
+                cache_v[slot * kv_dim ..][0..kv_dim],
+            );
+        }
+        try harness.attention.prefill(.{
+            .queries = try harness.uploadBf16(queries[at_row * width ..][0..width]),
+            .gathered_k = try (if (harness.attention.kv_fp16)
+                harness.uploadFp16(gathered_k)
+            else
+                harness.uploadBf16(gathered_k)),
+            .gathered_v = try (if (harness.attention.kv_fp16)
+                harness.uploadFp16(gathered_v)
+            else
+                harness.uploadBf16(gathered_v)),
+            .gather_index = try harness.uploadI32(list),
+            .positions = try harness.uploadI32(&[_]i32{@intCast(visible - 1)}),
+            .out = row_out + @as(u64, at_row) * @as(u64, width) * 2,
+            .violations = violations,
+            .rows = 1,
+            .count = count,
+            .shapes = shapes,
+        });
+    }
+    try expectViolations(harness, violations, 0, "verify row");
+
+    const rows_values = try allocator.alloc(f32, queries.len);
+    defer allocator.free(rows_values);
+    try harness.downloadBf16(rows_out, rows_values);
+    const row_values = try allocator.alloc(f32, queries.len);
+    defer allocator.free(row_values);
+    try harness.downloadBf16(row_out, row_values);
+    var differing: usize = 0;
+    for (rows_values, row_values) |one, two| {
+        if (one != two) differing += 1;
+    }
+    var label: [96]u8 = undefined;
+    const text = try std.fmt.bufPrint(
+        &label,
+        "rows kernel vs per-row launch rows={d} past={d} ({d}/{d} words differ)",
+        .{ rows, past, differing, rows_values.len },
+    );
+    std.debug.print("{s}\n", .{text});
+    try reportError(text, rows_values, row_values, 4.0e-3);
+}
+
+/// The selection length `indexer_expand` writes for a row that sees `visible`
+/// tokens: the kept blocks' tokens plus the trailing incomplete block's.
+fn selectionHeld(visible: u32, ratio: u32, block_topk: u32) u32 {
+    assert(visible > 0);
+    assert(ratio > 0);
+    assert(block_topk > 0);
+
+    const blocks = visible / ratio;
+    const tail = visible - blocks * ratio;
+    const kept = @min(blocks, block_topk);
+    return kept * ratio + tail;
+}
+
+test "the verify rows' attention agrees between the rows kernel and the per-row launch" {
+    var harness = try Harness.open(std.testing.allocator);
+    defer harness.deinit();
+
+    try checkRowsAgainstPerRow(&harness, 2, 40, 0x51ce_1100);
+    try checkRowsAgainstPerRow(&harness, 3, 40, 0x51ce_1200);
+    try checkRowsAgainstPerRow(&harness, 5, 40, 0x51ce_1300);
+}
+
 test "attention at full context matches the fp32 oracle and the prefill row" {
     var harness = try Harness.open(std.testing.allocator);
     defer harness.deinit();
