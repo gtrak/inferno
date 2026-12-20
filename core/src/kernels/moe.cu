@@ -2397,6 +2397,7 @@ moe_dense_f32_gemm_row(const float *__restrict__ a,
 // and the copy wants a chunk that costs about as long as it does.
 constexpr int staged_columns = 8;
 constexpr int staged_threads = 128;
+constexpr int staged_warps = staged_threads / warp_size;
 constexpr int staged_chunk = 512;
 constexpr int staged_stages = 2;
 // A row of `staged_chunk` bf16 is 1,024 B and 16-byte aligned; eight extra bf16 a
@@ -2565,6 +2566,15 @@ constexpr int staged_smem_bytes =
         static_cast<int>(sizeof(float));
 static_assert(staged_smem_bytes <= 51200,
               "rule 37: two blocks a SM at 102,400 B of shared memory");
+// `moe_router_rows_topk` adds one top-k scratch a warp to the rows GEMM's own
+// tile: `staged_warps` buffers of `experts_static_max` floats. The row-batched
+// kernel is the one rule 37 has to hold for (its grid is the launch), so the
+// fused form's budget is asserted here rather than discovered at a launch.
+constexpr int router_rows_topk_smem_bytes =
+    staged_smem_bytes +
+    staged_warps * experts_static_max * static_cast<int>(sizeof(float));
+static_assert(router_rows_topk_smem_bytes <= 51200,
+              "rule 37: the fused rows router keeps two blocks a SM");
 
 static_assert(staged_columns * staged_rows_max <= staged_threads,
               "a (column, row) thread each: one thread pulls one chain");
@@ -2597,17 +2607,17 @@ __device__ __forceinline__ void dense_row_issue_stage_rows(
     cp_async_commit();
 }
 
-extern "C" __global__ void __launch_bounds__(staged_threads)
-moe_dense_f32_gemm_row_rows(const float *__restrict__ a,
-                            const __nv_bfloat16 *__restrict__ b, float scale,
-                            float *__restrict__ c, int n_cols, int k_cols,
-                            int rows) {
-    assert(rows > 0);
-    assert(rows <= staged_rows_max);
-    __shared__ __nv_bfloat16 tile[staged_stages][staged_columns][staged_row];
-    __shared__ float activation[staged_stages][staged_row_batch]
-                                [staged_chunk + 4];
-
+/// One launch's worth of the row-batched exact GEMM over `rows` activation
+/// rows: the whole block's work, from the staged weight copies to the
+/// `acc * scale` store. Split out of `moe_dense_f32_gemm_row_rows` so the fused
+/// rows router (`moe_router_rows_topk`) runs this same body and not a copy of
+/// it - the logits a fused launch writes are the two-launch form's bits by
+/// construction, the way `dense_row_staged_body` is for one row.
+__device__ __forceinline__ void dense_row_rows_staged_body(
+    const float *__restrict__ a, const __nv_bfloat16 *__restrict__ b,
+    float scale, float *__restrict__ c, int n_cols, int k_cols, int rows,
+    __nv_bfloat16 tile[staged_stages][staged_columns][staged_row],
+    float activation[staged_stages][staged_row_batch][staged_chunk + 4]) {
     const int tid = static_cast<int>(threadIdx.x);
     const int first_column = static_cast<int>(blockIdx.x) * staged_columns;
     const int chunks = (k_cols + staged_chunk - 1) / staged_chunk;
@@ -2674,6 +2684,21 @@ moe_dense_f32_gemm_row_rows(const float *__restrict__ a,
     }
 }
 
+extern "C" __global__ void __launch_bounds__(staged_threads)
+moe_dense_f32_gemm_row_rows(const float *__restrict__ a,
+                            const __nv_bfloat16 *__restrict__ b, float scale,
+                            float *__restrict__ c, int n_cols, int k_cols,
+                            int rows) {
+    assert(rows > 0);
+    assert(rows <= staged_rows_max);
+    __shared__ __nv_bfloat16 tile[staged_stages][staged_columns][staged_row];
+    __shared__ float activation[staged_stages][staged_row_batch]
+                                [staged_chunk + 4];
+
+    dense_row_rows_staged_body(a, b, scale, c, n_cols, k_cols, rows, tile,
+                               activation);
+}
+
 // ---------------------------------------------------------------------------
 // 9b. The decode router pair in one launch: logits and top-k.
 //
@@ -2708,11 +2733,17 @@ static_assert(router_row_topk_max * warp_size >= experts_static_max,
 // One warp's top-k over `row[0..n_experts)`, written to `indices`/`weights`.
 // `cache_global` reads the logits with `__ldcg`: the fused launch reads columns
 // other blocks of its own grid wrote, which this block's L1 may not hold.
+//
+// `probs` is the caller's `experts_static_max`-float shared scratch: the
+// one-row fused router owns one, and the rows form gives each of its warps its
+// own so `rows` top-k selections run in parallel over one launch's logits.
+// Which buffer a warp uses cannot change a number - every value in it is
+// written by that warp before it is read.
 __device__ __forceinline__ void router_topk_warp_body(
     const float *__restrict__ row, uint32_t *__restrict__ indices,
-    float *__restrict__ weights, int n_experts, int top_k, int lane) {
+    float *__restrict__ weights, int n_experts, int top_k, int lane,
+    float *probs) {
     constexpr int per_lane = experts_static_max / warp_size;
-    __shared__ float probs[experts_static_max];
     if (n_experts > experts_static_max || top_k > router_row_topk_max ||
         top_k > n_experts) {
         return;
@@ -2817,6 +2848,7 @@ moe_router_row_topk(const float *__restrict__ a,
                     int top_k) {
     __shared__ __nv_bfloat16 tile[staged_stages][staged_columns][staged_row];
     __shared__ float activation[staged_stages][staged_chunk + 4];
+    __shared__ float probs[experts_static_max];
     __shared__ int last_block;
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -2841,7 +2873,71 @@ moe_router_row_topk(const float *__restrict__ a,
     if (last_block == 0 || tid >= warp_size) {
         return;
     }
-    router_topk_warp_body(c, indices, weights, n_cols, top_k, tid);
+    router_topk_warp_body(c, indices, weights, n_cols, top_k, tid, probs);
+}
+
+// The fused **rows** router: `moe_dense_f32_gemm_row_rows` plus one warp's top-k
+// a row, in one launch - the `k + 1`-row verify form of `moe_router_row_topk`.
+//
+// The decode form runs the router as two launches at `tokens > 1`
+// (`moe_dense_f32_gemm_row_rows` then `moe_router_topk`, one block a token),
+// and the pair is 19.3 us a layer at three rows against 14.1 us for the one-row
+// fused launch: the second launch's own transition plus a block-kernel
+// selection the warp form already does in 4.2 us. This is that same fusion at
+// the rows shape.
+//
+// **The fusion changes no number.** The logits are the rows kernel's own body
+// (`dense_row_rows_staged_body`), the selection is `moe_router_topk`'s
+// (`router_topk_warp_body`, the one-row fused router's, already gated
+// bit-identical to it), and each row's selection reads only that row's logits.
+// The one ordering the cross-block read needs is the one-row fused launch's:
+// every block fences its columns before counting itself into `arrived`, and the
+// block whose increment is `gridDim.x - 1` clears the counter and selects.
+//
+// A warp a row while `rows` fits the block's four warps; past that the warps
+// loop (the decode form's nine-row bound is two selections a warp).
+extern "C" __global__ void __launch_bounds__(staged_threads)
+moe_router_rows_topk(const float *__restrict__ a,
+                     const __nv_bfloat16 *__restrict__ b, float scale,
+                     float *__restrict__ c, uint32_t *__restrict__ indices,
+                     float *__restrict__ weights,
+                     unsigned int *__restrict__ arrived, int n_cols, int k_cols,
+                     int top_k, int rows) {
+    assert(rows > 0);
+    assert(rows <= staged_rows_max);
+    __shared__ __nv_bfloat16 tile[staged_stages][staged_columns][staged_row];
+    __shared__ float activation[staged_stages][staged_row_batch]
+                                [staged_chunk + 4];
+    __shared__ float probs[staged_warps][experts_static_max];
+    __shared__ int last_block;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    dense_row_rows_staged_body(a, b, scale, c, n_cols, k_cols, rows, tile,
+                               activation);
+    // Every byte this block wrote is visible before the counter moves; the
+    // owner's read of the counter is the acquire side.
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned int done = atomicAdd(arrived, 1u);
+        last_block = done == gridDim.x - 1 ? 1 : 0;
+        if (last_block != 0) {
+            *arrived = 0u;
+        }
+    }
+    __syncthreads();
+    if (last_block == 0) {
+        return;
+    }
+    const int warp = tid / warp_size;
+    const int lane = tid % warp_size;
+    for (int row = warp; row < rows; row += staged_warps) {
+        router_topk_warp_body(c + static_cast<int64_t>(row) * n_cols,
+                              indices + static_cast<int64_t>(row) * top_k,
+                              weights + static_cast<int64_t>(row) * top_k, n_cols,
+                              top_k, lane, probs[warp]);
+        __syncwarp();
+    }
 }
 
 // ---------------------------------------------------------------------------

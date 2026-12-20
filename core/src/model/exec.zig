@@ -7753,6 +7753,46 @@ pub const Model = struct {
         );
     }
 
+    /// The decode **rows** router: the logits and the top-k in one launch
+    /// (`moe_router_rows_topk`) over the `tokens` 2..=`dense_row_rows_max` of a
+    /// verify forward, the row-batched form of `loadedRouterRowTopk`.
+    ///
+    /// It replaces the pair `loadedRouter` + `launchRouterTopk` this shape
+    /// otherwise runs: one launch and one selection a row, on the logits the
+    /// row-batched GEMM produces. The arithmetic is those two launches' own
+    /// (`moe.zig`'s `the fused rows router is bit-identical to the two
+    /// launches`), and the shape guards are the kernel's: a plain bf16 router,
+    /// `n_experts <= 512` and `top_k <= 16`.
+    fn loadedRouterRowsTopk(self: *Model, layer: LoadedLayer, tokens: u32) !void {
+        assert(self.layerIndexOk(layer.index));
+        assert(tokens > 1 and tokens <= moe.dense_row_rows_max);
+        assert(self.decodeForm(tokens));
+        self.cost_family.setPhase(.router);
+
+        const hidden: u32 = self.config.hidden_size;
+        const router = layer.findKind(.router) orelse return error.LayerNotBound;
+        assert(router.cols() == hidden);
+        assert(router.rows() == self.config.num_experts);
+        assert(std.meta.activeTag(router) == .bf16);
+        const matrix = router.bf16;
+        assert(self.router_arrived.pointer != 0);
+        try moe.launchRouterRowsTopk(
+            &self.moe_kernels,
+            &self.ple.stream,
+            &self.state.stream_in.raw,
+            &matrix.data,
+            &self.state.moe_logits,
+            &self.state.moe_indices,
+            &self.state.moe_weights,
+            &self.router_arrived,
+            1.0,
+            tokens,
+            self.config.num_experts,
+            hidden,
+            self.config.num_experts_per_tok,
+        );
+    }
+
     /// The MoE block's router logits on a loaded layer (the shared-expert and
     /// routed halves both read them).
     fn loadedRouter(self: *Model, layer: LoadedLayer, tokens: u32) !void {
@@ -8487,13 +8527,18 @@ pub const Model = struct {
         const top_k: u32 = self.config.num_experts_per_tok;
         assert(top_k > 0);
 
-        // One launch for the pair when the router is a plain bf16 one-row
-        // product and the forward covers one token: `moe_router_row_topk`
-        // writes the logits and the top-k together. Every other shape and
-        // weight keeps the two launches.
+        // One launch for the pair when the router is a plain bf16 product: the
+        // one-row `moe_router_row_topk` at one token and the row-batched
+        // `moe_router_rows_topk` on the decode form's verify rows, each writing
+        // the logits and the top-k together. Every other shape and weight keeps
+        // the two launches.
+        const router_rows_topk = tokens > 1 and tokens <= moe.dense_row_rows_max and
+            self.decodeForm(tokens) and self.routerIsPlainBf16(layer);
         const row_topk = tokens == 1 and self.routerIsPlainBf16(layer);
         if (row_topk) {
             try self.loadedRouterRowTopk(layer);
+        } else if (router_rows_topk) {
+            try self.loadedRouterRowsTopk(layer, tokens);
         } else {
             try self.loadedRouter(layer, tokens);
         }
@@ -8512,6 +8557,9 @@ pub const Model = struct {
         // queued.
         if (row_topk) {
             assert(tokens == 1);
+        } else if (router_rows_topk) {
+            assert(tokens > 1);
+            assert(self.decodeForm(tokens));
         } else {
             try moe.launchRouterTopk(
                 &self.moe_kernels,
