@@ -790,7 +790,7 @@ mod tests {
     fn a_round_only_counts_the_draft_indices_it_compared() {
         let mut tracker = AdaptiveDepth::new(3);
         // An index never compared keeps its prior: 0.5 for the first draft, the
-        // measured chain prior 0.73 for the later ones.
+        // measured chain prior 0.714 for the later ones.
         assert_eq!(tracker.alpha(0), 0.5);
         assert_eq!(tracker.alpha(1), 0.714);
         assert_eq!(tracker.alpha(2), 0.714);
