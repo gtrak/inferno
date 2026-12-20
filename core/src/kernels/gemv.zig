@@ -160,6 +160,79 @@ comptime {
     assert(@alignOf(F32GroupRows) == 8);
 }
 
+/// One group of the row-batched **fused gate/up** E4M3-blockwise grouped GEMV
+/// (`GemvFp8BlockGroupPairRows` in `kernels/gemv.cu`): one expert's gate and
+/// up matrices (E4M3 codes and per-128 block inverse scales), the `m`
+/// activation row indices its pairs read from `x`, and the first `act` row its
+/// `silu(gate) * up` epilogue writes (contiguous bf16 rows).
+///
+/// It carries `F32GroupPairRows`' operands and row lists, with the FP8
+/// blockwise layout's code and scale pointers in place of the packed slab and
+/// its per-tensor scale.
+pub const Fp8BlockGroupPairRows = extern struct {
+    w_codes_gate: u64,
+    w_scales_gate: u64,
+    w_codes_up: u64,
+    w_scales_up: u64,
+    x_rows: u64,
+    act_first: i32,
+    m: i32,
+};
+
+/// Bytes one `Fp8BlockGroupPairRows` record occupies; `kernels/gemv.cu`
+/// static-asserts the same number against its own struct.
+pub const fp8_block_group_pair_rows_bytes: u64 = 48;
+
+comptime {
+    assert(@sizeOf(Fp8BlockGroupPairRows) == fp8_block_group_pair_rows_bytes);
+    assert(@alignOf(Fp8BlockGroupPairRows) == 8);
+}
+
+/// One group of the row-batched E4M3-blockwise **down** grouped GEMV
+/// (`GemvFp8BlockGroupRows` in `kernels/gemv.cu`): one expert's matrix, the `m`
+/// contiguous bf16 activation rows from `x_first`, and the `m` destination rows
+/// listed in `y_rows`. The destination is f32: the bf16-rounded product
+/// widened, the two words `gemv_fp8_blockwise_bf16` and `moe_convert_f32`
+/// write.
+pub const Fp8BlockGroupRows = extern struct {
+    w_codes: u64,
+    w_scales: u64,
+    y_rows: u64,
+    x_first: i32,
+    m: i32,
+    pad: i32,
+};
+
+/// Bytes one `Fp8BlockGroupRows` record occupies; `kernels/gemv.cu`
+/// static-asserts the same number against its own struct.
+pub const fp8_block_group_rows_bytes: u64 = 40;
+
+comptime {
+    assert(@sizeOf(Fp8BlockGroupRows) == fp8_block_group_rows_bytes);
+    assert(@alignOf(Fp8BlockGroupRows) == 8);
+}
+
+/// Expert pointer table the draft module's route resolver reads: six device
+/// pointers per expert id - gate E4M3 codes, gate block scales, up codes, up
+/// scales, down codes, down scales. Built once when the module is bound,
+/// because those weights never move.
+pub const DraftExpertPointers = extern struct {
+    gate_codes: u64,
+    gate_scales: u64,
+    up_codes: u64,
+    up_scales: u64,
+    down_codes: u64,
+    down_scales: u64,
+};
+
+/// Bytes one `DraftExpertPointers` record occupies.
+pub const draft_expert_pointers_bytes: u64 = 48;
+
+comptime {
+    assert(@sizeOf(DraftExpertPointers) == draft_expert_pointers_bytes);
+    assert(@alignOf(DraftExpertPointers) == 8);
+}
+
 /// Activation rows a block of the row-batched grouped decode GEMV stages at
 /// once (`gemv_group_rows_tile` in `kernels/gemv.cu`): a group past the tile
 /// loops over its rows a tile at a time, and a loop is a second read of the
@@ -428,6 +501,9 @@ pub const Kernels = struct {
     nvfp4_f32_split_grouped_rows: kernel.Function,
     nvfp4_f32_split_grouped_gate_up_rows: kernel.Function,
     fp8_blockwise: kernel.Function,
+    fp8_blockwise_grouped_gate_up_rows: kernel.Function,
+    fp8_blockwise_grouped_rows: kernel.Function,
+    fp8_blockwise_route_resolve: kernel.Function,
     fp8_rows: kernel.Function,
     fp8_rows_f32: kernel.Function,
     fp8_rows_f32x: kernel.Function,
@@ -588,6 +664,9 @@ pub const Kernels = struct {
             .nvfp4_f32_split_grouped_rows = try module.function("gemv_nvfp4_f32_split_grouped_rows"),
             .nvfp4_f32_split_grouped_gate_up_rows = try module.function("gemv_nvfp4_f32_split_grouped_gate_up_rows"),
             .fp8_blockwise = try module.function("gemv_fp8_blockwise_bf16"),
+            .fp8_blockwise_grouped_gate_up_rows = try module.function("gemv_fp8_blockwise_grouped_gate_up_rows"),
+            .fp8_blockwise_grouped_rows = try module.function("gemv_fp8_blockwise_grouped_rows"),
+            .fp8_blockwise_route_resolve = try module.function("gemv_fp8_blockwise_route_resolve"),
             .fp8_rows = try module.function("gemv_fp8_rows"),
             .fp8_rows_f32 = try module.function("gemv_fp8_rows_f32"),
             .fp8_rows_f32x = try module.function("gemv_fp8_rows_f32x"),
@@ -1521,6 +1600,184 @@ pub fn launchGemvFp8Blockwise(
     try kernels.fp8_blockwise.launch(
         .{ gridRows(n, rows_per_block), 1, 1 },
         .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_fp8_blockwise_grouped_gate_up_rows`: one launch for
+/// `group_count` experts' E4M3-blockwise gate, up and `silu(gate) * up` over
+/// every row routed to each.
+///
+/// The grouped form of `launchGemvFp8Blockwise` plus the epilogue the draft
+/// path ran as separate launches: each row's gate and up totals are rounded to
+/// bf16 and widened, multiplied as `silu(gate) * up` in f32 and rounded to
+/// bf16. Every destination word is those launches' word for the same operands.
+pub fn launchGemvFp8BlockwiseGroupedGateUpRows(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    groups: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    n: u32,
+    k: u32,
+    group_count: u32,
+) kernel.KernelError!void {
+    assert(n > 0);
+    assert(k > 0);
+    assert(group_count > 0);
+    assert(@intFromPtr(stream.handle) != 0);
+
+    assert(k % nvfp4_block_elems == 0);
+    assert(groups.pointer % @alignOf(Fp8BlockGroupPairRows) == 0);
+    assert(groups.bytes >= @as(u64, group_count) * fp8_block_group_pair_rows_bytes);
+    assert(x.pointer % vector_alignment == 0);
+    assert(y.pointer % vector_alignment == 0);
+
+    var groups_arg = groups.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(n);
+    var k_arg: c_int = @intCast(k);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&groups_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+    };
+    assert(parameters.len == 5);
+
+    const row_blocks = gridRows(n, rows_per_block);
+    const passes = groupedRowBlockPasses(
+        row_blocks,
+        group_count,
+        grouped_fused_target_blocks,
+    );
+    try kernels.fp8_blockwise_grouped_gate_up_rows.launch(
+        .{ gridRows(row_blocks, passes), group_count, 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_fp8_blockwise_grouped_rows`: one launch for `group_count`
+/// experts' E4M3-blockwise down products over every row routed to each,
+/// writing the bf16-rounded product widened to f32.
+///
+/// The grouped form of `launchGemvFp8Blockwise` plus `moe_convert_f32`: a
+/// destination word is `gemv_fp8_blockwise_bf16`'s bf16 word widened, the
+/// value the draft path's down launch and its convert produced.
+pub fn launchGemvFp8BlockwiseGroupedRows(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    groups: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    n: u32,
+    k: u32,
+    group_count: u32,
+) kernel.KernelError!void {
+    assert(n > 0);
+    assert(k > 0);
+    assert(group_count > 0);
+    assert(@intFromPtr(stream.handle) != 0);
+
+    assert(k % nvfp4_block_elems == 0);
+    assert(groups.pointer % @alignOf(Fp8BlockGroupRows) == 0);
+    assert(groups.bytes >= @as(u64, group_count) * fp8_block_group_rows_bytes);
+    assert(x.pointer % vector_alignment == 0);
+    assert(y.pointer % vector_alignment == 0);
+
+    var groups_arg = groups.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(n);
+    var k_arg: c_int = @intCast(k);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&groups_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+    };
+    assert(parameters.len == 5);
+
+    const row_blocks = gridRows(n, rows_per_block);
+    const passes = groupedRowBlockPasses(row_blocks, group_count, grouped_target_blocks);
+    try kernels.fp8_blockwise_grouped_rows.launch(
+        .{ gridRows(row_blocks, passes), group_count, 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Threads `gemv_fp8_blockwise_route_resolve` runs: one lane per router slot.
+const route_resolve_threads: u32 = 32;
+
+/// Launches `gemv_fp8_blockwise_route_resolve`: one block of `top_k` threads
+/// that reads the router's selected expert ids and writes the two grouped GEMV
+/// record tables above.
+///
+/// `expert_ptrs` is the draft module's table of six device pointers per expert
+/// id (`DraftExpertPointers`); `x_rows` and `dest_rows` are the `top_k`-entry
+/// device tables the records point into. `expert_layout` selects the `.expert`
+/// combine rows (the expert id) instead of the `.slot` rows (the router slot).
+pub fn launchGemvFp8BlockwiseRouteResolve(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    indices: *const cuda_context.DeviceBuffer,
+    expert_ptrs: *const cuda_context.DeviceBuffer,
+    x_rows: *const cuda_context.DeviceBuffer,
+    dest_rows: *const cuda_context.DeviceBuffer,
+    pairs: *const cuda_context.DeviceBuffer,
+    groups: *const cuda_context.DeviceBuffer,
+    top_k: u32,
+    expert_layout: bool,
+) kernel.KernelError!void {
+    assert(top_k > 0 and top_k <= route_resolve_threads);
+    assert(@intFromPtr(stream.handle) != 0);
+
+    assert(indices.pointer % vector_alignment == 0);
+    assert(expert_ptrs.pointer % @alignOf(DraftExpertPointers) == 0);
+    assert(expert_ptrs.bytes >= draft_expert_pointers_bytes);
+    assert(x_rows.pointer % vector_alignment == 0);
+    assert(x_rows.bytes >= @as(u64, top_k) * 4);
+    assert(dest_rows.pointer % vector_alignment == 0);
+    assert(dest_rows.bytes >= @as(u64, top_k) * 4);
+    assert(pairs.pointer % @alignOf(Fp8BlockGroupPairRows) == 0);
+    assert(pairs.bytes >= @as(u64, top_k) * fp8_block_group_pair_rows_bytes);
+    assert(groups.pointer % @alignOf(Fp8BlockGroupRows) == 0);
+    assert(groups.bytes >= @as(u64, top_k) * fp8_block_group_rows_bytes);
+
+    var indices_arg = indices.pointer;
+    var expert_ptrs_arg = expert_ptrs.pointer;
+    var x_rows_arg = x_rows.pointer;
+    var dest_rows_arg = dest_rows.pointer;
+    var pairs_arg = pairs.pointer;
+    var groups_arg = groups.pointer;
+    var top_k_arg: c_int = @intCast(top_k);
+    var layout_arg: c_int = if (expert_layout) 1 else 0;
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&indices_arg),
+        @ptrCast(&expert_ptrs_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&dest_rows_arg),
+        @ptrCast(&pairs_arg),
+        @ptrCast(&groups_arg),
+        @ptrCast(&top_k_arg),
+        @ptrCast(&layout_arg),
+    };
+    assert(parameters.len == 8);
+
+    try kernels.fp8_blockwise_route_resolve.launch(
+        .{ 1, 1, 1 },
+        .{ route_resolve_threads, 1, 1 },
         0,
         stream.handle,
         parameters[0..],
