@@ -67,6 +67,7 @@ const name_hyper_up_bf16 = "ew_hyper_up_bf16";
 const name_hyper_norm_bf16_rows = "ew_hyper_norm_bf16_rows";
 const name_hyper_down_bf16_rows = "ew_hyper_down_bf16_rows";
 const name_hyper_up_bf16_rows = "ew_hyper_up_bf16_rows";
+const name_hyper_up_bf16_rows_streams4 = "ew_hyper_up_bf16_rows_streams4";
 const name_silu_mul = "ew_silu_mul";
 const name_sigmoid_gate = "ew_sigmoid_gate";
 const name_softmax = "ew_softmax_rows";
@@ -396,6 +397,9 @@ pub const Kernels = struct {
     hyper_norm_bf16_rows: kernel.Function,
     hyper_down_bf16_rows: kernel.Function,
     hyper_up_bf16_rows: kernel.Function,
+    /// The same `up` rows launch bound to the four-stream shape, which is the
+    /// checkpoint's `hc_count` (`hyper_up_streams`).
+    hyper_up_bf16_rows_streams4: kernel.Function,
     silu_mul: kernel.Function,
     sigmoid_gate: kernel.Function,
     softmax: kernel.Function,
@@ -439,6 +443,7 @@ pub const Kernels = struct {
             .hyper_norm_bf16_rows = entry.hyper_norm_bf16_rows,
             .hyper_down_bf16_rows = entry.hyper_down_bf16_rows,
             .hyper_up_bf16_rows = entry.hyper_up_bf16_rows,
+            .hyper_up_bf16_rows_streams4 = entry.hyper_up_bf16_rows_streams4,
             .silu_mul = entry.silu_mul,
             .sigmoid_gate = entry.sigmoid_gate,
             .softmax = entry.softmax,
@@ -508,6 +513,7 @@ const EntryPoints = struct {
     hyper_norm_bf16_rows: kernel.Function,
     hyper_down_bf16_rows: kernel.Function,
     hyper_up_bf16_rows: kernel.Function,
+    hyper_up_bf16_rows_streams4: kernel.Function,
     silu_mul: kernel.Function,
     sigmoid_gate: kernel.Function,
     softmax: kernel.Function,
@@ -553,6 +559,9 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         .hyper_norm_bf16_rows = try module.function(name_hyper_norm_bf16_rows),
         .hyper_down_bf16_rows = try module.function(name_hyper_down_bf16_rows),
         .hyper_up_bf16_rows = try module.function(name_hyper_up_bf16_rows),
+        .hyper_up_bf16_rows_streams4 = try module.function(
+            name_hyper_up_bf16_rows_streams4,
+        ),
         .silu_mul = try module.function(name_silu_mul),
         .sigmoid_gate = try module.function(name_sigmoid_gate),
         .softmax = try module.function(name_softmax),
@@ -601,6 +610,14 @@ fn hyperDownSharedBytes() u32 {
 /// from `tools/bench/hyper_decode_phases.cu`); the block asks for no shared
 /// memory because the mixed mean is a register combine.
 const hyper_up_warps: u32 = 4;
+
+/// Streams the bound `up` rows entry (`ew_hyper_up_bf16_rows_streams4`) exists
+/// for: the checkpoint's `hc_count`. The general entry carries every stream
+/// count the shape check allows in one function and takes the eight-stream
+/// instantiation's register count (128, four blocks a SM); the bound one is 64
+/// registers, eight blocks a SM, which is what the row-batched launch needs to
+/// keep enough weight reads in flight.
+const hyper_up_streams: u32 = 4;
 
 /// Bytes of dynamic shared memory one norm block needs.
 fn normSharedBytes() u32 {
@@ -2202,13 +2219,27 @@ pub fn launchHyperMixDecodeRows(
             @ptrCast(&tokens),
         };
         assert(parameters.len == 9);
-        try kernels.hyper_up_bf16_rows.launch(
-            .{ up_blocks, 1, 1 },
-            .{ hyper_up_warps * hyper_warp, 1, 1 },
-            0,
-            stream,
-            parameters[0..],
-        );
+        // The four-stream shape - the checkpoint's - takes the entry bound to
+        // it: the general one carries every stream count in one function and
+        // pays the eight-stream instantiation's register count for it (128
+        // against 64, four blocks a SM against eight).
+        if (shape.streams == hyper_up_streams) {
+            try kernels.hyper_up_bf16_rows_streams4.launch(
+                .{ up_blocks, 1, 1 },
+                .{ hyper_up_warps * hyper_warp, 1, 1 },
+                0,
+                stream,
+                parameters[0..],
+            );
+        } else {
+            try kernels.hyper_up_bf16_rows.launch(
+                .{ up_blocks, 1, 1 },
+                .{ hyper_up_warps * hyper_warp, 1, 1 },
+                0,
+                stream,
+                parameters[0..],
+            );
+        }
     }
 }
 
