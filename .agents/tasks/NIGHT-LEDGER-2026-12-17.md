@@ -2044,3 +2044,15 @@ Night lanes (all deepseek-flash off trunk 25dce60):
   structured auto 69.91 needs −11.12 ms (−30.1 %). Extra-token cost B 6.62 / A 7.78 / struct 10.83 ms
   (basalt 4.9). B round = 2.80 draft + 28.37 verify + 0.14 host → next term is the verify/round wall.
 - Production config rec: `auto` (or adaptive for prose-only).
+
+## 10:55 (12-20) — operator "do it" (reach >100 / beat basalt) → W16-ATTNROW + W16-VERIFYFORM dispatched (synthetic)
+
+State after W15: served adaptive A 79.24 / **B 91.81** / structured 61.73 (auto structured 69.91).
+**B is closest to 100: needs ΔR −2.56 ms (−8.2 %) on its 31.2 ms round (28.37 verify + 2.80 draft, T 2.875).**
+Two lanes off trunk 48aa10e:
+- **W16-ATTNROW** (slot-15 `f5d12cc6`): attribute + attack the attention-family verify excess
+  (qsa_proj 0.77 + indexer 0.55 + qsa_attn 0.47 = 1.79 ms); if a bf16-activation arithmetic arm is priced,
+  report its KLD (current 0.05581 is already at parity → would need a buy-back).
+- **W16-VERIFYFORM** (slot-16 `027a9f93`): attribute the **verify-form intercept ~1.82 ms/round** + host gap
+  0.47–1.0 (what the multi-row verify form pays that the 1-row decode form does not) and attack it.
+Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31, ple 0.29.
