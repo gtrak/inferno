@@ -1,0 +1,70 @@
+W14-DRAFT2 extract — 2026-12-20 (lane/w14-draft2, code 736c45d, trunk 25dce60)
+Lock session 05:43:13–06:20:54 UTC, one acquisition, no builds in the measured window.
+
+== unit: kernels.ple filtered shard (new bf16 qsplit test) ==
+  ple bf16 qsplit 3 heads x 13 head_dim x 40: byte-identical to one launch per (head, half)
+  ple_test exit=0
+
+== unit: zig build test-cpu ==
+  test_cpu exit=0
+
+== unit: host lib (INFERNO_* cleared; first run failed 7 config tests from ambient INFERNO_GPU_WAIT) ==
+  test result: ok. 211 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.20s
+  cargo_lib_clean exit=0
+
+== mtp_draft k=1 prompt A, 5 interleaved control/arm pairs ==
+pair 1: ctl 1.23 (mod 0.49 band 0.73) -> arm 1.13 (mod 0.40 band 0.74)  d=-0.10  ids=same  ok
+pair 2: ctl 1.23 (mod 0.49 band 0.74) -> arm 1.13 (mod 0.39 band 0.73)  d=-0.10  ids=same  ok
+pair 3: ctl 1.23 (mod 0.49 band 0.74) -> arm 1.13 (mod 0.39 band 0.73)  d=-0.10  ids=same  ok
+pair 4: ctl 1.23 (mod 0.49 band 0.74) -> arm 1.13 (mod 0.39 band 0.74)  d=-0.10  ids=same  ok
+pair 5: ctl 1.23 (mod 0.49 band 0.74) -> arm 1.12 (mod 0.39 band 0.73)  d=-0.11  ids=same  ok
+  pairs n=5: ctl median=1.230 arm median=1.130
+  delta median=-0.100 ms  mean=-0.102  range=[-0.110,-0.100]
+  module delta median=-0.100 ms   band delta median=-0.010 ms
+  all k=1 pairs ids identical (all 4 ranks): True
+
+== mtp_draft k=3 prompt A identity ==
+  ids identical (all 4 ranks): True
+  ctl median=(1.23, 0.49, 0.74)  arm median=(1.13, 0.39, 0.74)  delta=-0.10
+  ctl test ok=True (104.87s)  arm test ok=True (105.32s)
+
+== mtp_verify k=3 guard bands identity ==
+  control test ok=True (104.59s)  arm test ok=True (110.91s)
+  ids identical (ranks 0..3): True
+  arm: 48 ids, 12 rounds, 10.3 s; 49 control positions, 27 rounds checked
+  ctl: 48 ids, 12 rounds, 10.7 s; 49 control positions, 27 rounds checked
+  ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+
+== real_determinism 16384 x2 arm ==
+  forward 60.049 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+  forward 47.499 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+  runs 0/1: 0 of 248320 logits values differ, max |d| 0.000000e0, first at None
+  test result: ok, finished in 468.42s
+
+== perfbench decode layer-split 4096, 64 steps, 6 samples, warmup 1 (arm) ==
+  decode ids (65) lines 5, all match recorded chain:
+    279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,...
+  decode: median 1217.293 ms, p10 1215.490 ms, p90 1233.382 ms over 6 samples
+  perfbench_arm exit=0
+
+== draft-pass decomposition (instrumented baseline; temp, reverted) ==
+03:37Z pure-lap run (39 steps, prompt A k=1), medians us:
+  embed 8.40 (copy 3.31, wait 3.87)  front_issue 17.55  pos_up 76.34 (copy 2.21, wait 73.53)
+  attn_issue 356.55  moe_issue 24.76  copy 2.40  mixer 6.39  per-step sum 494.58
+  band tail: sync 220.29  barrier1 2.29  head 12.29  argmax_issue 6.03  argmax_dl 381.63
+             barrier2 36.85  reduce 0.06  total 650.41 (sync shortened by print; clean sync ~300)
+05:44Z laps + 5 CUDA events/step run, gpu spans medians us:
+  front 90.62  attn 441.34  moe 214.02  tail 40.99  (sum 789.0; host-timed module window 499+215=714)
+  lap medians agree: embed 8.54  front_issue 19.64  pos_up 76.51 (pos_wait 74.13)
+                     attn_issue 356.16  moe_issue 26.84  copy 3.69  mixer 6.37  sum 499.48
+
+== projection (median dp = 0.100 ms/pass, dR = -(d+1)*dp; tps' = tps*R/(R+dR)) ==
+  adaptive A (d1.50): dR -0.250, R 30.60, 75.2 -> 75.82 (+0.62)
+  adaptive B (d1.70): dR -0.270, R 32.41, 71.0 -> 71.60 (+0.60)
+  structured (d1.67): dR -0.267, R 35.35, 58.6 -> 59.05 (+0.45)
+  fixed k=2 B: dR -0.300, R 33.75, 85.2 -> 85.96 (+0.76)
+  W13-KDEPTH walls A/B/S: 71.38->71.94 (+0.56) / 68.12->68.67 (+0.55) / 55.76->56.16 (+0.40)
+
+== binaries ==
+  ctl mtp_draft md5 5658b382eddeb6abcc623885a60557c5 (trunk 25dce60)
+  arm mtp_draft md5 e9284b4bfa5e4fa06c75f3e82f658607 (736c45d)
