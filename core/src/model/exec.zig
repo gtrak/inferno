@@ -12984,6 +12984,35 @@ pub const Model = struct {
             );
         } else {
             assert(tokens < gemv.tile_tokens);
+            // A `k + 1`-row verify takes the **split** grid for a small `n`: the
+            // full-width grid puts 32 rows in a block, which leaves the
+            // attention's 640-row `out_proj` on 20 blocks of a 36-SM card and its
+            // 512-row `k`/`v` on 16, and the rows form is latency-bound rather
+            // than byte-bound there. Every output word is the full grid's (pinned
+            // by `the split int8 f32x rows gemv is bit-identical to the
+            // whole-block grid`); one row keeps the whole-block grid the decode
+            // step has always measured, and a wide `n` keeps it because the
+            // grid is no longer the cost (`gemv.rows_split_max_n`).
+            if (tokens > 1 and tokens <= gemv.shared_tokens_max and
+                shape.n <= gemv.rows_split_max_n)
+            {
+                try gemv.launchGemvQ8RowsF32xSplit(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    codes,
+                    scales,
+                    x,
+                    null,
+                    out,
+                    null,
+                    row_stride,
+                    first,
+                    shape,
+                    tokens,
+                    inject_record,
+                );
+                return;
+            }
             try gemv.launchGemvQ8RowsF32x(
                 &self.gemv_kernels,
                 &self.ple.stream,
@@ -14182,10 +14211,17 @@ pub const Model = struct {
                 // and 0.64 at four on rank 0's three indexed layers. The
                 // shared-band form reads it once and keeps an accumulator a
                 // row, and a word is the row-batched launch's.
+                //
+                // Two output rows a lane (`launchGemvQ8QSplitF32xSharedRows2`)
+                // halves what is left: the shared band's f32 activation is read
+                // once per **output** row, `n_rows x k x 4 B x rows` = 377 MB a
+                // layer at three rows against 31.5 MB of weights, which is what
+                // capped it at 55 % of the read ceiling there (bench 126 -> 86 us
+                // a launch, 1.47x; bit-identical).
                 if (tokens > 1 and tokens <= gemv.shared_tokens_max and
                     self.decodeForm(tokens))
                 {
-                    try gemv.launchGemvQ8QSplitF32xShared(
+                    try gemv.launchGemvQ8QSplitF32xSharedRows2(
                         &self.gemv_kernels,
                         &self.ple.stream,
                         &matrix.codes,
