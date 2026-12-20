@@ -5624,6 +5624,9 @@ test "the row-batched hyper mix is bit-identical to the one-token split, row for
             "  hyper mix rows={d}: bit-identical to {d} one-token splits\n",
             .{ rows, rows },
         );
+        // Both arenas are bump allocators and every row count allocates its
+        // own tensors, so each case rewinds before the next one.
+        try harness.reset();
     }
 }
 
