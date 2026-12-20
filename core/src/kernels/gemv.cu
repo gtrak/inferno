@@ -4531,7 +4531,7 @@ __device__ __forceinline__ void q8_pair_f32x_entry(
     }
 }
 
-template <typename Scale>
+template <typename Scale, int kRowsPerBlock = gemv_rows_per_block>
 __device__ __forceinline__ void q8_pair_f32x_rows_entry(
     const int8_t *__restrict__ w_first, const Scale *__restrict__ s_first,
     float *__restrict__ y_first, const int8_t *__restrict__ w_second,
@@ -4545,7 +4545,7 @@ __device__ __forceinline__ void q8_pair_f32x_rows_entry(
     const int8_t *w = second ? w_second : w_first;
     const Scale *w_scale = second ? s_second : s_first;
     float *y = second ? y_second : y_first;
-    const RowAccF32x row = gemv_q8_row_acc_f32x<Scale>(
+    const RowAccF32x row = gemv_q8_row_acc_f32x<Scale, kRowsPerBlock>(
         w, w_scale, x + static_cast<size_t>(batch) * static_cast<size_t>(k), n, k);
     if (!row.live) {
         return;
@@ -4641,6 +4641,54 @@ gemv_q8_pair_f32x_rows_f16(const int8_t *__restrict__ w_first,
     q8_pair_f32x_rows_entry<__half>(w_first, s_first, y_first, w_second,
                                     s_second, y_second, x, n, k, m,
                                     row_stride);
+}
+
+// The **split grid** of the row-batched pair: `gemv_split_rows_per_block`
+// (eight) output rows a block on a 64-thread block, the grid the attention's
+// `k`/`v`/`out` rows launches take.
+//
+// The shared expert's `gate`/`up` pair is the one small-`n` pair: 640 rows a
+// half, so the whole-block grid is `gridRows(640, 32) = 20` blocks in x per
+// (half, row). The split grid is a pure grid change - `row_slot_at` decides only
+// which block an output row lands in - so every word is the whole-block launch's
+// (pinned by `the split paired int8 rows gemv is bit-identical to the
+// whole-block grid`). Measured on 24 distinct matrices at n=640, k=2560:
+// 10.9/14.4/18.4/26.4 us (whole-block) against **9.4/12.0/16.3/25.3 us** at rows
+// 1/2/3/5, i.e. 1.16x/1.20x/1.12x/1.05x; at n=2560 the same grid measures
+// 1.01-1.02x (the whole-block grid is already 80 blocks in x there), which is
+// what `gemv.rows_split_max_n` bounds.
+//
+// The weight-once shared band of the pair (`gemv_q8_shared_accum`) was benched
+// beside it and **loses at this shape** - 25.4 us at three rows against 18.4 for
+// the whole-block grid and 16.3 for this one - because the pair's 40 blocks are
+// too few for the card; it wins only at n=2560 (1.35x at two rows, 1.20x at
+// three). That is W16-ATTNROW's `out_proj` finding again on a pair.
+extern "C" __global__ void __launch_bounds__(gemv_split_threads)
+gemv_q8_pair_f32x_rows_split(const int8_t *__restrict__ w_first,
+                             const float *__restrict__ s_first,
+                             float *__restrict__ y_first,
+                             const int8_t *__restrict__ w_second,
+                             const float *__restrict__ s_second,
+                             float *__restrict__ y_second,
+                             const float *__restrict__ x,
+                             int n, int k, int m, int row_stride) {
+    q8_pair_f32x_rows_entry<float, gemv_split_rows_per_block>(
+        w_first, s_first, y_first, w_second, s_second, y_second, x, n, k, m,
+        row_stride);
+}
+
+extern "C" __global__ void __launch_bounds__(gemv_split_threads)
+gemv_q8_pair_f32x_rows_split_f16(const int8_t *__restrict__ w_first,
+                                 const __half *__restrict__ s_first,
+                                 float *__restrict__ y_first,
+                                 const int8_t *__restrict__ w_second,
+                                 const __half *__restrict__ s_second,
+                                 float *__restrict__ y_second,
+                                 const float *__restrict__ x,
+                                 int n, int k, int m, int row_stride) {
+    q8_pair_f32x_rows_entry<__half, gemv_split_rows_per_block>(
+        w_first, s_first, y_first, w_second, s_second, y_second, x, n, k, m,
+        row_stride);
 }
 
 // Body of the token-tiled f32-activation entry point: the weight row set on the
