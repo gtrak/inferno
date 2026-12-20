@@ -1904,3 +1904,17 @@ Night lanes (all deepseek-flash off trunk 25dce60):
 - **Δverify ctl→arm: k=1 −0.933 (24.95→24.02), k=2 −0.745 (29.45→28.70), k=4 −2.818 (41.20→38.39)**.
 - Projected served t/s on D1ROWS baselines: A 75.2→**77.3** (+2.1), B 71.0→**72.8** (+1.8),
   structured 58.6→**60.0** (+1.4), B fixed k=2 85.2→**87.1** (+1.9).
+
+## 05:50 (12-20) — W14-RAWBASE merged (256d583): decode steps skip the dead union-list D2H — paired −0.1205 ms/token
+
+- Landed (a): `exec.zig` decode-form steps no longer download union selection lists (`lapSelection` guarded) →
+  `indexer_expand -> gather` 15 → 4.10 µs, selection_lists copy site 1,792 → 0. (c) bf16 rows split grid
+  (8 rows/block) tried and refuted in situ (7.00→6.91 µs, −0.003 ms) — not kept.
+- **Paired 3×3 decode burst ctl 25dce60 vs arm: 19.0219 → 18.8976 ms/token, paired median −0.1205 ms
+  (−0.63 %), 52.57 → 52.94 t/s.** Gates: digest dc85c99fe0092e4d ×2, ids identical, test-cpu 0, host lib
+  211, mtp_verify k=3 identity PASS. (test-gemm-gemv has 9 pre-existing failures on trunk, untouched paths.)
+- **Corrected room table (fresh audit, 1,083 launches, bracket 2.85 µs)**: net kernel 16.483 ms; byte floor
+  13.430 (6,369.7 MB @474.3); **room 3.053 ms, net 386.2 GB/s = 81.4 %**. Only two families clear 0.38 ms
+  (gemv_q8_rows_f16 0.415 at bench floor; hyper_up 0.424 / 0.303 vs its 435 floor) — neither a bounded fix.
+- **Gap census (arm)**: **1.4925 ms** (was 2.90); largest remaining seam = **route readback ≈ 0.50 ms**
+  (48 × 10.4 µs; A2-rows targets it); 900 sub-2µs transitions = 0.652 ms.
