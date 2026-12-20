@@ -593,6 +593,13 @@ fn cubinImage() ?[]const u8 {
 /// weights per lane it stages to keep four 16-byte loads per lane in flight.
 const hyper_chain_tile_floats: u32 = 1024;
 
+/// Output rows one warp of `ew_hyper_down_bf16_rows` accumulates together:
+/// `ew_hyper_down_rows_weight` in `elementwise.cu`. At the production shape
+/// the `lowrank + streams` output rows divide into 108 three-row groups, three
+/// blocks on each of the 36 SMs; each warp reads the activation rows once for
+/// the group and stages one weight tile per row in shared.
+const hyper_down_rows_per_warp: u32 = 3;
+
 /// Bytes of dynamic shared memory one `ew_hyper_down_bf16` block needs: the
 /// block is one warp, so it stages one tile — a 10240-wide row is all tiles.
 fn hyperDownSharedBytes() u32 {
@@ -600,6 +607,17 @@ fn hyperDownSharedBytes() u32 {
     assert(@sizeOf(f32) == 4);
 
     const bytes = hyper_chain_tile_floats * @sizeOf(f32);
+    assert(bytes <= dynamic_shared_bytes_max);
+    return bytes;
+}
+
+/// Bytes of dynamic shared memory one `ew_hyper_down_bf16_rows` block needs:
+/// the rows kernel's single warp carries `hyper_down_rows_per_warp` output
+/// rows, so it stages that many weight tiles at once.
+fn hyperDownRowsSharedBytes() u32 {
+    assert(hyper_down_rows_per_warp == 3);
+
+    const bytes = hyper_down_rows_per_warp * hyperDownSharedBytes();
     assert(bytes <= dynamic_shared_bytes_max);
     return bytes;
 }
@@ -2135,10 +2153,19 @@ pub fn launchHyperMixDecodeRows(
     const rows: i32 = @intCast(shape.tokens);
     const inject_rows: u32 = if (tensors.inject_weight != 0) shape.streams else 0;
     const down_blocks = shape.lowrank + inject_rows;
+    // One warp per `hyper_down_rows_per_warp` output rows of `down`, the
+    // groups spread over the grid: the rows kernel reads the activation rows
+    // once for the group.
+    const down_groups = std.math.divCeil(
+        u32,
+        down_blocks,
+        hyper_down_rows_per_warp,
+    ) catch unreachable;
     const up_blocks = std.math.divCeil(u32, shape.hidden, hyper_up_warps) catch
         unreachable;
     assert(hyper > 0);
     assert(down_blocks > 0);
+    assert(down_groups > 0);
     assert(up_blocks > 0);
 
     {
@@ -2190,9 +2217,9 @@ pub fn launchHyperMixDecodeRows(
         };
         assert(parameters.len == 9);
         try kernels.hyper_down_bf16_rows.launch(
-            .{ down_blocks, 1, 1 },
+            .{ down_groups, 1, 1 },
             .{ hyper_warp, 1, 1 },
-            hyperDownSharedBytes(),
+            hyperDownRowsSharedBytes(),
             stream,
             parameters[0..],
         );
@@ -5390,9 +5417,11 @@ test "the row-batched hyper mix is bit-identical to the one-token split, row for
     defer harness.deinit();
     const allocator = std.testing.allocator;
 
-    // The verify's own row counts: 2 (k = 1), 3 (the tile plus one) and 5
-    // (k = 4, past the four-row tile), at the production shape.
-    for ([_]u32{ 2, 3, 5 }) |rows| {
+    // The verify's own row counts: 1 (the decode step's fallback), 2 (k = 1),
+    // 3 (the exact three-row tile), 5 (k = 4, the five-row tile) and 9
+    // (`INFERNO_MTP_K` = 8, two passes of the four-row loop), at the production
+    // shape.
+    for ([_]u32{ 1, 2, 3, 5, 9 }) |rows| {
         const shape = HyperShape{
             .tokens = rows,
             .hidden = 2560,
