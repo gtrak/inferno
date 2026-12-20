@@ -1970,3 +1970,19 @@ Night lanes (all deepseek-flash off trunk 25dce60):
   host lib 212 passed (1 pre-existing co-tenant OOM), suffix/drafter/speculate tests, clippy/fmt clean.
 - Also: **W15-SERVED's session2 barrier_timeout (900 s) did NOT reproduce** in this branch's harness run →
   likely a flake; W15-SERVED resumed to confirm on clean trunk.
+
+## 08:00 (12-20) — W15-SERVED: full 9-arm served sweep on trunk fcffefc; the barrier_timeout flake diagnosed
+
+- Served table (medians of 6, 4,096 plan, A/B 24-tok, structured 32-tok; 9 arms, 1,281.85 s, 1 passed):
+  off 53.35/53.22/50.82 · k=1 67.52/67.91/64.10 · k=2 71.67/**89.81**/61.29 · **adaptive 79.48/75.81/61.66** ·
+  k=3 77.00/75.85/**65.53** · k=4 65.17/64.72/56.69 · k=8 52.09/51.54/37.45 · brackets 53.35/53.36/50.83 and
+  53.24/53.31/50.70 (within 0.26 %).
+- Deltas vs 25dce60: **adaptive +2.68 / +2.54 / +1.86 t/s** (+3.49/+3.47/+3.11 %); DRAFT2's price reproduces
+  (−0.27/−0.29/−0.29 ms/round); ROUTEDROWS' verify win reproduces on B (−0.84 vs −0.80 projected).
+- **Gap to 100 t/s (R ≤ 10·T)**: B fixed k=2 closest at **89.81** (needs R 32.01 → ≤28.75 ms, −10.2 %, or
+  T ≥ 3.201); A adaptive needs −5.94 ms (−20.5 %); structured k=3 needs −14.82 ms (−34.5 %). Shipped adaptive
+  is 0.79 / 0.76 / 0.62 of the bar.
+- **Flake diagnosed, not a regression**: the failed sessions died on the layer split's 30 s rendezvous
+  watchdog (`collective.zig` Barrier/Gate) at the FIRST prefill forward of a freshly loaded engine
+  (2×stage_timeout+2×barrier_timeout; 4×barrier_timeout); the same binary then ran 9/9 engine starts green
+  (slot-19 6/6) — a startup race/watchdog flake in the multi-rank prefill's first forward.
