@@ -948,6 +948,7 @@ pub const Kernels = struct {
     norm_conv: kernel.Function,
     conv_apply: kernel.Function,
     conv_state: kernel.Function,
+    conv_shadows: kernel.Function,
 
     /// Loads the cubin and resolves every entry point; the context must be
     /// current.
@@ -974,6 +975,7 @@ pub const Kernels = struct {
             .norm_conv = try module.function("ple_norm_conv"),
             .conv_apply = try module.function("ple_conv_apply"),
             .conv_state = try module.function("ple_conv_state"),
+            .conv_shadows = try module.function("ple_conv_shadows"),
         };
     }
 
@@ -1137,6 +1139,42 @@ pub const StateArgs = struct {
     shapes: Shapes,
 };
 
+/// Where a multi-row run writes the conv ring after each row but the last: the
+/// verify's per-row restore points (`model/snapshot.zig`'s `RowPoints`).
+///
+/// `base` is the ring after the run's first row and `stride_bytes` the distance
+/// to the next row's slot; `base == 0` is no capture. Same shape as
+/// `glue.RowShadow` has for the GDN prologue's conv ring.
+pub const RowShadow = struct {
+    base: cuda_driver.DevicePtr = 0,
+    stride_bytes: u64 = 0,
+
+    pub fn check(self: RowShadow) void {
+        assert((self.base == 0) == (self.stride_bytes == 0));
+    }
+
+    pub fn active(self: RowShadow) bool {
+        self.check();
+        return self.base != 0;
+    }
+};
+
+/// Arguments of `ple_conv_shadows`.
+pub const ShadowArgs = struct {
+    /// f32 `[tokens, hyper]`: this step's `norm_conv` output.
+    normed: cuda_driver.DevicePtr,
+    /// f32 `[hyper, state_len]`: the ring before this step, which the shadows
+    /// are taken from and `ple_conv_state` may only advance after.
+    state: cuda_driver.DevicePtr,
+    shadow: RowShadow,
+    /// Bytes of the live ring's allocation (`state`'s buffer), trailing padding
+    /// included: the shadows reproduce the whole per-row copy the flush loop
+    /// made, zeros in the padding and all.
+    ring_bytes: u64,
+    tokens: u32,
+    shapes: Shapes,
+};
+
 /// The `ple` kernels plus the stream they run on.
 pub const Ple = struct {
     kernels: Kernels,
@@ -1273,12 +1311,15 @@ pub const Ple = struct {
             project_row_tile,
         ) catch unreachable);
         assert(row_tiles > 0);
-        // A row tile is only worth paying for when `rows` fills one: the slot
-        // loop is unrolled and predicated, so a one-row launch would pay
+        // A row tile is only worth paying for from two rows up: the slot loop
+        // is unrolled and predicated, so a one-row launch would pay
         // `project_row_tile` times the instructions for one row's arithmetic.
-        // Both arms are bit-identical, so this is a cost dispatch and not a
-        // numerics one.
-        const tiled = args.rows >= project_row_tile;
+        // At two rows the tile reads the weight matrix once where the untiled
+        // form reads it once per row (`ple_project_bf16`'s `blockIdx.y` is the
+        // row), and at the checkpoint's 65.5 MB the launch is a DRAM pass. Both
+        // arms are bit-identical, so this is a cost dispatch and not a numerics
+        // one.
+        const tiled = args.rows >= 2;
         const function = switch (args.weights) {
             .f32 => if (tiled) &self.kernels.project_tiled else &self.kernels.project,
             .bf16 => if (tiled) &self.kernels.project_bf16_tiled else &self.kernels.project_bf16,
@@ -1495,6 +1536,47 @@ pub const Ple = struct {
             @ptrCast(&channels_arg), @ptrCast(&state_len),
         };
         try self.kernels.conv_state.launch(
+            .{ blocks, 1, 1 },
+            .{ conv_threads, 1, 1 },
+            0,
+            self.stream.handle,
+            arguments[0..],
+        );
+    }
+
+    /// Writes the conv ring after each row but the last of a `tokens`-row run
+    /// into `args.shadow`, one launch for every shadow. The live ring has not
+    /// been advanced yet: `args.state` is the ring the run started from and
+    /// `args.normed` the run's `[tokens, hyper]` normed value.
+    pub fn writeConvShadows(self: *const Ple, args: ShadowArgs) !void {
+        assert(args.tokens > 1);
+        assert(args.shapes.stateLen() > 0);
+        assert(args.shadow.active());
+        try args.shapes.validate();
+
+        const channels = args.shapes.hyperSize();
+        var normed = args.normed;
+        var state = args.state;
+        var base = args.shadow.base;
+        var tokens: u32 = args.tokens;
+        var channels_arg: u32 = channels;
+        var state_len: u32 = args.shapes.stateLen();
+        var stride: u64 = args.shadow.stride_bytes;
+        var ring_bytes: u64 = args.ring_bytes;
+        assert(ring_bytes >= @as(u64, channels) * state_len * @sizeOf(f32));
+        assert(ring_bytes % @sizeOf(f32) == 0);
+        assert(stride >= ring_bytes);
+        const blocks: u32 = @intCast(std.math.divCeil(
+            u64,
+            channels,
+            conv_threads,
+        ) catch unreachable);
+        const arguments = [_]?*anyopaque{
+            @ptrCast(&normed), @ptrCast(&state),        @ptrCast(&base),
+            @ptrCast(&tokens), @ptrCast(&channels_arg), @ptrCast(&state_len),
+            @ptrCast(&stride), @ptrCast(&ring_bytes),
+        };
+        try self.kernels.conv_shadows.launch(
             .{ blocks, 1, 1 },
             .{ conv_threads, 1, 1 },
             0,
@@ -2008,11 +2090,13 @@ pub const Block = struct {
         hyper: cuda_driver.DevicePtr,
     ) !void {
         assert(tokens > 0);
-        try self.runCaptured(ids, tokens, hidden, hyper, null);
+        try self.runCaptured(ids, tokens, hidden, hyper, null, .{});
     }
 
-    /// `run`, with the phases copied into `capture` as they are produced. See
-    /// `Capture` for why a measuring caller needs it.
+    /// `run`, with the phases copied into `capture` as they are produced and,
+    /// when `shadows` is active, the conv ring after each row but the last
+    /// written to its per-row slot (`RowShadow`). See `Capture` for why a
+    /// measuring caller needs it.
     pub fn runCaptured(
         self: *Block,
         ids: []const i64,
@@ -2020,15 +2104,21 @@ pub const Block = struct {
         hidden: cuda_driver.DevicePtr,
         hyper: cuda_driver.DevicePtr,
         capture: ?*const Capture,
+        shadows: RowShadow,
     ) !void {
         if (tokens == 0 or tokens > self.capacity_tokens) {
             return error.BadTokenCount;
         }
         assert(ids.len == tokens * self.shapes.ngram_heads);
         assert(hidden != 0 and hyper != 0);
+        shadows.check();
+        if (shadows.active()) {
+            assert(tokens > 1);
+            assert(shadows.stride_bytes >= self.buffers.conv_state.bytes);
+        }
 
         try self.uploadRows(ids);
-        try self.launch(ids.len, tokens, hidden, hyper, capture);
+        try self.launch(ids.len, tokens, hidden, hyper, capture, shadows);
         assert(ids.len > 0);
     }
 
@@ -2086,9 +2176,11 @@ pub const Block = struct {
         hidden: cuda_driver.DevicePtr,
         hyper: cuda_driver.DevicePtr,
         capture: ?*const Capture,
+        shadows: RowShadow,
     ) !void {
         assert(tokens > 0);
         assert(rows == tokens * self.shapes.ngram_heads);
+        shadows.check();
 
         try self.ple.castRows(.{
             .rows = self.buffers.rows.pointer,
@@ -2136,7 +2228,7 @@ pub const Block = struct {
         try self.capturePhase(capture, .key_normed, tokens);
         try self.capturePhase(capture, .query_normed, tokens);
         try self.capturePhase(capture, .gated_value, tokens);
-        try self.convolve(tokens, hyper, capture);
+        try self.convolve(tokens, hyper, capture, shadows);
         assert(hyper != 0);
     }
 
@@ -2146,9 +2238,12 @@ pub const Block = struct {
         tokens: u32,
         hyper: cuda_driver.DevicePtr,
         capture: ?*const Capture,
+        shadows: RowShadow,
     ) !void {
         assert(tokens > 0);
         assert(hyper != 0);
+        shadows.check();
+        if (shadows.active()) assert(tokens > 1);
 
         try self.ple.normConv(.{
             .gated_value = self.buffers.gated_value.pointer,
@@ -2169,6 +2264,18 @@ pub const Block = struct {
             .shapes = self.shapes,
         });
         try self.capturePhase(capture, .out, tokens);
+        // The per-row restore rings come from the ring the batch started from,
+        // so they are written before `saveConvState` advances the live ring.
+        if (shadows.active()) {
+            try self.ple.writeConvShadows(.{
+                .normed = self.buffers.gated_value_normed.pointer,
+                .state = self.buffers.conv_state.pointer,
+                .shadow = shadows,
+                .ring_bytes = self.buffers.conv_state.bytes,
+                .tokens = tokens,
+                .shapes = self.shapes,
+            });
+        }
         try self.ple.saveConvState(.{
             .normed = self.buffers.gated_value_normed.pointer,
             .state = self.buffers.conv_state.pointer,
@@ -3671,6 +3778,95 @@ test "the row-batched bf16 projection is bit-identical to one launch per row" {
     );
 }
 
+test "the small-row tiled projection is bit-identical to one launch per row" {
+    const allocator = std.testing.allocator;
+    var harness = try Harness.open(allocator);
+    defer harness.close();
+
+    // The verify's row counts over a bf16 weight whose k has a lane-stride tail
+    // (70 = 2 x 32 + 6) and whose n has a partial column block (37 = 4 x 8 + 5).
+    // `rows = 1` takes the untiled body; `rows >= 2` takes the four-row tile,
+    // which reads the weight once instead of once per row. Every batched row
+    // must be the words a `rows = 1` launch writes for it.
+    const rows_max: u32 = 9;
+    const in_features: u32 = 70;
+    const out_features: u32 = 37;
+    var x: [rows_max * in_features]f32 = undefined;
+    for (&x, 0..) |*value, index| {
+        const quarters: i32 = @intCast((index * 7 + 3) % 29);
+        value.* = @as(f32, @floatFromInt(quarters - 14)) * 0.0625;
+    }
+    var weight_bytes: [out_features * in_features * 2]u8 = undefined;
+    for (0..out_features) |column| {
+        for (0..in_features) |i| {
+            const raw: f32 = @as(f32, @floatFromInt(
+                @as(i32, @intCast((column * 11 + i * 5) % 23)) - 11,
+            )) * 0.125;
+            const high: u16 = @truncate(@as(u32, @bitCast(raw)) >> 16);
+            const at = (column * in_features + i) * 2;
+            std.mem.writeInt(u16, weight_bytes[at..][0..2], high, .little);
+        }
+    }
+    const x_device = try harness.uploadF32(x[0..]);
+    const weight_device = try harness.upload(weight_bytes[0..]);
+    const reference = try harness.allocate(rows_max * out_features * 4);
+    const batched = try harness.allocate(rows_max * out_features * 4);
+
+    for (0..rows_max) |row| {
+        try harness.ple.project(.{
+            .x = x_device + @as(u64, row) * in_features * 4,
+            .weight = weight_device,
+            .out = reference + @as(u64, row) * out_features * 4,
+            .rows = 1,
+            .in_features = in_features,
+            .out_features = out_features,
+            .weights = .bf16,
+        });
+    }
+    try harness.ple.stream.synchronize();
+    var want: [rows_max * out_features]f32 = undefined;
+    try harness.downloadF32(reference, want[0..]);
+    var non_zero: u32 = 0;
+    for (want) |value| {
+        if (value != 0.0) non_zero += 1;
+    }
+    try std.testing.expect(non_zero > rows_max * out_features / 2);
+
+    for ([_]u32{ 2, 3, 5, 9 }) |rows| {
+        try harness.ple.project(.{
+            .x = x_device,
+            .weight = weight_device,
+            .out = batched,
+            .rows = rows,
+            .in_features = in_features,
+            .out_features = out_features,
+            .weights = .bf16,
+        });
+        try harness.ple.stream.synchronize();
+        var got: [rows_max * out_features]f32 = undefined;
+        try harness.downloadF32(batched, got[0 .. rows * out_features]);
+        var moved: u32 = 0;
+        for (want[0 .. rows * out_features], got[0 .. rows * out_features]) |expected, actual| {
+            const expected_bits = @as(u32, @bitCast(expected));
+            const actual_bits = @as(u32, @bitCast(actual));
+            if (expected_bits != actual_bits) {
+                moved += 1;
+                std.debug.print(
+                    "  FAIL small-row project rows {d}: {e:.9} against {e:.9}\n",
+                    .{ rows, expected, actual },
+                );
+            } else {
+                assert(expected_bits == actual_bits);
+            }
+        }
+        try std.testing.expectEqual(@as(u32, 0), moved);
+        std.debug.print(
+            "  small-row tiled project rows {d}: {d} of {d} words differ\n",
+            .{ rows, moved, rows * out_features },
+        );
+    }
+}
+
 test "the fused bf16 qsplit projection is bit-identical to the per-head launches" {
     const allocator = std.testing.allocator;
     var harness = try Harness.open(allocator);
@@ -3858,6 +4054,7 @@ test "the PLE block matches the HF golden layer1/ple/out" {
         hidden_device,
         residual_device,
         &view,
+        .{},
     );
     try checkStages(allocator, &harness, &oracle, &capture, tokens, "layer1");
     try checkConvOutput(allocator, &harness, &oracle, &capture, tokens, "layer1");
@@ -3905,6 +4102,7 @@ test "the PLE block matches the HF golden layer1/ple/out" {
         hidden_decode,
         residual_decode_device,
         &view,
+        .{},
     );
     try checkStages(
         allocator,
@@ -3955,6 +4153,211 @@ test "the PLE block matches the HF golden layer1/ple/out" {
     );
     try std.testing.expect(lowest < 0.0);
     try std.testing.expect(highest > 0.0);
+}
+
+test "the batched PLE block is bit-identical to one row at a time, shadows included" {
+    const allocator = std.testing.allocator;
+    var harness = try Harness.open(allocator);
+    defer harness.close();
+    var oracle = try Oracle.open(allocator);
+    defer oracle.close();
+
+    const config = &oracle.model.config;
+    const spec = specFromConfig(config, 1);
+    const shapes = shapesFromConfig(config);
+    const table_ids = try deriveHeadTable(&spec);
+    const hyper: usize = shapes.hyperSize();
+    const heads: usize = table_ids.head_count;
+    const path = try fixturePath(allocator, "checkpoint.safetensors");
+    defer allocator.free(path);
+    var table = try Table.open(
+        path,
+        table_prefix,
+        config.split_ngram_parts,
+        shapes.head_dim,
+        .f32,
+    );
+    defer table.close();
+    const pool = try GatherPool.create(allocator, &table, gather_workers_max);
+    defer pool.destroy(allocator);
+    const reference_weights = if (oracle.model.weights.layers[1].ple) |*value|
+        value
+    else
+        return error.NoPleLayer;
+    const weights = Weights{
+        .key_proj = try harness.uploadF32(reference_weights.key_proj),
+        .value_proj = try harness.uploadF32(reference_weights.value_proj),
+        .norm_key = try harness.uploadF32(reference_weights.norm_key),
+        .norm_query = try harness.uploadF32(reference_weights.norm_query),
+        .norm_conv = try harness.uploadF32(reference_weights.norm_conv),
+        .taps = try harness.uploadF32(reference_weights.conv),
+        .table_format = .f32,
+        .table_scale = 1.0,
+    };
+    var block = try Block.init(&harness.ple, &table, pool, weights, shapes, 16);
+    defer block.deinit();
+
+    const conv_bytes = block.buffers.conv_state.bytes;
+    const shadow_stride: u64 = conv_bytes + 256;
+    const rows_max: u32 = 9;
+    var tokens: [rows_max]i64 = undefined;
+    for (0..rows_max) |index| tokens[index] = golden_prefill_ids[index];
+    const ids = try allocator.alloc(i64, rows_max * heads);
+    defer allocator.free(ids);
+    var stream = IdStream.init(&spec);
+    stream.appendAll(&table_ids, &tokens, ids);
+
+    const hidden = try allocator.alloc(f32, rows_max * hyper);
+    defer allocator.free(hidden);
+    const residual = try allocator.alloc(f32, rows_max * hyper);
+    defer allocator.free(residual);
+    for (hidden, 0..) |*value, index| {
+        value.* = @as(f32, @floatFromInt(
+            @as(i32, @intCast((index * 13 + 7) % 31)) - 15,
+        )) * 0.0625;
+    }
+    for (residual, 0..) |*value, index| {
+        value.* = @as(f32, @floatFromInt(
+            @as(i32, @intCast((index * 5 + 2) % 17)) - 8,
+        )) * 0.125;
+    }
+    const hidden_device = try harness.uploadF32(hidden);
+    const hyper_row_bytes: u64 = @as(u64, hyper) * @sizeOf(f32);
+
+    // Both shadow regions start at a sentinel no value here can hold, so a row
+    // the batched kernel skipped cannot match the sequential copy by accident.
+    const sentinel_word: u32 = 0x7f7f_7f7f;
+    const sentinel_capacity: u64 = rows_max * shadow_stride;
+    const sentinel_words = try allocator.alloc(f32, @intCast(sentinel_capacity / 4));
+    defer allocator.free(sentinel_words);
+    for (sentinel_words) |*value| value.* = @bitCast(sentinel_word);
+    const sentinel_device = try harness.uploadF32(sentinel_words);
+
+    for ([_]u32{ 2, 3, 5, 9 }) |rows| {
+        const shadow_words: u64 = (rows - 1) * shadow_stride;
+        const ref_shadow = try harness.allocate(rows * shadow_stride);
+        const batch_shadow = try harness.allocate(rows * shadow_stride);
+        const sentinel_view = cuda_context.DeviceBuffer{
+            .pointer = sentinel_device,
+            .bytes = rows * shadow_stride,
+        };
+        const ref_view = cuda_context.DeviceBuffer{
+            .pointer = ref_shadow,
+            .bytes = rows * shadow_stride,
+        };
+        const batch_view = cuda_context.DeviceBuffer{
+            .pointer = batch_shadow,
+            .bytes = rows * shadow_stride,
+        };
+        try harness.ple.stream.copy_d_to_d(&ref_view, &sentinel_view, rows * shadow_stride);
+        try harness.ple.stream.copy_d_to_d(&batch_view, &sentinel_view, rows * shadow_stride);
+
+        // Sequential reference: one row a call, the ring copied out after each
+        // row but the last -- what the verify's per-row loop did.
+        try block.reset();
+        const hyper_ref = try harness.uploadF32(residual[0 .. rows * hyper]);
+        var row: u32 = 0;
+        while (row < rows) : (row += 1) {
+            try block.runCaptured(
+                ids[row * heads ..][0..heads],
+                1,
+                hidden_device + row * hyper_row_bytes,
+                hyper_ref + row * hyper_row_bytes,
+                null,
+                .{},
+            );
+            if (row + 1 < rows) {
+                const shadow_view = cuda_context.DeviceBuffer{
+                    .pointer = ref_shadow + @as(u64, row) * shadow_stride,
+                    .bytes = conv_bytes,
+                };
+                try cuda_context.Stream.copy_d_to_d(
+                    &harness.ple.stream,
+                    &shadow_view,
+                    &block.buffers.conv_state,
+                    conv_bytes,
+                );
+            }
+        }
+        const final_ref = try harness.allocate(conv_bytes);
+        const final_ref_view = cuda_context.DeviceBuffer{
+            .pointer = final_ref,
+            .bytes = conv_bytes,
+        };
+        try cuda_context.Stream.copy_d_to_d(
+            &harness.ple.stream,
+            &final_ref_view,
+            &block.buffers.conv_state,
+            conv_bytes,
+        );
+        try harness.ple.stream.synchronize();
+
+        // Batched: one call over every row, the shadows from one extra launch.
+        try block.reset();
+        const hyper_batch = try harness.uploadF32(residual[0 .. rows * hyper]);
+        try block.runCaptured(
+            ids[0 .. rows * heads],
+            rows,
+            hidden_device,
+            hyper_batch,
+            null,
+            .{ .base = batch_shadow, .stride_bytes = shadow_stride },
+        );
+        try harness.ple.stream.synchronize();
+
+        const want_hyper = try allocator.alloc(f32, rows * hyper);
+        defer allocator.free(want_hyper);
+        const got_hyper = try allocator.alloc(f32, rows * hyper);
+        defer allocator.free(got_hyper);
+        try harness.downloadF32(hyper_ref, want_hyper);
+        try harness.downloadF32(hyper_batch, got_hyper);
+        try std.testing.expect(std.mem.eql(
+            u8,
+            std.mem.sliceAsBytes(want_hyper),
+            std.mem.sliceAsBytes(got_hyper),
+        ));
+        // Non-vacuity: the block wrote something into every row's residual.
+        try std.testing.expect(!std.mem.eql(
+            u8,
+            std.mem.sliceAsBytes(residual[0 .. rows * hyper]),
+            std.mem.sliceAsBytes(got_hyper),
+        ));
+
+        const shadow_bytes: usize = @intCast(shadow_words);
+        const want_shadow = try allocator.alloc(u8, shadow_bytes);
+        defer allocator.free(want_shadow);
+        const got_shadow = try allocator.alloc(u8, shadow_bytes);
+        defer allocator.free(got_shadow);
+        try harness.download(ref_shadow, want_shadow);
+        try harness.download(batch_shadow, got_shadow);
+        for (0..rows - 1) |shadow_row| {
+            const at: usize = @intCast(@as(u64, shadow_row) * shadow_stride);
+            const want_row = want_shadow[at..][0..@intCast(conv_bytes)];
+            const got_row = got_shadow[at..][0..@intCast(conv_bytes)];
+            try std.testing.expectEqualSlices(u8, want_row, got_row);
+            var touched = false;
+            var word: usize = 0;
+            while (word < want_row.len) : (word += 4) {
+                const bits = std.mem.readInt(u32, want_row[word..][0..4], .little);
+                if (bits != sentinel_word) touched = true;
+            }
+            try std.testing.expect(touched);
+        }
+
+        const final_words: usize = @intCast(conv_bytes);
+        const want_final = try allocator.alloc(u8, final_words);
+        defer allocator.free(want_final);
+        const got_final = try allocator.alloc(u8, final_words);
+        defer allocator.free(got_final);
+        try harness.download(final_ref, want_final);
+        try harness.download(block.buffers.conv_state.pointer, got_final);
+        try std.testing.expectEqualSlices(u8, want_final, got_final);
+
+        std.debug.print(
+            "  ple block rows {d}: residual, {d} shadows and the final ring are byte-identical\n",
+            .{ rows, rows - 1 },
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

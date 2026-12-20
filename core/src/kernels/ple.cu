@@ -190,10 +190,13 @@ __device__ __forceinline__ void ple_project_body(
 // at 16 rows it is 30.15 / 6.42 ms, the second one *slower* than the form it
 // replaces.
 //
-// **A caller must not use it when `rows` is smaller than the tile**: the slot
-// loop is unrolled and predicated, so a one-row launch pays `ple_row_tile`
-// times the instructions for one row's arithmetic. `ple.zig` dispatches on
-// exactly that, and both arms are bit-identical so the choice is purely cost.
+// **A caller must not use it for a single row**: the slot loop is unrolled and
+// predicated, so a one-row launch pays `ple_row_tile` times the instructions for
+// one row's arithmetic. From two rows up the tile reads the weight matrix once
+// where the untiled form reads it once per row, and at the real checkpoint's
+// 65.5 MB of weights the launch is a DRAM pass. `ple.zig` dispatches on exactly
+// that boundary (`rows >= 2`), and both arms are bit-identical so the choice is
+// purely cost.
 template <typename Weight>
 __device__ __forceinline__ void ple_project_tiled_body(
     const float *__restrict__ x, const Weight *__restrict__ weight,
@@ -832,5 +835,56 @@ ple_conv_state(const float *__restrict__ normed, float *__restrict__ state,
     }
     for (int k = 0; k < state_len; ++k) {
         channel_state[k] = keep[k];
+    }
+}
+
+// The conv ring after each row but the last: the verify's per-row restore points
+// (`model/snapshot.zig`'s `RowPoints`). One thread per channel writes
+// `tokens - 1` rings, `shadow_stride_bytes` apart from `shadow_base`; row `r` is
+// the ring after the batch's rows `0..r` have been consumed, which is the state
+// `ple_conv_state` leaves at `tokens = r + 1`.
+//
+// **The live ring has not moved yet.** This reads `state` as the batch started
+// from it and `normed` as the batch's `[tokens, channels]` buffer, so it runs
+// before `ple_conv_state` overwrites the ring. Every value written is a byte the
+// per-row loop's `copy_d_to_d` copied after row `r`, so the shadows are
+// bit-identical to the sequential states.
+extern "C" __global__ void __launch_bounds__(ple_threads)
+ple_conv_shadows(const float *__restrict__ normed,
+                 const float *__restrict__ state,
+                 float *__restrict__ shadow_base, int tokens, int channels,
+                 int state_len, unsigned long long shadow_stride_bytes,
+                 unsigned long long ring_bytes) {
+    const int channel =
+        static_cast<int>(blockIdx.x) * ple_threads + static_cast<int>(threadIdx.x);
+    if (channel >= channels) {
+        return;
+    }
+    // The live ring is a driver allocation rounded up to 4 KiB, and
+    // `ple_conv_state` never writes that padding: the per-row copy this launch
+    // replaces carried zeros there, so the shadows write them too.
+    const int ring_words = static_cast<int>(ring_bytes / sizeof(float));
+    const int logical_words = channels * state_len;
+    assert(logical_words <= ring_words and ring_bytes % sizeof(float) == 0);
+    const float *channel_state = state + static_cast<size_t>(channel) * state_len;
+    for (int row = 0; row + 1 < tokens; ++row) {
+        const int consumed = row + 1;
+        float *destination =
+            reinterpret_cast<float *>(reinterpret_cast<char *>(shadow_base) +
+                                      static_cast<size_t>(row) * shadow_stride_bytes);
+        float *channel_destination =
+            destination + static_cast<size_t>(channel) * state_len;
+        for (int k = 0; k < state_len; ++k) {
+            const int position = consumed + k;
+            channel_destination[k] =
+                (position < state_len)
+                    ? channel_state[position]
+                    : normed[static_cast<size_t>(position - state_len) * channels +
+                             channel];
+        }
+        for (int word = logical_words + channel; word < ring_words;
+             word += channels) {
+            destination[word] = 0.0f;
+        }
     }
 }

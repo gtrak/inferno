@@ -5576,9 +5576,16 @@ pub const Model = struct {
         if (self.row_capture) |points| {
             if (tokens > 1) {
                 assert(snapshots == null);
-                const hyper_row: u64 = @as(u64, self.config.hyper_size()) * @sizeOf(f32);
                 const conv_bytes = self.ple_block.buffers.conv_state.bytes;
                 assert(conv_bytes > 0);
+                // **The block runs once over the verify's rows and the shadows
+                // come out of that one run.** Walking the rows one at a time
+                // called the block `tokens` times, and each call re-read the
+                // layer's 65.5 MB of bf16 projection weights from DRAM; the
+                // n-gram stream is host state and is still snapshotted row by
+                // row, while the conv ring after each row but the last is
+                // written by one extra launch inside the block (`ple.cu`'s
+                // `ple_conv_shadows`) from the ring the batch started from.
                 var row: u32 = 0;
                 while (row < tokens) : (row += 1) {
                     const at: usize = @intCast(row);
@@ -5588,28 +5595,23 @@ pub const Model = struct {
                         self.ngram_ids[at * heads ..][0..heads],
                     );
                     points.streams[at] = self.id_stream;
-                    const offset: cuda_driver.DevicePtr = @as(u64, row) * hyper_row;
-                    try self.ple_block.runCaptured(
-                        self.ngram_ids[at * heads ..][0..heads],
-                        1,
-                        self.state.hyper.pointer + offset,
-                        self.state.hyper.pointer + offset,
-                        null,
-                    );
-                    if (row + 1 < tokens) {
-                        const shadow = points.pleConvOf(row) orelse
-                            return error.SnapshotLayoutMismatch;
-                        try cuda_context.Stream.copy_d_to_d(
-                            &self.ple.stream,
-                            &shadow,
-                            &self.ple_block.buffers.conv_state,
-                            conv_bytes,
-                        );
-                    } else {
-                        assert(row + 1 == tokens);
-                    }
                 }
                 assert(row == tokens);
+                const first_shadow = points.pleConvOf(0) orelse
+                    return error.SnapshotLayoutMismatch;
+                assert(first_shadow.bytes >= conv_bytes);
+                const shadows = ple.RowShadow{
+                    .base = first_shadow.pointer,
+                    .stride_bytes = points.bytesPerRow(),
+                };
+                try self.ple_block.runCaptured(
+                    self.ngram_ids[0 .. @as(usize, tokens) * heads],
+                    tokens,
+                    self.state.hyper.pointer,
+                    self.state.hyper.pointer,
+                    null,
+                    shadows,
+                );
                 assert(self.id_stream.count >= tokens);
                 return;
             } else {
@@ -5645,6 +5647,7 @@ pub const Model = struct {
                 self.state.hyper.pointer + offset,
                 self.state.hyper.pointer + offset,
                 snapshots,
+                .{},
             );
             assert(start + length <= tokens);
             start += length;
