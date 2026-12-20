@@ -616,7 +616,17 @@ pub fn bytesOf(geo: Geometry, which: Buffer, tokens: u32, combine_rows: u32) u64
         ),
         .moe_grouped_schedule => groupedScheduleBytes(geo, tokens),
         .moe_grouped_tables => groupedTableBytes(geo),
-        .moe_gemv_groups => 3 * geo.top_k * @import("../kernels/gemv.zig").f32_group_bytes,
+        .moe_gemv_groups => @max(
+            3 * geo.top_k * @import("../kernels/gemv.zig").f32_group_bytes,
+            // A verify's device route writes one record per distinct expert
+            // over the route's `rows_max * top_k` pairs: a
+            // `F32GroupPairRows` (56 B) and a `F32GroupRows` (40 B) region of
+            // that many records, 8,640 B at the checkpoint's top_k = 10.
+            @as(u64, @import("../kernels/moe.zig").dense_row_rows_max) *
+                geo.top_k *
+                (@import("../kernels/gemv.zig").f32_group_pair_rows_bytes +
+                    @import("../kernels/gemv.zig").f32_group_rows_bytes),
+        ),
         .moe_expert_out => @as(u64, combine_rows) * t * geo.hidden * f32_bytes,
         // The shared expert's gate/up and its `silu * up` are **tile-scoped**:
         // the expert is run one gather tile at a time and only its down product

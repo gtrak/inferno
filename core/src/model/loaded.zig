@@ -6189,6 +6189,7 @@ pub const Model = struct {
                 .scale2 = undefined,
                 .extents = undefined,
                 .status = undefined,
+                .rows_status = undefined,
                 .hot_base = tier.hot.pointer,
                 .pool_base = tier.pool.pointer,
                 .slot_stride = tier.geometry.slab_stride_bytes,
@@ -6227,6 +6228,22 @@ pub const Model = struct {
                 exec.route_status_offset_bytes,
                 mask.bytes - exec.route_status_offset_bytes,
             );
+            // The rows form's status records are their own region - a verify's
+            // union of up to `dense_row_rows_max * top_k` experts does not fit
+            // the one-row record's 80 bytes. One record a layer, one copy a
+            // layer read back by the executor.
+            assert(top_k <= @import("../kernels/moe.zig").route_resolve_max_topk);
+            assert((@as(u64, 2) +
+                @as(u64, @import("../kernels/moe.zig").dense_row_rows_max) * top_k) *
+                4 <= exec.route_rows_status_stride_bytes);
+            route.rows_status = try cuda_context.DeviceBuffer.allocate(
+                std.mem.alignForward(
+                    u64,
+                    @as(u64, layers) * exec.route_rows_status_stride_bytes,
+                    placement.page_bytes,
+                ),
+            );
+            errdefer route.rows_status.free();
             assert(route.dir.bytes >= entries * 4);
             assert(route.scale2.bytes >= entries * 8);
             assert(route.extents.bytes >=
@@ -6458,6 +6475,7 @@ pub const Model = struct {
                 route.dir.free();
                 route.scale2.free();
                 route.extents.free();
+                route.rows_status.free();
                 // `route.status` borrows the model's `finite_mask` page; the
                 // model frees it.
                 provider.route = null;
@@ -7357,6 +7375,11 @@ pub const Model = struct {
         /// The read markers are `noteReads`', at the same point in the layer:
         /// after the products that read the slot are queued on the compute
         /// stream and before the next `prepare` can plan an eviction.
+        ///
+        /// `slots` is one slot per **distinct** expert (the one-row form's
+        /// router slots are distinct too; a verify's union is up to
+        /// `route_rows_slots_max` experts). One marker covers all the cold
+        /// slots, as `noteReads` gives one marker a batch.
         fn resolved(
             user: *anyopaque,
             layer: u32,
@@ -7364,7 +7387,7 @@ pub const Model = struct {
         ) anyerror!void {
             const self: *TierProvider = @ptrCast(@alignCast(user));
             assert(slots.len > 0);
-            assert(slots.len <= self.batch_slots);
+            assert(slots.len <= exec.route_rows_slots_max);
             assert(layer < placement.layer_count);
             const route = self.route orelse
                 return error.ProviderPurposeMismatch;
@@ -7374,7 +7397,7 @@ pub const Model = struct {
             assert(route.hot_slots == self.tier.hot_slot_count);
             const local_layer = layer - route.first_layer;
             const stream = &self.model.exec_model.ple.stream;
-            var cold: [batch_slot_max]u32 = undefined;
+            var cold: [exec.route_rows_slots_max]u32 = undefined;
             var cold_len: usize = 0;
             for (slots) |slot| {
                 assert(slot != multi.no_slot);
