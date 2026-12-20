@@ -3867,12 +3867,25 @@ ew_hyper_up_bf16(const float *__restrict__ lowrank_values,
 static constexpr int ew_hyper_rows_tile = 2;
 // The five-row tile: one tile of that many rows, so a five-row verify does not
 // spill into a second pass over the 6.55 MB mix matrix. `rows <=
-// ew_hyper_rows_tile` takes the two-row tile and `rows <= 2 *
-// ew_hyper_rows_tile` the four-row one, so the three tiles cover 3..5 in one
-// pass each, and **rows beyond five - the decode form now reaches 9
-// (`INFERNO_MTP_K` = 8, W9-ROWBOUND) - keep the four-row tile's row-batch
-// loop**: ceil(rows / 4) passes, each the same per-row arithmetic.
+// ew_hyper_rows_tile` takes the two-row tile, `rows <= 3` an exact three-row
+// one and `rows <= 2 * ew_hyper_rows_tile` the four-row one, so 2..5 each take
+// one pass of exactly their own rows, and **rows beyond five - the decode form
+// now reaches 9 (`INFERNO_MTP_K` = 8, W9-ROWBOUND) - keep the four-row tile's
+// row-batch loop**: ceil(rows / 4) passes, each the same per-row arithmetic.
+// The exact three-row tile is not a rounding detail: the four-row body on an
+// `m = 3` batch computes a fourth copy of the last row (clamped) and skips its
+// store, which at the production shape is a quarter of the `up` phase's
+// per-row work (measured 29.9 -> 22.3 us a launch, `bench_hyper_rows`).
 static constexpr int ew_hyper_rows_tile_max = 2 * ew_hyper_rows_tile + 1;
+
+// Weight steps the `up` phase's row loop issues together. A lane's weight is
+// one 2-byte read per stream per step, so the element-at-a-time loop leaves one
+// step in flight; the row batch lengthens the work between two steps without
+// lengthening the reads, which is what made the phase grow with rows over a
+// constant 6.55 MB. Two steps of loads are issued before the first add, and the
+// per-lane accumulation order (`lane + 32 * m`, `m` ascending) is unchanged, so
+// every word is still the one-token split's.
+static constexpr int ew_hyper_up_steps = 2;
 
 extern "C" __global__ void __launch_bounds__(ew_threads)
 ew_hyper_norm_bf16_rows(const float *__restrict__ hyper_input,
@@ -4085,9 +4098,46 @@ __device__ __forceinline__ void ew_hyper_up_column_rows(
                 sums[t][s] = 0.0f;
             }
         }
-        int base = 0;
-        for (; base + ew_warp <= lowrank; base += ew_warp) {
-            const int index = base + lane;
+        const int steps = lowrank / ew_warp;
+        int step = 0;
+        for (; step + ew_hyper_up_steps <= steps;
+             step += ew_hyper_up_steps) {
+            __nv_bfloat16 weight[ew_hyper_up_steps][Streams];
+            float value[ew_hyper_up_steps][kRows];
+#pragma unroll
+            for (int u = 0; u < ew_hyper_up_steps; ++u) {
+                const int index = (step + u) * ew_warp + lane;
+#pragma unroll
+                for (int s = 0; s < Streams; ++s) {
+                    weight[u][s] = rows_ptrs[s][index];
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < ew_hyper_up_steps; ++u) {
+                const int index = (step + u) * ew_warp + lane;
+#pragma unroll
+                for (int t = 0; t < kRows; ++t) {
+                    const int seq = row_base + t;
+                    const int clamped = (seq < rows) ? seq : (rows - 1);
+                    value[u][t] =
+                        lowrank_values[static_cast<long>(clamped) * lowrank +
+                                       index];
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < ew_hyper_up_steps; ++u) {
+#pragma unroll
+                for (int t = 0; t < kRows; ++t) {
+#pragma unroll
+                    for (int s = 0; s < Streams; ++s) {
+                        sums[t][s] +=
+                            value[u][t] * __bfloat162float(weight[u][s]);
+                    }
+                }
+            }
+        }
+        for (; step < steps; ++step) {
+            const int index = step * ew_warp + lane;
             __nv_bfloat16 weight[Streams];
 #pragma unroll
             for (int s = 0; s < Streams; ++s) {
@@ -4106,7 +4156,8 @@ __device__ __forceinline__ void ew_hyper_up_column_rows(
                 }
             }
         }
-        for (int index = base + lane; index < lowrank; index += ew_warp) {
+        for (int index = steps * ew_warp + lane; index < lowrank;
+             index += ew_warp) {
             __nv_bfloat16 weight[Streams];
 #pragma unroll
             for (int s = 0; s < Streams; ++s) {
@@ -4163,6 +4214,10 @@ __device__ __forceinline__ void ew_hyper_up_bf16_rows_dispatch(
         ew_hyper_up_column_rows<Streams, ew_hyper_rows_tile>(
             lowrank_values, mix_up, normed, mixed, mixed_bf16, lowrank, hidden,
             rows);
+    } else if (rows <= 3) {
+        ew_hyper_up_column_rows<Streams, 3>(lowrank_values, mix_up, normed,
+                                           mixed, mixed_bf16, lowrank, hidden,
+                                           rows);
     } else if (rows <= 2 * ew_hyper_rows_tile) {
         ew_hyper_up_column_rows<Streams, 2 * ew_hyper_rows_tile>(
             lowrank_values, mix_up, normed, mixed, mixed_bf16, lowrank, hidden,
@@ -4208,6 +4263,40 @@ ew_hyper_up_bf16_rows(const float *__restrict__ lowrank_values,
                                                  mixed, mixed_bf16, lowrank,
                                                  hidden, rows);
     }
+}
+
+// The production shape's own `up` rows entry: `streams == 4` is the
+// checkpoint's `hc_count`.
+//
+// The general entry above carries every stream count the shape check allows
+// (1, 2, 4, 8) as one function, so its register count is the eight-stream
+// five-row instantiation's - 128 of them, four blocks a SM. Binding the
+// four-stream case on its own is 56-72 registers and seven to nine blocks a
+// SM, i.e. twice the warps of 2-byte weight reads in flight, which is what the
+// row batch had taken away: `rows` lengthened the work between two weight steps
+// without lengthening the reads. Measured at the production shape over 16
+// distinct weight matrices (`bench_hyper_rows`): rows 2 23.6 -> 18.9 us, rows 3
+// 29.9 -> 22.6 us, rows 5 38.8 -> 29.1 us a launch, and 0 of 12,800 words
+// different from the one-token split. Every word is the general entry's: the
+// same `ew_hyper_up_column_rows` body at Streams = 4.
+static constexpr int ew_hyper_up_streams = 4;
+static constexpr int ew_hyper_up_threads = 4 * ew_warp;
+
+extern "C" __global__ void __launch_bounds__(ew_hyper_up_threads, 8)
+ew_hyper_up_bf16_rows_streams4(const float *__restrict__ lowrank_values,
+                                const __nv_bfloat16 *__restrict__ mix_up,
+                                const float *__restrict__ normed,
+                                float *__restrict__ mixed,
+                                __nv_bfloat16 *__restrict__ mixed_bf16,
+                                int lowrank, int hidden, int streams,
+                                int rows) {
+    assert(lowrank > 0);
+    assert(hidden > 0);
+    assert(rows > 0);
+    assert(streams == ew_hyper_up_streams);
+    ew_hyper_up_bf16_rows_dispatch<ew_hyper_up_streams>(
+        lowrank_values, mix_up, normed, mixed, mixed_bf16, lowrank, hidden,
+        rows);
 }
 
 // The mixed mean used to be a fourth launch — the sigmoid mix weights `up`
