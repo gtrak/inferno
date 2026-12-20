@@ -943,6 +943,7 @@ pub const Kernels = struct {
     project_bf16_block: kernel.Function,
     project_bf16_rows_tiled: kernel.Function,
     project_bf16_rows: kernel.Function,
+    project_bf16_qsplit: kernel.Function,
     gate: kernel.Function,
     norm_conv: kernel.Function,
     conv_apply: kernel.Function,
@@ -968,6 +969,7 @@ pub const Kernels = struct {
             .project_bf16_block = try module.function("ple_project_bf16_block"),
             .project_bf16_rows_tiled = try module.function("ple_project_bf16_rows_tiled"),
             .project_bf16_rows = try module.function("ple_project_bf16_rows"),
+            .project_bf16_qsplit = try module.function("ple_project_bf16_qsplit"),
             .gate = try module.function("ple_gate"),
             .norm_conv = try module.function("ple_norm_conv"),
             .conv_apply = try module.function("ple_conv_apply"),
@@ -1015,6 +1017,22 @@ pub const ProjectRowsArgs = struct {
     out_features: u32,
     out_row_stride: u32,
     out_first: u32,
+};
+
+/// Arguments of `ple_project_bf16_qsplit`: one token's interleaved `q_proj`.
+pub const ProjectQHeadsArgs = struct {
+    /// f32 `[in_features]`, the attention block's activation row.
+    x: cuda_driver.DevicePtr,
+    /// bf16 `[heads * 2 * head_dim, in_features]`, the checkpoint's
+    /// `(query head, gate head)` row order.
+    weight: cuda_driver.DevicePtr,
+    /// f32 `[heads * head_dim]`: the query heads, contiguous.
+    query: cuda_driver.DevicePtr,
+    /// f32 `[heads * head_dim]`: the gate heads, contiguous.
+    gate: cuda_driver.DevicePtr,
+    heads: u32,
+    head_dim: u32,
+    in_features: u32,
 };
 
 /// Arguments of `ple_cast_rows`.
@@ -1312,6 +1330,46 @@ pub const Ple = struct {
         const tiled = args.rows >= project_row_tile;
         try (if (tiled) &self.kernels.project_bf16_rows_tiled else &self.kernels.project_bf16_rows).launch(
             .{ columns, if (tiled) row_tiles else args.rows, 1 },
+            .{ conv_threads, 1, 1 },
+            0,
+            self.stream.handle,
+            arguments[0..],
+        );
+    }
+
+    /// One token's interleaved `q_proj` over a BF16 weight in one launch:
+    /// `y_query[head * head_dim ..]` and `y_gate[head * head_dim ..]` are the
+    /// same words `projectRows` writes per (head, half) block, because each
+    /// warp runs `ple_project_body`'s column sum unchanged (`ple.cu`).
+    pub fn projectQHeadsBf16(self: *const Ple, args: ProjectQHeadsArgs) !void {
+        assert(args.heads > 0);
+        assert(args.head_dim > 0);
+        assert(args.in_features > 0);
+
+        var x = args.x;
+        var weight = args.weight;
+        var query = args.query;
+        var gate_out = args.gate;
+        var heads: u32 = args.heads;
+        var head_dim: u32 = args.head_dim;
+        var in_features: u32 = args.in_features;
+        const outputs: u32 = args.heads * 2 * args.head_dim;
+        // Eight warps per block, one output column a warp, the same geometry
+        // `projectRows` launches.
+        const columns: u32 = @intCast(std.math.divCeil(
+            u64,
+            outputs,
+            8,
+        ) catch unreachable);
+        assert(columns > 0);
+        const arguments = [_]?*anyopaque{
+            @ptrCast(&x),           @ptrCast(&weight),
+            @ptrCast(&query),       @ptrCast(&gate_out),
+            @ptrCast(&heads),       @ptrCast(&head_dim),
+            @ptrCast(&in_features),
+        };
+        try self.kernels.project_bf16_qsplit.launch(
+            .{ columns, 1, 1 },
             .{ conv_threads, 1, 1 },
             0,
             self.stream.handle,
@@ -3610,6 +3668,126 @@ test "the row-batched bf16 projection is bit-identical to one launch per row" {
         "  ple project rows {d}x{d}, {d} rows: byte-identical to one launch " ++
             "per row (permuted), at stride {d} offset {d}\n",
         .{ out_features, in_features, rows, stride, first },
+    );
+}
+
+test "the fused bf16 qsplit projection is bit-identical to the per-head launches" {
+    const allocator = std.testing.allocator;
+    var harness = try Harness.open(allocator);
+    defer harness.close();
+
+    // The interleaved q_proj's real mapping, at a shape small enough to write
+    // by hand: head_dim does not divide the warp count and in_features has a
+    // loop tail, so the partial-block and lane-stride paths are both exercised.
+    const heads: u32 = 3;
+    const head_dim: u32 = 13;
+    const in_features: u32 = 40;
+    const width: u32 = heads * head_dim;
+    const outputs: u32 = heads * 2 * head_dim;
+
+    var x_source: [in_features]f32 = undefined;
+    for (&x_source, 0..) |*value, index| {
+        const step: f32 = @floatFromInt(index % 11);
+        value.* = (step - 5.0) * 0.375 + @as(f32, @floatFromInt(index)) * 0.03125;
+    }
+    var bf16_weights: [outputs * in_features * 2]u8 = undefined;
+    for (0..outputs) |column| {
+        for (0..in_features) |i| {
+            const raw: f32 = @as(f32, @floatFromInt(
+                @as(i32, @intCast((column * 7 + i * 3) % 19)) - 9,
+            )) * 0.5 + @as(f32, @floatFromInt(column % 5)) * 0.125;
+            const high: u16 = @truncate(@as(u32, @bitCast(raw)) >> 16);
+            const at = (column * in_features + i) * 2;
+            std.mem.writeInt(u16, bf16_weights[at..][0..2], high, .little);
+        }
+    }
+
+    const x_device = try harness.uploadF32(x_source[0..]);
+    const weight_device = try harness.upload(bf16_weights[0..]);
+    const query_reference = try harness.allocate(width * 4);
+    const gate_reference = try harness.allocate(width * 4);
+    const query_fused = try harness.allocate(width * 4);
+    const gate_fused = try harness.allocate(width * 4);
+
+    // Reference: the per-(head, half) `projectRows` chain `projectQHeads` ran
+    // for a BF16 `q_proj` at one token. The weight rows are the checkpoint's
+    // interleaved `(query head, gate head)` order.
+    for (0..heads) |head| {
+        const start: u32 = @intCast(head * 2 * head_dim);
+        const first: u32 = @intCast(head * head_dim);
+        try harness.ple.projectRows(.{
+            .x = x_device,
+            .weight = weight_device + @as(u64, start) * in_features * 2,
+            .out = query_reference,
+            .rows = 1,
+            .in_features = in_features,
+            .out_features = head_dim,
+            .out_row_stride = width,
+            .out_first = first,
+        });
+        try harness.ple.projectRows(.{
+            .x = x_device,
+            .weight = weight_device +
+                @as(u64, start + head_dim) * in_features * 2,
+            .out = gate_reference,
+            .rows = 1,
+            .in_features = in_features,
+            .out_features = head_dim,
+            .out_row_stride = width,
+            .out_first = first,
+        });
+    }
+    try harness.ple.projectQHeadsBf16(.{
+        .x = x_device,
+        .weight = weight_device,
+        .query = query_fused,
+        .gate = gate_fused,
+        .heads = heads,
+        .head_dim = head_dim,
+        .in_features = in_features,
+    });
+    try harness.ple.stream.synchronize();
+
+    var want_query: [width]f32 = undefined;
+    var got_query: [width]f32 = undefined;
+    var want_gate: [width]f32 = undefined;
+    var got_gate: [width]f32 = undefined;
+    try harness.downloadF32(query_reference, want_query[0..]);
+    try harness.downloadF32(query_fused, got_query[0..]);
+    try harness.downloadF32(gate_reference, want_gate[0..]);
+    try harness.downloadF32(gate_fused, got_gate[0..]);
+    var non_zero: u32 = 0;
+    for (got_query) |value| {
+        if (value != 0.0) non_zero += 1;
+    }
+    for (got_gate) |value| {
+        if (value != 0.0) non_zero += 1;
+    }
+    try std.testing.expect(non_zero > 0);
+    for (0..width) |index| {
+        const expected_query = std.mem.asBytes(&want_query[index]);
+        const actual_query = std.mem.asBytes(&got_query[index]);
+        if (!std.mem.eql(u8, expected_query, actual_query)) {
+            std.debug.print(
+                "  FAIL bf16 qsplit query column {d}: differs\n",
+                .{index},
+            );
+            return error.PleProjectQSplitMismatch;
+        }
+        const expected_gate = std.mem.asBytes(&want_gate[index]);
+        const actual_gate = std.mem.asBytes(&got_gate[index]);
+        if (!std.mem.eql(u8, expected_gate, actual_gate)) {
+            std.debug.print(
+                "  FAIL bf16 qsplit gate column {d}: differs\n",
+                .{index},
+            );
+            return error.PleProjectQSplitMismatch;
+        }
+    }
+    std.debug.print(
+        "  ple bf16 qsplit {d} heads x {d} head_dim x {d}: byte-identical to " ++
+            "one launch per (head, half)\n",
+        .{ heads, head_dim, in_features },
     );
 }
 
