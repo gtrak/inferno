@@ -301,6 +301,59 @@ ple_project_bf16_rows_tiled(const float *__restrict__ x,
                            out_row_stride, out_first);
 }
 
+// The interleaved `q_proj` of a BF16 attention layer in **one launch**:
+// `weight` is `[heads * 2 * head_dim, in_features]`, the checkpoint's
+// `(query head, gate head)` rows, and a single token's product is written to
+// `y_query[head * head_dim ..]` and `y_gate[head * head_dim ..]`.
+//
+// **Why one launch.** `projectQHeads`'s BF16 path issued one launch per
+// (head, half) - 48 launches of `ple_project_bf16_rows` for the draft module's
+// 24 heads - each covering only 256 output columns (32 blocks) of a 62.9 MB
+// matrix. The host spent ~0.24 ms of the draft pass issuing them and each
+// launch read a small slice at low occupancy. The converted families already
+// fuse q_proj the same way (`gemv_fp8_qsplit_f32x`, `gemv_q8_qsplit_f32x`);
+// this is the BF16 family's form.
+//
+// **The arithmetic is `ple_project_body`'s, column for column.** Each warp
+// owns one output column and sums `i = lane, lane + 32, ...` in increasing
+// order with the same `fmaf` and the same `ple_warp`-wide shfl_down tree, so
+// every output word is bit-identical to the per-head launches it replaces.
+// Only the column-to-destination mapping changes: column `c` is head
+// `c / (2 * head_dim)`, half `(c % (2 * head_dim)) < head_dim` (query, the
+// first `head_dim` rows of the head's block), and row `head * head_dim +
+// within` of its destination buffer.
+extern "C" __global__ void __launch_bounds__(ple_threads)
+ple_project_bf16_qsplit(const float *__restrict__ x,
+                        const __nv_bfloat16 *__restrict__ weight,
+                        float *__restrict__ y_query,
+                        float *__restrict__ y_gate, int heads, int head_dim,
+                        int in_features) {
+    const int lane = static_cast<int>(threadIdx.x) % ple_warp;
+    const int warp = static_cast<int>(threadIdx.x) / ple_warp;
+    const int column = static_cast<int>(blockIdx.x) * ple_warps + warp;
+    const int half_block = 2 * head_dim;
+    if (column >= heads * half_block) {
+        return;
+    }
+    const __nv_bfloat16 *w_row =
+        weight + static_cast<size_t>(column) * in_features;
+    float sum = 0.0f;
+    for (int i = lane; i < in_features; i += ple_warp) {
+        sum = fmaf(x[i], ple_proj_weight(w_row[i]), sum);
+    }
+    for (int offset = ple_warp / 2; offset > 0; offset /= 2) {
+        sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    }
+    if (lane == 0) {
+        const int head = column / half_block;
+        const int within = column - head * half_block;
+        const bool query = within < head_dim;
+        const int row = head * head_dim + (query ? within : within - head_dim);
+        float *destination = query ? y_query : y_gate;
+        destination[row] = sum;
+    }
+}
+
 // Per-stream RMSNorm of the projected key and of the hidden state, the
 // signed-sqrt gate, and the gated value.
 //

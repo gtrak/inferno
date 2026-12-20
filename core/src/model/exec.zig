@@ -14099,7 +14099,22 @@ pub const Model = struct {
                 );
                 return;
             },
-            .bf16 => {},
+            .bf16 => |matrix| if (tokens == 1) {
+                assert(tokens == 1);
+                assert(matrix.rows == 2 * width);
+                assert(matrix.cols == hidden);
+                matrix.check();
+                try self.ple.projectQHeadsBf16(.{
+                    .x = self.state.stream_in.raw.pointer,
+                    .weight = matrix.data.pointer,
+                    .query = query.pointer,
+                    .gate = gate.pointer,
+                    .heads = heads,
+                    .head_dim = head_dim,
+                    .in_features = hidden,
+                });
+                return;
+            },
         }
         // One launch per head and half over every token: the per-token form
         // issued 2 launches per (token, head) - 21,504 per layer at a 448-token
