@@ -1,0 +1,82 @@
+prompt: 199 tokens
+reply: 32 tokens
+  reply[ 0]   4754 "{\""
+  reply[ 1]    993 "date"
+  reply[ 2]   3147 "\":\""
+  reply[ 3]     17 "2"
+  reply[ 4]     15 "0"
+  reply[ 5]     17 "2"
+  reply[ 6]     19 "4"
+  reply[ 7]     12 "-"
+  reply[ 8]     15 "0"
+  reply[ 9]     16 "1"
+  reply[10]     12 "-"
+  reply[11]     16 "1"
+  reply[12]     23 "8"
+  reply[13]   2129 "\",\""
+  reply[14]  18633 "vendor"
+  reply[15]   3147 "\":\""
+  reply[16]    792 "Cont"
+  reply[17]  26273 "oso"
+  reply[18]   4693 " Inc"
+  reply[19]   2129 "\",\""
+  reply[20]   5856 "amount"
+  reply[21]    763 "\":"
+  reply[22]     16 "1"
+  reply[23]     20 "5"
+  reply[24]     20 "5"
+  reply[25]     15 "0"
+  reply[26]     13 "."
+  reply[27]     17 "2"
+  reply[28]     20 "5"
+  reply[29]   1288 ",\""
+  reply[30]  15501 "currency"
+  reply[31]   3147 "\":\""
+
+=== suffix drafter over prompt + reply (drafts 4, min_match 3)
+round cursor  0 pending   4754 "{\"": matched  0, drafts 0 [] target ["date"] stood 0 take 1
+round cursor  1 pending    993 "date": matched  0, drafts 0 [] target ["\":\""] stood 0 take 1
+round cursor  2 pending   3147 "\":\"": matched  3, drafts 4 ["2", "0", "2", "4"] target ["2", "0", "2", "4", "-"] stood 4 take 5
+round cursor  7 pending     12 "-": matched  8, drafts 4 ["0", "1", "-", "1"] target ["0", "1", "-", "1", "8"] stood 4 take 5
+round cursor 12 pending     23 "8": matched 10, drafts 4 [",", " Cont", "oso", " Inc"] target ["\",\"", "vendor", "\":\"", "Cont", "oso"] stood 0 take 1
+round cursor 13 pending   2129 "\",\"": matched  0, drafts 0 [] target ["vendor"] stood 0 take 1
+round cursor 14 pending  18633 "vendor": matched  0, drafts 0 [] target ["\":\""] stood 0 take 1
+round cursor 15 pending   3147 "\":\"": matched  0, drafts 0 [] target ["Cont"] stood 0 take 1
+round cursor 16 pending    792 "Cont": matched  0, drafts 0 [] target ["oso"] stood 0 take 1
+round cursor 17 pending  26273 "oso": matched  0, drafts 0 [] target [" Inc"] stood 0 take 1
+round cursor 18 pending   4693 " Inc": matched  0, drafts 0 [] target ["\",\""] stood 0 take 1
+round cursor 19 pending   2129 "\",\"": matched  0, drafts 0 [] target ["amount"] stood 0 take 1
+round cursor 20 pending   5856 "amount": matched  0, drafts 0 [] target ["\":"] stood 0 take 1
+round cursor 21 pending    763 "\":": matched  0, drafts 0 [] target ["1"] stood 0 take 1
+round cursor 22 pending     16 "1": matched  4, drafts 4 ["2", "0", "0", "."] target ["5", "5", "0", ".", "2"] stood 0 take 1
+round cursor 23 pending     20 "5": matched  0, drafts 0 [] target ["5"] stood 0 take 1
+round cursor 24 pending     20 "5": matched  3, drafts 4 ["0", ".", "2", "5"] target ["0", ".", "2", "5", ",\""] stood 4 take 5
+round cursor 29 pending   1288 ",\"": matched  0, drafts 0 [] target ["currency"] stood 0 take 1
+round cursor 30 pending  15501 "currency": matched  3, drafts 0 [] target ["\":\""] stood 0 take 1
+emitted 31 ids over the reply
+
+=== the round model over the reply (plain 19.8 ms + 7 ms a row)
+min_match 2 drafts 1:  21 rounds,  31 ids 1.48 ids/round,  506.8 ms =  61.2 t/s, 13 proposing (3 kept nothing)
+min_match 2 drafts 2:  19 rounds,  31 ids 1.63 ids/round,  509.2 ms =  60.9 t/s, 11 proposing (3 kept nothing)
+min_match 2 drafts 3:  17 rounds,  31 ids 1.82 ids/round,  511.6 ms =  60.6 t/s, 11 proposing (4 kept nothing)
+min_match 2 drafts 4:  16 rounds,  31 ids 1.94 ids/round,  505.8 ms =  61.3 t/s, 9 proposing (3 kept nothing)
+min_match 2 drafts 6:  15 rounds,  31 ids 2.07 ids/round,  549.0 ms =  56.5 t/s, 9 proposing (3 kept nothing)
+min_match 2 drafts 8:  15 rounds,  31 ids 2.07 ids/round,  591.0 ms =  52.5 t/s, 9 proposing (3 kept nothing)
+min_match 3 drafts 1:  24 rounds,  31 ids 1.29 ids/round,  545.2 ms =  56.9 t/s, 10 proposing (3 kept nothing)
+min_match 3 drafts 2:  22 rounds,  31 ids 1.41 ids/round,  533.6 ms =  58.1 t/s, 7 proposing (2 kept nothing)
+min_match 3 drafts 3:  21 rounds,  31 ids 1.48 ids/round,  541.8 ms =  57.2 t/s, 7 proposing (3 kept nothing)
+min_match 3 drafts 4:  19 rounds,  31 ids 1.63 ids/round,  516.2 ms =  60.1 t/s, 5 proposing (2 kept nothing)
+min_match 3 drafts 6:  19 rounds,  31 ids 1.63 ids/round,  558.2 ms =  55.5 t/s, 5 proposing (2 kept nothing)
+min_match 3 drafts 8:  19 rounds,  31 ids 1.63 ids/round,  586.2 ms =  52.9 t/s, 4 proposing (2 kept nothing)
+min_match 4 drafts 1:  25 rounds,  31 ids 1.24 ids/round,  551.0 ms =  56.3 t/s, 8 proposing (2 kept nothing)
+min_match 4 drafts 2:  23 rounds,  31 ids 1.35 ids/round,  553.4 ms =  56.0 t/s, 7 proposing (3 kept nothing)
+min_match 4 drafts 3:  22 rounds,  31 ids 1.41 ids/round,  540.6 ms =  57.3 t/s, 5 proposing (2 kept nothing)
+min_match 4 drafts 4:  21 rounds,  31 ids 1.48 ids/round,  548.8 ms =  56.5 t/s, 5 proposing (2 kept nothing)
+min_match 4 drafts 6:  21 rounds,  31 ids 1.48 ids/round,  583.8 ms =  53.1 t/s, 5 proposing (2 kept nothing)
+min_match 4 drafts 8:  20 rounds,  31 ids 1.55 ids/round,  599.0 ms =  51.8 t/s, 4 proposing (2 kept nothing)
+min_match 5 drafts 1:  26 rounds,  31 ids 1.19 ids/round,  563.8 ms =  55.0 t/s, 7 proposing (2 kept nothing)
+min_match 5 drafts 2:  24 rounds,  31 ids 1.29 ids/round,  538.2 ms =  57.6 t/s, 5 proposing (1 kept nothing)
+min_match 5 drafts 3:  23 rounds,  31 ids 1.35 ids/round,  539.4 ms =  57.5 t/s, 4 proposing (1 kept nothing)
+min_match 5 drafts 4:  23 rounds,  31 ids 1.35 ids/round,  553.4 ms =  56.0 t/s, 4 proposing (1 kept nothing)
+min_match 5 drafts 6:  23 rounds,  31 ids 1.35 ids/round,  567.4 ms =  54.6 t/s, 3 proposing (1 kept nothing)
+min_match 5 drafts 8:  22 rounds,  31 ids 1.41 ids/round,  568.6 ms =  54.5 t/s, 3 proposing (1 kept nothing)
