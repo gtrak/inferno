@@ -927,6 +927,10 @@ constexpr int index_staged_columns = 8;
 constexpr int index_staged_threads = 128;
 constexpr int index_staged_chunk = 256;
 constexpr int index_staged_stages = 2;
+/// Rows the staged projection serves at once: one decode row or a verify's
+/// `INFERNO_MTP_K + 1` rows (mirrors `moe.zig`'s `dense_row_rows_max` and
+/// `attention.zig`'s `index_staged_rows_max`).
+constexpr int index_staged_rows_max = 9;
 /// Eight extra bf16 a row keeps the 16-byte alignment of the shared row
 /// (`256 + 8` bf16 = 528 B) and breaks the bank conflict the eight accumulate
 /// threads would otherwise take reading `tile[stage][tid][j]` at one `j`.
@@ -945,12 +949,12 @@ static_assert(index_staged_columns <= warp_size,
               "the accumulate threads are one warp");
 
 /// Issues one chunk's copies into `stage`: the block's `index_staged_columns`
-/// weight rows (predicated on the column existing and the octet being inside
-/// the contraction) and the activation chunk once, which every column of the
-/// block then reads from shared instead of re-reading it from L2.
+/// weight rows and the `kRows` activation rows' chunk, each once, which every
+/// column of the block then reads from shared instead of re-reading it from L2.
+template <int kRows>
 __device__ __forceinline__ void index_project_issue_stage(
     __nv_bfloat16 tile[index_staged_stages][index_staged_columns][index_staged_row],
-    __nv_bfloat16 activation[index_staged_stages][index_staged_row],
+    __nv_bfloat16 activation[index_staged_stages][index_staged_rows_max][index_staged_row],
     const __nv_bfloat16* hidden,
     const __nv_bfloat16* weight,
     int chunk,
@@ -971,51 +975,57 @@ __device__ __forceinline__ void index_project_issue_stage(
             weight + static_cast<long long>(column) * in_features + base,
             column < out_features && base < in_features);
     }
-    for (int octet = tid; octet < index_staged_chunk / index_octet_elems;
-         octet += index_staged_threads) {
-        const int base = first + octet * index_octet_elems;
-        copy_async_16_pred(
-            &activation[stage][octet * index_octet_elems],
-            hidden + base,
-            base < in_features);
+    for (int row = 0; row < kRows; ++row) {
+        for (int octet = tid; octet < index_staged_chunk / index_octet_elems;
+             octet += index_staged_threads) {
+            const int base = first + octet * index_octet_elems;
+            copy_async_16_pred(
+                &activation[stage][row][octet * index_octet_elems],
+                hidden + static_cast<long long>(row) * in_features + base,
+                base < in_features);
+        }
     }
     copy_async_commit();
 }
 
-extern "C" __global__ void __launch_bounds__(index_staged_threads)
-indexer_project_staged(
+/// One instantiation of the staged projection for `kRows` activation rows:
+/// each row's sum is `indexer_project`'s own `index_dot_octet` over ascending
+/// `base` - the same bf16 terms in the same order - so every word is the
+/// pair-form kernel's word for that row (`the decode indexer project is
+/// bit-identical to the tiled prefill form`, and the rows case is compared to
+/// the untiled form in `the rows indexer project is bit-identical to the pair
+/// form`).
+template <int kRows>
+__device__ __forceinline__ void index_project_staged_body(
     const __nv_bfloat16* hidden,
     const __nv_bfloat16* weight,
     float* out,
-    int rows,
     int in_features,
-    int out_features) {
-    __shared__ __nv_bfloat16 tile[index_staged_stages][index_staged_columns]
-                                              [index_staged_row];
-    __shared__ __nv_bfloat16 activation[index_staged_stages][index_staged_row];
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int first_column = static_cast<int>(blockIdx.x) * index_staged_columns;
-    // The dispatcher serves only `rows == 1` and a contraction that is a whole
-    // number of octets: the row index is 0 and every weight row is 16-byte
-    // aligned for `cp.async.cg`. Both are the caller's contract; `rows` is
-    // accepted so the argument list is the kernel above's.
-    assert(rows == 1);
-    assert(in_features % index_octet_elems == 0);
+    int out_features,
+    int tid,
+    int first_column,
+    __nv_bfloat16 (*tile)[index_staged_columns][index_staged_row],
+    __nv_bfloat16 (*activation)[index_staged_rows_max][index_staged_row]) {
     const int chunks = (in_features + index_staged_chunk - 1) / index_staged_chunk;
 
-    float total = 0.0f;
+    float total[kRows];
+#pragma unroll
+    for (int row = 0; row < kRows; ++row) {
+        total[row] = 0.0f;
+    }
     for (int stage = 0; stage < index_staged_stages - 1 && stage < chunks;
          ++stage) {
-        index_project_issue_stage(tile, activation, hidden, weight, stage, stage,
-                                  first_column, out_features, in_features, tid);
+        index_project_issue_stage<kRows>(tile, activation, hidden, weight,
+                                         stage, stage, first_column,
+                                         out_features, in_features, tid);
     }
     for (int chunk = 0; chunk < chunks; ++chunk) {
         const int ahead = chunk + index_staged_stages - 1;
         if (ahead < chunks) {
-            index_project_issue_stage(tile, activation, hidden, weight, ahead,
-                                      ahead % index_staged_stages, first_column,
-                                      out_features, in_features, tid);
+            index_project_issue_stage<kRows>(tile, activation, hidden, weight,
+                                             ahead, ahead % index_staged_stages,
+                                             first_column, out_features,
+                                             in_features, tid);
             copy_async_wait<index_staged_stages - 1>();
         } else {
             copy_async_wait<0>();
@@ -1024,7 +1034,6 @@ indexer_project_staged(
         const int stage = chunk % index_staged_stages;
         if (tid < index_staged_columns && first_column + tid < out_features) {
             const __nv_bfloat16* source = tile[stage][tid];
-            const __nv_bfloat16* values = activation[stage];
             const int remaining = in_features - chunk * index_staged_chunk;
             const int last = remaining < index_staged_chunk
                                  ? remaining
@@ -1038,19 +1047,106 @@ indexer_project_staged(
                  base += index_octet_elems) {
                 const uint4 packed_weight =
                     *reinterpret_cast<const uint4*>(source + base);
-                const uint4 packed_hidden =
-                    *reinterpret_cast<const uint4*>(values + base);
-                total = index_dot_octet(packed_hidden, packed_weight, total);
+#pragma unroll
+                for (int row = 0; row < kRows; ++row) {
+                    const uint4 packed_hidden = *reinterpret_cast<const uint4*>(
+                        activation[stage][row] + base);
+                    total[row] =
+                        index_dot_octet(packed_hidden, packed_weight, total[row]);
+                }
             }
             for (; base < last; ++base) {
-                total += __bfloat162float(values[base]) *
-                    __bfloat162float(source[base]);
+#pragma unroll
+                for (int row = 0; row < kRows; ++row) {
+                    total[row] += __bfloat162float(activation[stage][row][base]) *
+                        __bfloat162float(source[base]);
+                }
             }
         }
         __syncthreads();
     }
     if (tid < index_staged_columns && first_column + tid < out_features) {
-        out[first_column + tid] = total;
+#pragma unroll
+        for (int row = 0; row < kRows; ++row) {
+            out[static_cast<long long>(row) * out_features +
+                first_column + tid] = total[row];
+        }
+    }
+}
+
+/// The staged projection: `rows` activation rows against the weight tile,
+/// staged once. The dispatcher serves `rows` 1..=`index_staged_rows_max` and a
+/// contraction that is a whole number of octets; the one-row instantiation is
+/// the decode kernel's own instruction sequence.
+extern "C" __global__ void __launch_bounds__(index_staged_threads)
+indexer_project_staged(
+    const __nv_bfloat16* hidden,
+    const __nv_bfloat16* weight,
+    float* out,
+    int rows,
+    int in_features,
+    int out_features) {
+    __shared__ __nv_bfloat16 tile[index_staged_stages][index_staged_columns]
+                                              [index_staged_row];
+    __shared__ __nv_bfloat16 activation[index_staged_stages]
+                                             [index_staged_rows_max]
+                                             [index_staged_row];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int first_column = static_cast<int>(blockIdx.x) * index_staged_columns;
+    // The dispatcher serves `rows` 1..=index_staged_rows_max and a contraction
+    // that is a whole number of octets: every weight row is 16-byte aligned
+    // for `cp.async.cg`.
+    assert(rows >= 1 && rows <= index_staged_rows_max);
+    assert(in_features % index_octet_elems == 0);
+    switch (rows) {
+        case 1:
+            index_project_staged_body<1>(hidden, weight, out, in_features,
+                                         out_features, tid, first_column, tile,
+                                         activation);
+            break;
+        case 2:
+            index_project_staged_body<2>(hidden, weight, out, in_features,
+                                         out_features, tid, first_column, tile,
+                                         activation);
+            break;
+        case 3:
+            index_project_staged_body<3>(hidden, weight, out, in_features,
+                                         out_features, tid, first_column, tile,
+                                         activation);
+            break;
+        case 4:
+            index_project_staged_body<4>(hidden, weight, out, in_features,
+                                         out_features, tid, first_column, tile,
+                                         activation);
+            break;
+        case 5:
+            index_project_staged_body<5>(hidden, weight, out, in_features,
+                                         out_features, tid, first_column, tile,
+                                         activation);
+            break;
+        case 6:
+            index_project_staged_body<6>(hidden, weight, out, in_features,
+                                         out_features, tid, first_column, tile,
+                                         activation);
+            break;
+        case 7:
+            index_project_staged_body<7>(hidden, weight, out, in_features,
+                                         out_features, tid, first_column, tile,
+                                         activation);
+            break;
+        case 8:
+            index_project_staged_body<8>(hidden, weight, out, in_features,
+                                         out_features, tid, first_column, tile,
+                                         activation);
+            break;
+        case 9:
+            index_project_staged_body<9>(hidden, weight, out, in_features,
+                                         out_features, tid, first_column, tile,
+                                         activation);
+            break;
+        default:
+            break;
     }
 }
 

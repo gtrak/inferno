@@ -177,6 +177,11 @@ const index_octet_elems: u32 = 8;
 const index_staged_columns: u32 = 8;
 const index_staged_threads: u32 = 128;
 
+/// Rows one `indexer_project_staged` call may cover: the decode row or a
+/// verify's `dense_row_rows_max` rows (`attention.cu`'s
+/// `index_staged_rows_max`, which mirrors `moe.zig`'s `dense_row_rows_max`).
+const index_staged_rows_max: u32 = 9;
+
 /// Blocks one CTA scores in the per-block score stage; it mirrors
 /// `scores_per_cta` in `attention.cu`.
 const scores_per_cta: u32 = 16;
@@ -1104,13 +1109,18 @@ pub const Attention = struct {
         // unrolled, predicated slot loop would cost `index_row_tile` times the
         // instructions for one row. Both arms are bit-identical.
         const tiled = args.rows >= index_row_tile;
-        // The one-row launch is the decode step, and it is the shape whose
-        // weights are cold every step: the staged block is what hides the DRAM
-        // trip there (`attention.cu`'s `indexer_project_staged`, 5.90x on
-        // `tools/bench/indexer_project_shape.cu`). It needs every weight row
-        // 16-byte aligned for `cp.async.cg`, which is the same condition the
-        // unrolled octet path of `indexer_project` already chooses on.
-        if (args.rows == 1 and args.in_features % index_octet_elems == 0) {
+        // The staged form serves the decode row and a verify's `rows` (2..=9):
+        // its weight tile is cold every step and the staged block is what
+        // hides the DRAM trip (`attention.cu`'s `indexer_project_staged`, 5.90x
+        // on `tools/bench/indexer_project_shape.cu` at one row, and the same
+        // staged tile over `rows` activation rows for a verify). It needs
+        // every weight row 16-byte aligned for `cp.async.cg`, which is the
+        // same condition the unrolled octet path of `indexer_project` already
+        // chooses on.
+        if (args.rows <= index_staged_rows_max and
+            args.in_features % index_octet_elems == 0)
+        {
+            assert(args.rows >= 1 and args.rows <= index_staged_rows_max);
             const blocks = (width + index_staged_columns - 1) / index_staged_columns;
             try self.kernels.indexer_project_staged.launch(
                 .{ blocks, 1, 1 },
@@ -5812,6 +5822,108 @@ test "the decode indexer project is bit-identical to the tiled prefill form" {
     // octet x 4), so the tail loop is compared too.
     try checkIndexerProjectIdentity(&harness, 2560, 0x51ce_1100);
     try checkIndexerProjectIdentity(&harness, 64, 0x51ce_1101);
+}
+
+/// Byte-for-byte comparison of the **rows** `indexer_project_staged` (the
+/// verify's 2..=9 rows, one weight stage for all of them) against the tiled
+/// prefill form over the same weights and activation rows: every output row's
+/// sum is `index_dot_octet` over the same ascending pairs, so each row's words
+/// are the pair form's words. Both runs go through the full indexer stage, so
+/// the dispatch `attention.zig` chooses is the one under test.
+fn checkIndexerProjectRowsIdentity(
+    harness: *Harness,
+    in_features: u32,
+    rows: u32,
+    seed: u64,
+) !void {
+    assert(in_features > 0);
+    assert(rows >= 2 and rows <= index_staged_rows_max);
+
+    const allocator = harness.allocator;
+    const shapes = Shapes.real;
+    const arena_length: u32 = 64;
+    const tiles: u32 = index_row_tile;
+    assert(arena_length >= tiles);
+    var random = try RandomIndexer.make(
+        harness,
+        shapes,
+        arena_length,
+        tiles,
+        in_features,
+        seed,
+    );
+    defer random.deinit(allocator);
+
+    // The tiled run's own shape (16 rows), and the rows run over the same
+    // weights and its first `rows` activation rows and positions.
+    const tiled_input = random.view();
+    var rows_input = tiled_input;
+    rows_input.rows = rows;
+    rows_input.hidden = random.hidden[0 .. @as(usize, rows) * in_features];
+    rows_input.positions = random.positions[0..rows];
+
+    const tiled_selected = try allocator.alloc(
+        i32,
+        @as(usize, tiles) * shapes.slots(),
+    );
+    defer allocator.free(tiled_selected);
+    const rows_selected = try allocator.alloc(
+        i32,
+        @as(usize, rows) * shapes.slots(),
+    );
+    defer allocator.free(rows_selected);
+    var tiled_args: IndexerArgs = undefined;
+    var rows_args: IndexerArgs = undefined;
+    try runIndexer(harness, tiled_input, tiled_selected, null, &tiled_args, null, null);
+    try runIndexer(harness, rows_input, rows_selected, null, &rows_args, null, null);
+
+    const width: usize = @intCast(shapes.projectedWidth());
+    const count: usize = @as(usize, rows) * width;
+    const tiled_words = try allocator.alloc(f32, @as(usize, tiles) * width);
+    defer allocator.free(tiled_words);
+    const rows_words = try allocator.alloc(f32, count);
+    defer allocator.free(rows_words);
+    try harness.downloadF32(tiled_args.projected, tiled_words);
+    try harness.downloadF32(rows_args.projected, rows_words);
+
+    var magnitude: f32 = 0;
+    for (rows_words) |value| magnitude = @max(magnitude, @abs(value));
+    std.debug.print(
+        "    indexer project rows {d} vs {d}, k {d}: y[0]={e:.3}\n",
+        .{ rows, tiles, in_features, rows_words[0] },
+    );
+    try std.testing.expect(magnitude > 0);
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(tiled_words[0..count]),
+        std.mem.sliceAsBytes(rows_words),
+    );
+}
+
+test "the rows indexer project is bit-identical to the pair form" {
+    var harness = try Harness.open(std.testing.allocator);
+    defer harness.deinit();
+
+    // Every verify depth the dispatch sends to the staged kernel (2..=9), at
+    // the model's contraction and at a short one whose single chunk is a
+    // partial octet tail; rows 2, 5 and 9 cover the three tile dispatches.
+    var rows: u32 = 2;
+    while (rows <= index_staged_rows_max) : (rows += 1) {
+        try checkIndexerProjectRowsIdentity(
+            &harness,
+            2560,
+            rows,
+            0x51ce_1200 + rows,
+        );
+    }
+    for ([_]u32{ 2, 5, 9 }) |short| {
+        try checkIndexerProjectRowsIdentity(
+            &harness,
+            64,
+            short,
+            0x51ce_1300 + short,
+        );
+    }
 }
 
 test "the indexer top-k breaks ties the way the reference does" {

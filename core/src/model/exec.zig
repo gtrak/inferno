@@ -2624,6 +2624,28 @@ pub const route_status_offset_bytes: u64 = 64;
 pub const route_status_stride_bytes: u64 = 80;
 pub const route_status_stride_words: u32 = route_status_stride_bytes / 4;
 
+/// The **rows** route form's per-layer status record: `miss_flag`, the distinct
+/// expert count, then the resolved slot of each distinct expert ascending. A
+/// verify's union is up to `dense_row_rows_max * top_k` = 90 experts (144 at
+/// the kernel's top-k bound), which does not fit the 80-byte one-row record in
+/// the finiteness mask's page, so the rows form owns its own region: one
+/// `route_rows_status_stride_bytes` record per layer, 48 layers = 30,720 B.
+pub const route_rows_status_stride_bytes: u64 = 640;
+pub const route_rows_status_stride_words: u32 =
+    @intCast(route_rows_status_stride_bytes / @sizeOf(u32));
+
+/// The most distinct experts one rows route can resolve: the kernel's own
+/// thread bound (`route_rows_threads` 160 is at least this many).
+pub const route_rows_slots_max: usize =
+    @intCast(moe.dense_row_rows_max * moe.route_resolve_max_topk);
+
+comptime {
+    assert((2 + route_rows_slots_max) * @sizeOf(u32) <=
+        route_rows_status_stride_bytes);
+    assert(moe.dense_row_rows_max * moe.route_resolve_max_topk <=
+        moe.route_rows_threads);
+}
+
 /// The contiguous expert range one rank owns, as the routed pair plan needs it.
 ///
 /// A plan built with one of these leaves every peer's pair out: the expert is
@@ -7250,6 +7272,13 @@ pub const Model = struct {
         /// the speculative step (A2) read the finiteness mask and every layer's
         /// record in the one copy `finishFiniteness` already makes.
         status: cuda_context.DeviceBuffer,
+        /// The **rows** route form's per-layer status records, one
+        /// `route_rows_status_stride_bytes` a layer: `miss_flag`, the distinct
+        /// expert count, then the resolved slot per distinct expert ascending.
+        /// The one-row step keeps `status` (the mask page's 80-byte records);
+        /// a verify's union of up to 90 experts does not fit one of those, so
+        /// it has its own region and its own one-copy readback a layer.
+        rows_status: cuda_context.DeviceBuffer,
         /// The hot region and the fetch pool are two allocations
         /// (`multi.ExpertTier.deviceSlot`): a slot below `hot_slots` is
         /// `hot_base + slot * slot_stride`, any other `pool_base + (slot -
@@ -7826,14 +7855,16 @@ pub const Model = struct {
     /// **One predicate, named once.** Every term is either a shape this kernel
     /// does not serve or an instrument that reads the host route:
     ///
-    /// * `tokens == 1` - the decode step. The resolver writes one table row per
-    ///   router slot, which is the one-token form; a chunk keeps the
-    ///   row-batched path.
+    /// * `tokens` 1..=`dense_row_rows_max` - the decode step or a verify's
+    ///   rows; a chunk keeps the row-batched prefill path. A verify row count
+    ///   must be in the decode form (`decodeForm`), which is the form whose
+    ///   products read the row-batched grouped GEMV this resolver feeds.
     /// * `.slot` - `.expert` is expert-parallel, whose route names peers'
     ///   experts this rank's directory has no entry for: a peer is not a miss,
     ///   and the resolver cannot tell the two apart.
     /// * `capacity == top_k` - one batch is the whole route, which is what makes
-    ///   `group_count = top_k` the layer's whole product.
+    ///   `group_count = top_k` the layer's whole product (one token) and the
+    ///   rows table's `tokens * top_k` capacity the route's bound.
     /// * `ringAhead == null` - the prefetch ring issues copies the resolver's
     ///   launch does not wait for (`awaitPending` orders a planned move, and the
     ///   device path plans none).
@@ -7855,7 +7886,8 @@ pub const Model = struct {
         assert(tokens > 0);
         assert(top_k > 0);
 
-        if (tokens != 1) return false;
+        if (tokens > moe.dense_row_rows_max) return false;
+        if (tokens != 1 and !self.decodeForm(tokens)) return false;
         if (provider.purpose != .slab) return false;
         if (provider.route == null) return false;
         if (self.state.combine_layout != .slot) return false;
@@ -8083,6 +8115,167 @@ pub const Model = struct {
         return true;
     }
 
+    /// The device route path for a **verify** (`tokens` 2..=`dense_row_rows_max`):
+    /// the rows form of `moeRoutedDevice`. The resolver builds the union group
+    /// table and the route-pair table on the device from the `tokens * top_k`
+    /// ids `launchRouterTopk` wrote, one record per distinct expert in the
+    /// order `planRoutedPairs` + `routedExpertSlabGroupedRows` build on the
+    /// host, and the host reads back the status record
+    /// (`[miss_flag, distinct, slots...]`) instead of the ids.
+    ///
+    /// Returns `false` on a miss - any selected expert whose directory entry is
+    /// `route_no_slot` - so the caller runs the eager path for the layer
+    /// unchanged, exactly as the one-row form does. On a hit the two
+    /// row-batched grouped launches run over `distinct` groups in one launch
+    /// each, and the distinct experts' slots are booked through
+    /// `route.resolved`.
+    fn moeRoutedDeviceRows(
+        self: *Model,
+        layer: LoadedLayer,
+        tokens: u32,
+        provider: ExpertProvider,
+        top_k: u32,
+    ) !bool {
+        assert(tokens > 1 and tokens <= moe.dense_row_rows_max);
+        assert(tokens <= self.mtp_rows_max);
+        assert(self.decodeForm(tokens));
+        assert(!self.route_spec_active);
+        assert(layer.index < self.plan.layer_count);
+        assert(provider.purpose == .slab);
+        assert(provider.capacity == top_k);
+        assert(self.state.combine_layout == .slot);
+        assert(top_k > 0 and top_k <= moe.route_resolve_max_topk);
+        const route = provider.route orelse
+            return error.ProviderPurposeMismatch;
+        assert(layer.index >= route.first_layer and
+            layer.index < route.first_layer + route.layers);
+
+        const hidden: u32 = self.config.hidden_size;
+        const intermediate: u32 = self.config.moe_intermediate_size;
+        const pairs: u32 = tokens * top_k;
+        const pair_bytes: u64 = gemv.f32_group_pair_rows_bytes;
+        const group_bytes: u64 = gemv.f32_group_rows_bytes;
+        // Two regions of the one scratch `routedExpertSlabGroupedRows` fills:
+        // the fused gate/up records, then the down records. The resolver writes
+        // both, so there is no host table and no copy.
+        const pair_width: u64 = @as(u64, pairs) * pair_bytes;
+        const groups_width: u64 = @as(u64, pairs) * group_bytes;
+        assert(self.state.moe_gemv_groups.bytes >= pair_width + groups_width);
+        const pair_table = state_module.view(
+            &self.state.moe_gemv_groups,
+            0,
+            pair_width,
+        );
+        const group_table = state_module.view(
+            &self.state.moe_gemv_groups,
+            pair_width,
+            groups_width,
+        );
+        // The route-pair table the records point into: sources then
+        // destinations, `[2][tokens * top_k]`, the region the eager path
+        // uploads from `planRoutedPairs`.
+        const route_table = state_module.view(
+            &self.state.moe_route,
+            0,
+            @as(u64, pairs) * 2 * @sizeOf(u32),
+        );
+
+        const local_layer = layer.index - route.first_layer;
+        assert(local_layer < route.layers);
+        assert((@as(u64, pairs) + 2) * 4 <= route_rows_status_stride_bytes);
+        const status_record = state_module.view(
+            &route.rows_status,
+            @as(u64, local_layer) * route_rows_status_stride_bytes,
+            route_rows_status_stride_bytes,
+        );
+        try moe.launchRouteResolve(
+            &self.moe_kernels,
+            &self.ple.stream,
+            .{
+                .indices = &self.state.moe_indices,
+                .dir = &route.dir,
+                .scale2 = &route.scale2,
+                .extents = &route.extents,
+                .hot_base = route.hot_base,
+                .pool_base = route.pool_base,
+                .slot_stride = route.slot_stride,
+                .hot_slots = route.hot_slots,
+                .local_layer = local_layer,
+                .owners = route.owners,
+                .x = &self.state.stream_in.raw,
+                .act = &self.state.moe_act.raw,
+                .expert_out = &self.state.moe_expert_out.raw,
+                .pairs = &pair_table,
+                .groups = &group_table,
+                .status = &status_record,
+                .hidden = hidden,
+                .intermediate = intermediate,
+                .top_k = top_k,
+                // `.slot` is the predicate's own shape; the kernel takes the
+                // layout rather than assuming it, so the `.expert` row rule is
+                // a tested branch and not a dead one.
+                .expert_layout = self.state.combine_layout == .expert,
+                .tokens = tokens,
+                .route_table = &route_table,
+            },
+        );
+        // The shared expert is route-independent, so it is queued before the
+        // status readback wait and overlaps the router and resolver on the
+        // device (the one-row form's order, MOESEAM B).
+        try self.loadedSharedExpert(layer, tokens);
+        self.cost_family.setPhase(.routed_experts);
+        var status_words: [route_rows_status_stride_words]u32 = undefined;
+        const words = status_words[0 .. @as(usize, pairs) + 2];
+        assert(words.len * 4 <= status_record.bytes);
+        var route_timer = std.time.Timer.start() catch null;
+        try self.state.downloadRawAt(
+            &status_record,
+            std.mem.sliceAsBytes(words),
+            .route_ids,
+        );
+        if (route_timer) |*timer| {
+            const lap = timer.read();
+            self.timings.route_ns += lap;
+            if (self.cost.enabled) self.cost.route_ns[layer.index] += lap;
+        }
+        if (words[0] != 0) {
+            // A selected expert this rank does not hold: the layer takes the
+            // eager path from the top, ids and all, exactly as the one-row
+            // form does. The tables written above are discarded with the
+            // layer's other scratch.
+            return false;
+        }
+        try self.pumpIncomingHop();
+        const distinct: u32 = words[1];
+        assert(distinct > 0 and distinct <= pairs);
+        try gemv.launchGemvNvfp4F32SplitGroupedGateUpRows(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &pair_table,
+            &self.state.stream_in.raw,
+            &self.state.moe_act.raw,
+            intermediate,
+            hidden,
+            distinct,
+        );
+        try gemv.launchGemvNvfp4F32SplitGroupedRows(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &group_table,
+            &self.state.moe_act.raw,
+            &self.state.moe_expert_out.raw,
+            hidden,
+            intermediate,
+            distinct,
+        );
+        try route.resolved(
+            provider.user,
+            layer.index,
+            words[2..][0..@as(usize, distinct)],
+        );
+        return true;
+    }
+
     /// The routed MoE block's one implementation: router, shared expert,
     /// top-k, every selected expert through the provider, one combine into
     /// `stream_out`. `forwardLayer` reaches it from `moeBlock`, with the
@@ -8181,14 +8374,17 @@ pub const Model = struct {
         // path below unchanged.
         const gap = tokens == 1 and self.host_gap.enabled;
         const device_route = if (self.deviceRouteEligible(layer, tokens, provider, top_k))
-            try self.moeRoutedDevice(layer, tokens, provider, top_k)
+            if (tokens == 1)
+                try self.moeRoutedDevice(layer, tokens, provider, top_k)
+            else
+                try self.moeRoutedDeviceRows(layer, tokens, provider, top_k)
         else
             false;
         if (device_route) {
-            // The device path is the `.slot` one-token form: the route is this
-            // rank's whole, so there is no shard to skip and no peer product to
-            // gather, and no host-gap phase to lap (`deviceRouteEligible`
-            // excludes the instrument).
+            // The device path is the `.slot` form (one token or a verify's
+            // rows): the route is this rank's whole, so there is no shard to
+            // skip and no peer product to gather, and no host-gap phase to lap
+            // (`deviceRouteEligible` excludes the instrument).
             assert(!expert_parallel and shard == null);
             assert(!gap);
             assert(self.state.combine_layout == .slot);
@@ -11212,7 +11408,8 @@ pub const Model = struct {
         // Two regions in the slot: the fused gate/up pair records, then the
         // down records. `capacity x (56 + 40)` fits the `3 x capacity x 40` the
         // one-row form's three regions reserve, which is what the arena sizes
-        // `moe_gemv_groups` to (`3 * top_k * 40`; `capacity <= top_k`).
+        // `moe_gemv_groups` to at least (`3 * top_k * 40`, widened to the rows
+        // union's `dense_row_rows_max * top_k` records).
         const width: u64 = @as(u64, provider.capacity) * gemv.f32_group_bytes;
         const pair_width: u64 = @as(u64, provider.capacity) * pair_bytes;
         const rows_width: u64 = @as(u64, provider.capacity) * group_bytes;

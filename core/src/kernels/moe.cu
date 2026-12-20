@@ -2878,6 +2878,36 @@ struct RouteGroup {
 static_assert(sizeof(RouteGroup) == 40,
               "the grouped GEMV's record is 40 bytes");
 
+// The two record shapes the row-batched grouped decode GEMV reads
+// (`GemvF32GroupPairRows` / `GemvF32GroupRows` in `kernels/gemv.cu`), declared
+// again here because a cubin is one translation unit; `moe.zig`'s
+// `F32GroupPairRows` / `F32GroupRows` static-assert the same layouts.
+struct RouteGroupPairRows {
+    const uint8_t *w_packed_gate;
+    const uint8_t *w_scales_gate;
+    const uint8_t *w_packed_up;
+    const uint8_t *w_scales_up;
+    const int *x_rows;
+    float gate_scale_2;
+    float up_scale_2;
+    int act_first;
+    int m;
+};
+static_assert(sizeof(RouteGroupPairRows) == 56,
+              "the row-batched grouped gate/up record is 56 bytes");
+
+struct RouteGroupRows {
+    const uint8_t *w_packed;
+    const uint8_t *w_scales;
+    const int *y_rows;
+    float scale_2;
+    int x_first;
+    int m;
+    int pad;
+};
+static_assert(sizeof(RouteGroupRows) == 40,
+              "the row-batched grouped down record is 40 bytes");
+
 // Extents one layer's slab image carries: the twelve records `SlabMeta` holds
 // (weight, block scales and per-tensor scale for gate, up and down, in the
 // walk's order), a row per layer because every expert of a layer has the same
@@ -2888,36 +2918,62 @@ constexpr int route_extents = 12;
 // expert this rank does not hold, so a stale slot cannot be read as valid.
 constexpr uint32_t route_no_slot = 0xFFFFFFFFu;
 
-// One block, one thread per selected expert, no shared memory and no tensor
-// pipe: the resolver is a table build, not a product.
+// Rows a route may cover (`INFERNO_MTP_K + 1`): one decode token or a verify.
+// Mirrors `moe.zig`'s `dense_row_rows_max`; the launcher asserts the two agree.
+constexpr int route_rows_max = staged_rows_max;
+constexpr int route_pairs_max = route_rows_max * router_row_topk_max;
+// One block, one thread per route pair (a verify's union is at most 9 x 16 =
+// 144 pairs). The one-row form launches only `top_k` threads of it.
+constexpr int route_rows_threads = 160;
+static_assert(route_pairs_max <= route_rows_threads,
+              "a thread per route pair, in one block");
+
+// One block: one thread per selected expert at one token, or one thread per
+// (token, slot) pair for a verify's `tokens` rows. No tensor pipe: the resolver
+// is a table build, not a product.
 //
-// **It writes what `exec.routedExpertSlabGrouped` writes.** That loop took the
-// layer's distinct experts in ascending order, addressed each one's resident
-// slot through `provider.slab`, and filled one `GemvF32GroupPair` (gate and up,
-// one activation row each, one shared `gate/up` per-tensor scale) and one
-// `GemvF32Group` (down) per expert, `index` selecting the activation row of
-// `moe_act`. Here thread `i` is the router's slot `i`, so the activation row is
-// `i` and the combine row is `i` under the `.slot` layout (or the expert id
-// under `.expert`). The grouped GEMV's blocks are independent per `blockIdx.y`,
-// so which row of the table carries which expert cannot move a product: the
-// same records, in router order instead of ascending order, are the same
-// arithmetic.
+// **One token (`tokens == 1`) writes what `exec.routedExpertSlabGrouped`
+// writes.** That loop took the layer's distinct experts in ascending order,
+// addressed each one's resident slot through `provider.slab`, and filled one
+// `GemvF32GroupPair` (gate and up, one activation row each, one shared
+// `gate/up` per-tensor scale) and one `GemvF32Group` (down) per expert, `index`
+// selecting the activation row of `moe_act`. Here thread `i` is the router's
+// slot `i`, so the activation row is `i` and the combine row is `i` under the
+// `.slot` layout (or the expert id under `.expert`). The grouped GEMV's blocks
+// are independent per `blockIdx.y`, so which row of the table carries which
+// expert cannot move a product: the same records, in router order instead of
+// ascending order, are the same arithmetic.
+//
+// **A verify (`tokens` 2..=9) writes the union group table**
+// `exec.routedExpertSlabGroupedRows` builds on the host: one
+// `GemvF32GroupPairRows` and one `GemvF32GroupRows` record per distinct expert
+// of the layer, in the **same ascending-expert, token-order** the host's
+// `planRoutedPairs` produces, plus the route-pair table (`sources` then
+// `destinations`) those records point into. Thread `i` is pair `i` of the
+// row-major `indices[tokens * top_k]` (token `i / top_k`, router slot
+// `i % top_k`); its rank in (expert, token, slot) order is the pair's place in
+// the table, so every expert's span is its routed rows in token order and its
+// `act_first` / `x_first` is the span's start. `status` is then
+// `[miss_flag, distinct_count, slot per distinct expert ascending]`.
 //
 // **A miss is written, not refused.** A selected expert whose directory entry
-// is `route_no_slot` sets `status[0]` and writes an **inert** record: the
-// destination row the product would write is set as usual, every pointer and
-// scale is zero, and `x == nullptr` is what the two grouped GEMV kernels test
-// before staging an activation - they zero the destination row and read
-// nothing through a pointer this kernel did not resolve. That is what lets a
-// no-readback step (A2) launch the products before the host knows the route
-// missed: the void token stays finite and the end-of-step flag reruns it.
+// is `route_no_slot` sets `status[0]`. In the one-row form the record is
+// **inert**: the destination row the product would write is set as usual,
+// every pointer and scale is zero, and `x == nullptr` is what the two grouped
+// GEMV kernels test before staging an activation - they zero the destination
+// row and read nothing through a pointer this kernel did not resolve. In the
+// rows form the expert's records carry `m = 0` (the row-batched kernel's row
+// loop does not run) and the host discards the table on a miss (A1's
+// readback). That is also what lets a no-readback step (A2) launch the
+// products before the host knows the route missed: the void token stays finite
+// and the end-of-step flag reruns it.
 //
 // **`status[0]` is cleared here, not by the host.** One launch, one flag: the
 // clearing store is thread 0's and comes before the barrier every miss's
 // `atomicOr` is ordered after, so a previous layer's miss cannot be read as
 // this one's (the test `the route resolver's miss flag is this launch's` is the
 // check).
-extern "C" __global__ void __launch_bounds__(router_row_topk_max)
+extern "C" __global__ void __launch_bounds__(route_rows_threads)
 moe_route_resolve(const uint32_t *__restrict__ indices,
                   const uint32_t *__restrict__ slab_dir,
                   const float *__restrict__ slab_scale2,
@@ -2929,34 +2985,172 @@ moe_route_resolve(const uint32_t *__restrict__ indices,
                   RouteGroupPair *__restrict__ pairs,
                   RouteGroup *__restrict__ groups,
                   uint32_t *__restrict__ status, int hidden, int intermediate,
-                  int top_k, int expert_layout) {
+                  int top_k, int expert_layout, int tokens,
+                  uint32_t *__restrict__ route_table) {
     const int i = static_cast<int>(threadIdx.x);
     if (i == 0) {
         status[0] = 0u;
+        if (tokens > 1) {
+            status[1] = 0u;
+        }
     }
     __syncthreads();
-    if (i >= top_k) {
-        return;
-    }
-    const uint32_t id = indices[i];
-    const int64_t entry = static_cast<int64_t>(local_layer) * owners + id;
-    const uint32_t slot = slab_dir[entry];
-    const int64_t act_row = static_cast<int64_t>(i) * intermediate;
-    const int64_t destination =
-        expert_layout != 0 ? static_cast<int64_t>(id) : static_cast<int64_t>(i);
-    if (slot == route_no_slot) {
-        atomicOr(&status[0], 1u);
-        status[1 + i] = route_no_slot;
-        pairs[i] = RouteGroupPair{};
+    if (tokens == 1) {
+        if (i >= top_k) {
+            return;
+        }
+        const uint32_t id = indices[i];
+        const int64_t entry = static_cast<int64_t>(local_layer) * owners + id;
+        const uint32_t slot = slab_dir[entry];
+        const int64_t act_row = static_cast<int64_t>(i) * intermediate;
+        const int64_t destination =
+            expert_layout != 0 ? static_cast<int64_t>(id) : static_cast<int64_t>(i);
+        if (slot == route_no_slot) {
+            atomicOr(&status[0], 1u);
+            status[1 + i] = route_no_slot;
+            pairs[i] = RouteGroupPair{};
+            pairs[i].y = act + act_row;
+            groups[i] = RouteGroup{};
+            groups[i].y = expert_out + destination * hidden;
+            return;
+        }
+        status[1 + i] = slot;
+        // The tier's two device regions: `hot_slots` fixed slots in the load
+        // arena's hot region, then the fetch pool, each slot `slot_stride` bytes
+        // (`multi.ExpertTier.deviceSlot` is the host's spelling of this sum).
+        const unsigned long long base =
+            slot < static_cast<uint32_t>(hot_slots)
+                ? hot_base + static_cast<unsigned long long>(slot) * slot_stride
+                : pool_base + static_cast<unsigned long long>(slot - hot_slots) *
+                                  slot_stride;
+        const unsigned long long *ext = slab_extents +
+            static_cast<int64_t>(local_layer) * route_extents;
+        const float gate_up_scale = slab_scale2[entry * 2];
+        const float down_scale = slab_scale2[entry * 2 + 1];
+        pairs[i].w_packed_gate = reinterpret_cast<const uint8_t *>(base + ext[0]);
+        pairs[i].w_scales_gate = reinterpret_cast<const uint8_t *>(base + ext[1]);
+        pairs[i].w_packed_up = reinterpret_cast<const uint8_t *>(base + ext[4]);
+        pairs[i].w_scales_up = reinterpret_cast<const uint8_t *>(base + ext[5]);
+        pairs[i].x = x;
         pairs[i].y = act + act_row;
-        groups[i] = RouteGroup{};
+        // Gate and up share one `weight_scale_2` - `shard.metaOf` refuses a slab
+        // whose pair stops sharing it, which is what lets the record carry one.
+        pairs[i].gate_scale_2 = gate_up_scale;
+        pairs[i].up_scale_2 = gate_up_scale;
+        groups[i].w_packed = reinterpret_cast<const uint8_t *>(base + ext[8]);
+        groups[i].w_scales = reinterpret_cast<const uint8_t *>(base + ext[9]);
+        groups[i].x = act + act_row;
         groups[i].y = expert_out + destination * hidden;
+        groups[i].scale_2 = down_scale;
+        groups[i].pad = 0u;
         return;
     }
-    status[1 + i] = slot;
-    // The tier's two device regions: `hot_slots` fixed slots in the load
-    // arena's hot region, then the fetch pool, each slot `slot_stride` bytes
-    // (`multi.ExpertTier.deviceSlot` is the host's spelling of this sum).
+
+    // The verify form: the union of `tokens` rows' top-k, emitted in the
+    // host plan's order (expert ascending, token order inside an expert).
+    const int pair_count = tokens * top_k;
+    const bool active = i < pair_count;
+    __shared__ uint32_t s_expert[route_pairs_max];
+    __shared__ uint32_t s_slot[route_pairs_max];
+    __shared__ uint32_t s_rank[route_pairs_max];
+    __shared__ uint32_t s_start[route_pairs_max];
+    __shared__ uint32_t s_count[route_pairs_max];
+    __shared__ uint8_t s_leader[route_pairs_max];
+    if (active) {
+        const uint32_t id = indices[i];
+        const int64_t entry = static_cast<int64_t>(local_layer) * owners + id;
+        const uint32_t slot = slab_dir[entry];
+        s_expert[i] = id;
+        s_slot[i] = slot;
+        if (slot == route_no_slot) {
+            atomicOr(&status[0], 1u);
+        }
+    }
+    __syncthreads();
+
+    // The pair's rank in (expert, token, slot) order - `planRoutedPairs`'
+    // expert-major counting sort, computed by comparison: at most 144 pairs, so
+    // every active thread scans the shared keys once.
+    if (active) {
+        const uint32_t id = s_expert[i];
+        const int token_i = i / top_k;
+        const int slot_i = i % top_k;
+        int rank = 0;
+        for (int j = 0; j < pair_count; ++j) {
+            const uint32_t other = s_expert[j];
+            const int token_j = j / top_k;
+            const int slot_j = j % top_k;
+            const bool before =
+                other < id ||
+                (other == id &&
+                 (token_j < token_i ||
+                  (token_j == token_i && slot_j < slot_i)));
+            rank += before ? 1 : 0;
+        }
+        s_rank[i] = static_cast<uint32_t>(rank);
+    }
+    __syncthreads();
+
+    if (active) {
+        const uint32_t id = s_expert[i];
+        uint32_t start = s_rank[i];
+        uint32_t count = 0;
+        for (int j = 0; j < pair_count; ++j) {
+            if (s_expert[j] != id) {
+                continue;
+            }
+            start = s_rank[j] < start ? s_rank[j] : start;
+            count += 1;
+        }
+        s_start[i] = start;
+        s_count[i] = count;
+        s_leader[i] = s_rank[i] == start ? 1u : 0u;
+        const uint32_t token_i = static_cast<uint32_t>(i / top_k);
+        const uint32_t slot_i = static_cast<uint32_t>(i % top_k);
+        const uint32_t combine_row = expert_layout != 0 ? id : slot_i;
+        route_table[s_rank[i]] = token_i;
+        route_table[pair_count + s_rank[i]] =
+            combine_row * static_cast<uint32_t>(tokens) + token_i;
+    }
+    __syncthreads();
+
+    if (!active || s_leader[i] == 0u) {
+        return;
+    }
+    const uint32_t id = s_expert[i];
+    const int gstart = static_cast<int>(s_start[i]);
+    const int group_rows = static_cast<int>(s_count[i]);
+    uint32_t group = 0;
+    uint32_t distinct = 0;
+    for (int j = 0; j < pair_count; ++j) {
+        if (s_leader[j] == 0u) {
+            continue;
+        }
+        distinct += 1;
+        if (s_expert[j] < id) {
+            group += 1;
+        }
+    }
+    status[2 + group] = s_slot[i];
+    if (group + 1 == distinct) {
+        status[1] = distinct;
+    }
+    RouteGroupPairRows *row_pairs = reinterpret_cast<RouteGroupPairRows *>(pairs);
+    RouteGroupRows *row_groups = reinterpret_cast<RouteGroupRows *>(groups);
+    if (s_slot[i] == route_no_slot) {
+        // No row loop runs on `m == 0`, so nothing reads a pointer the miss
+        // left unresolved; the host takes the eager path on `status[0]`.
+        RouteGroupPairRows inert_pair{};
+        inert_pair.m = 0;
+        row_pairs[group] = inert_pair;
+        RouteGroupRows inert_rows{};
+        inert_rows.m = 0;
+        inert_rows.pad = 0;
+        row_groups[group] = inert_rows;
+        return;
+    }
+    const int64_t entry = static_cast<int64_t>(local_layer) * owners + id;
+    const uint32_t slot = s_slot[i];
     const unsigned long long base =
         slot < static_cast<uint32_t>(hot_slots)
             ? hot_base + static_cast<unsigned long long>(slot) * slot_stride
@@ -2966,22 +3160,27 @@ moe_route_resolve(const uint32_t *__restrict__ indices,
         static_cast<int64_t>(local_layer) * route_extents;
     const float gate_up_scale = slab_scale2[entry * 2];
     const float down_scale = slab_scale2[entry * 2 + 1];
-    pairs[i].w_packed_gate = reinterpret_cast<const uint8_t *>(base + ext[0]);
-    pairs[i].w_scales_gate = reinterpret_cast<const uint8_t *>(base + ext[1]);
-    pairs[i].w_packed_up = reinterpret_cast<const uint8_t *>(base + ext[4]);
-    pairs[i].w_scales_up = reinterpret_cast<const uint8_t *>(base + ext[5]);
-    pairs[i].x = x;
-    pairs[i].y = act + act_row;
-    // Gate and up share one `weight_scale_2` - `shard.metaOf` refuses a slab
-    // whose pair stops sharing it, which is what lets the record carry one.
-    pairs[i].gate_scale_2 = gate_up_scale;
-    pairs[i].up_scale_2 = gate_up_scale;
-    groups[i].w_packed = reinterpret_cast<const uint8_t *>(base + ext[8]);
-    groups[i].w_scales = reinterpret_cast<const uint8_t *>(base + ext[9]);
-    groups[i].x = act + act_row;
-    groups[i].y = expert_out + destination * hidden;
-    groups[i].scale_2 = down_scale;
-    groups[i].pad = 0u;
+    RouteGroupPairRows pair_rows{};
+    pair_rows.w_packed_gate = reinterpret_cast<const uint8_t *>(base + ext[0]);
+    pair_rows.w_scales_gate = reinterpret_cast<const uint8_t *>(base + ext[1]);
+    pair_rows.w_packed_up = reinterpret_cast<const uint8_t *>(base + ext[4]);
+    pair_rows.w_scales_up = reinterpret_cast<const uint8_t *>(base + ext[5]);
+    pair_rows.x_rows = reinterpret_cast<const int *>(route_table + gstart);
+    pair_rows.gate_scale_2 = gate_up_scale;
+    pair_rows.up_scale_2 = gate_up_scale;
+    pair_rows.act_first = gstart;
+    pair_rows.m = group_rows;
+    row_pairs[group] = pair_rows;
+    RouteGroupRows down_rows{};
+    down_rows.w_packed = reinterpret_cast<const uint8_t *>(base + ext[8]);
+    down_rows.w_scales = reinterpret_cast<const uint8_t *>(base + ext[9]);
+    down_rows.y_rows = reinterpret_cast<const int *>(
+        route_table + pair_count + gstart);
+    down_rows.scale_2 = down_scale;
+    down_rows.x_first = gstart;
+    down_rows.m = group_rows;
+    down_rows.pad = 0;
+    row_groups[group] = down_rows;
 }
 
 // ---------------------------------------------------------------------------

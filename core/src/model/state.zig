@@ -592,9 +592,13 @@ pub const State = struct {
     moe_grouped_tables: cuda_context.DeviceBuffer,
     /// The grouped decode GEMV's group table: `3 x capacity` `F32Group`
     /// records - one per expert for each of gate, up and down - which is
-    /// ~1.2 KB. Filled after `prepare` (the slab tier's slots move), uploaded
-    /// on the compute stream, and read once per projection by
-    /// `gemv_nvfp4_f32_split_grouped`.
+    /// ~1.2 KB - or the device route's rows union table: one
+    /// `F32GroupPairRows` and one `F32GroupRows` record per distinct expert of
+    /// a verify, up to `dense_row_rows_max * top_k` = 90 records (8,640 B).
+    /// The one-row eager form fills it after `prepare` (the slab tier's slots
+    /// move), uploads it on the compute stream, and reads it once per
+    /// projection by `gemv_nvfp4_f32_split_grouped`; the rows device route
+    /// (`exec.moeRoutedDeviceRows`) has the resolver write it in place.
     moe_gemv_groups: cuda_context.DeviceBuffer,
     /// FP4 activation fragments and scales of the gathered rows: `[grouped
     /// rows, hidden]` for the gate/up stage and `[grouped rows, intermediate]`
