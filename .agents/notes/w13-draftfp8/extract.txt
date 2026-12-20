@@ -1,0 +1,59 @@
+W13-DRAFTFP8 extract — 2026-12-20 (lane/w13-draftfp8, code b10ea1a, base f280131)
+
+== kernel test (zig build test-moe, 30 passed 1 skipped) ==
+  fp8 blockwise grouped gate_up 640x2560 down 2560x640: 10 rows over 10 groups byte-identical (resolver, .slot rows)
+  fp8 blockwise grouped gate_up 128x256 down 256x128: 5 rows over 5 groups byte-identical (resolver, .expert rows)
+  fp8 blockwise grouped gate_up 128x256 down 256x128: 9 rows over 5 groups byte-identical (host records, .slot rows)
+
+== mtp_draft k=1/k=3 (guard default; control vs arm; prompt A) ==
+-- draft_ctl_k1.log
+  rank 3 prompt A: engine draft ids [1439, 2614, 11, 11, 2814, 1236, 1518, 1518, 4237, 1970, 1970, 748, 271, 198, 248045, 846, 248046, 198, 248045, 846, 248046, 198, 248045, 74455]
+  rank 3 prompt A: target ids       [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237, 866, 1970, 25, 248046, 198, 248045, 846, 248046, 198, 248045, 248045, 248046, 198, 248045, 248045]
+  rank 3 prompt A: sure (margin ≥ 2) 12/12 matched; mid ties (≥ 0.5) 8, runner-up 4; coin flips (< 0.5) 4, runner-up 1; teacher-forced α̂ engine 14/24 oracle 17/24; draft step median 1.39 ms (module 0.77 ms, band 0.63 ms)
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 87.90s
+-- draft_arm_k1.log
+  rank 3 prompt A: engine draft ids [1439, 2614, 11, 11, 2814, 1236, 1518, 1518, 4237, 1970, 1970, 748, 271, 198, 248045, 846, 248046, 198, 248045, 846, 248046, 198, 248045, 74455]
+  rank 3 prompt A: target ids       [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237, 866, 1970, 25, 248046, 198, 248045, 846, 248046, 198, 248045, 248045, 248046, 198, 248045, 248045]
+  rank 3 prompt A: sure (margin ≥ 2) 12/12 matched; mid ties (≥ 0.5) 8, runner-up 4; coin flips (< 0.5) 4, runner-up 1; teacher-forced α̂ engine 14/24 oracle 17/24; draft step median 1.22 ms (module 0.49 ms, band 0.73 ms)
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 91.16s
+-- draft_ctl_k3.log
+  rank 3 prompt A: engine draft ids [1439, 2614, 11, 11, 2814, 1236, 1518, 1518, 4237, 1970, 1970, 748, 271, 198, 248045, 846, 248046, 198, 248045, 846, 248046, 198, 248045, 74455]
+  rank 3 prompt A: target ids       [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237, 866, 1970, 25, 248046, 198, 248045, 846, 248046, 198, 248045, 248045, 248046, 198, 248045, 248045]
+  rank 3 prompt A: sure (margin ≥ 2) 12/12 matched; mid ties (≥ 0.5) 8, runner-up 4; coin flips (< 0.5) 4, runner-up 1; teacher-forced α̂ engine 14/24 oracle 17/24; draft step median 1.39 ms (module 0.76 ms, band 0.63 ms)
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 95.49s
+-- draft_arm_k3.log
+  rank 3 prompt A: engine draft ids [1439, 2614, 11, 11, 2814, 1236, 1518, 1518, 4237, 1970, 1970, 748, 271, 198, 248045, 846, 248046, 198, 248045, 846, 248046, 198, 248045, 74455]
+  rank 3 prompt A: target ids       [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237, 866, 1970, 25, 248046, 198, 248045, 846, 248046, 198, 248045, 248045, 248046, 198, 248045, 248045]
+  rank 3 prompt A: sure (margin ≥ 2) 12/12 matched; mid ties (≥ 0.5) 8, runner-up 4; coin flips (< 0.5) 4, runner-up 1; teacher-forced α̂ engine 14/24 oracle 17/24; draft step median 1.22 ms (module 0.49 ms, band 0.73 ms)
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 100.87s
+
+== mtp_verify k=3 guard bands on (control vs arm) ==
+-- verify_ctl_k3.log
+  mtp verify gate: k=3, control 48 ids, 12 rounds an arm, 10.6 s wall
+  rank 3: step 46.340 ms unassisted; verify 4 rows 43.637 ms; wrong-draft verify 48.917 ms + refill 0.105 ms; digests 49 control positions, 27 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 116.83s
+-- verify_arm_k3.log
+  mtp verify gate: k=3, control 48 ids, 12 rounds an arm, 10.4 s wall
+  rank 3: step 44.149 ms unassisted; verify 4 rows 43.561 ms; wrong-draft verify 47.289 ms + refill 0.105 ms; digests 49 control positions, 27 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 102.83s
+
+== real_determinism 16384 x2 (arm) ==
+  determinism: forward 70.183 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+  determinism: forward 51.929 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+  determinism: runs 0/1: 0 of 248320 logits values differ, max |d| 0.000000e0, first at None
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 424.03s
+
+== perfbench decode layer-split 4096 64-step ids (arm) ==
+  decode ids (65): 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,1
+  decode ids (65): 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,1
+
+== mtp_measure fixed pairs (control vs arm, interleaved; burst 64 warm 32) ==
+  pr k | ctl mod+band=sum | arm mod+band=sum | d(m+b) | ctl verify arm verify | ctl round arm round
+  A  1 | 0.94+0.27=1.21 | 0.65+0.37=1.02 | -0.19 | 46.61 42.95 | 53.93 43.72
+  A  2 | 0.80+0.61=1.41 | 0.50+0.75=1.25 | -0.16 | 111.67 58.22 | 107.79 58.28
+  A  4 | 0.80+0.62=1.42 | 0.50+0.77=1.27 | -0.15 | 103.40 66.85 | 102.34 69.91
+  B  1 | 0.93+0.25=1.18 | 0.67+0.37=1.04 | -0.14 | 164.00 85.09 | 190.55 93.36
+  B  2 | 0.81+0.61=1.42 | 0.51+0.76=1.27 | -0.15 | 187.08 100.96 | 190.55 98.73
+  B  4 | 0.81+0.62=1.43 | 0.50+0.77=1.27 | -0.16 | 179.14 97.36 | 180.72 100.36
+  ids: control vs arm cmp identical for all six pairs (98/97/97/98/98/98 lines)
+  fetch sums identical ctl vs arm: A_k1 1711 slabs 4.72 GB; B_k1 2310 slabs 6.36 GB; A_k2 1731 slabs 4.78 GB
