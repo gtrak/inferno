@@ -1,0 +1,114 @@
+# W15-SERVED raw harness lines (trunk fcffefc, binary sha 2aeeaf99…)
+07:33:20   off                        A (24 tok): TTFT   521.0 ms  TPOT   18.7 ms  decode  53.35 tok/s  (load 1.66)
+07:33:29   off                        B (24 tok): TTFT   534.0 ms  TPOT   18.8 ms  decode  53.22 tok/s  (load 1.56)
+07:33:48   off               structured (32 tok): TTFT   433.7 ms  TPOT   19.7 ms  decode  50.82 tok/s  (load 1.66)
+07:33:48   off counters: rounds 0, drafts 0, accepted 0, emitted 0, acceptance 0.000, ids/round 0.00, depth 0.00, refills 0 (0.000 ms), verify 0.0 ms, draft 0.0 ms, draft prefill 0.0 ms
+07:35:38   mtp k=1                    A (24 tok): TTFT   556.0 ms  TPOT   14.8 ms  decode  67.52 tok/s  (load 2.34)
+07:35:38   mtp k=1 A timed counters: rounds 78 (13.00/req), drafts 78, accepted 66, emitted 144, accept 0.846, depth 1.00, T_stream 1.769, T_count 1.846, T_model 1.846, round 26.21 ms, draft/rd 1.83 ms, verify/rd 24.20 ms, refills 12 (0.103 ms), draft prefill 179.5 ms; positions p1=66/78=0.846
+07:35:50   mtp k=1                    B (24 tok): TTFT   567.4 ms  TPOT   14.7 ms  decode  67.91 tok/s  (load 2.21)
+07:35:50   mtp k=1 B timed counters: rounds 78 (13.00/req), drafts 78, accepted 66, emitted 144, accept 0.846, depth 1.00, T_stream 1.769, T_count 1.846, T_model 1.846, round 26.05 ms, draft/rd 1.82 ms, verify/rd 24.13 ms, refills 12 (0.106 ms), draft prefill 186.0 ms; positions p1=66/78=0.846
+07:36:04   mtp k=1           structured (32 tok): TTFT   664.2 ms  TPOT   15.6 ms  decode  64.10 tok/s  (load 2.01)
+07:36:04   mtp k=1 structured timed counters: rounds 102 (17.00/req), drafts 102, accepted 84, emitted 186, accept 0.824, depth 1.00, T_stream 1.824, T_count 1.824, T_model 1.824, round 28.45 ms, draft/rd 1.99 ms, verify/rd 26.40 ms, refills 18 (0.103 ms), draft prefill 1370.4 ms; positions p1=84/102=0.824
+07:36:04   mtp k=1 counters: rounds 301, drafts 301, accepted 252, emitted 553, acceptance 0.837, ids/round 1.84, depth 1.00, refills 49 (0.105 ms), verify 14020.2 ms, draft 586.1 ms, draft prefill 2025.5 ms
+07:38:00   mtp k=2                    A (24 tok): TTFT   555.2 ms  TPOT   14.0 ms  decode  71.67 tok/s  (load 2.15)
+07:38:00   mtp k=2 A timed counters: rounds 60 (10.00/req), drafts 120, accepted 84, emitted 144, accept 0.700, depth 2.00, T_stream 2.300, T_count 2.400, T_model 2.400, round 32.09 ms, draft/rd 2.96 ms, verify/rd 29.04 ms, refills 24 (0.102 ms), draft prefill 181.4 ms; positions p1=48/60=0.800 p2=36/48=0.750
+07:38:10   mtp k=2                    B (24 tok): TTFT   568.1 ms  TPOT   11.1 ms  decode  89.81 tok/s  (load 1.97)
+07:38:10   mtp k=2 B timed counters: rounds 48 (8.00/req), drafts 96, accepted 90, emitted 138, accept 0.938, depth 2.00, T_stream 2.875, T_count 2.875, T_model 2.875, round 32.01 ms, draft/rd 2.95 ms, verify/rd 28.97 ms, refills 6 (0.104 ms), draft prefill 185.7 ms; positions p1=48/48=1.000 p2=42/48=0.875
+07:38:28   mtp k=2           structured (32 tok): TTFT   668.0 ms  TPOT   16.3 ms  decode  61.29 tok/s  (load 2.30)
+07:38:28   mtp k=2 structured timed counters: rounds 84 (14.00/req), drafts 168, accepted 102, emitted 186, accept 0.607, depth 2.00, T_stream 2.214, T_count 2.214, T_model 2.214, round 36.13 ms, draft/rd 3.24 ms, verify/rd 32.70 ms, refills 48 (0.106 ms), draft prefill 1383.4 ms; positions p1=66/84=0.786 p2=36/66=0.545
+07:38:28   mtp k=2 counters: rounds 224, drafts 448, accepted 322, emitted 546, acceptance 0.719, ids/round 2.44, depth 2.00, refills 91 (0.105 ms), verify 14576.9 ms, draft 711.3 ms, draft prefill 2040.3 ms
+07:40:27   mtp k=2 adaptive           A (24 tok): TTFT   554.0 ms  TPOT   12.6 ms  decode  79.48 tok/s  (load 2.11)
+07:40:27   mtp k=2 adaptive A timed counters: rounds 60 (10.00/req), drafts 90, accepted 78, emitted 138, accept 0.867, depth 1.50, T_stream 2.300, T_count 2.300, T_model 2.600, round 28.94 ms, draft/rd 2.38 ms, verify/rd 26.45 ms, refills 12 (0.104 ms), draft prefill 178.6 ms; positions p1=48/60=0.800 p2=30/30=1.000
+07:40:37   mtp k=2 adaptive           B (24 tok): TTFT   568.5 ms  TPOT   13.2 ms  decode  75.81 tok/s  (load 2.08)
+07:40:37   mtp k=2 adaptive B timed counters: rounds 60 (10.00/req), drafts 102, accepted 78, emitted 138, accept 0.765, depth 1.70, T_stream 2.300, T_count 2.300, T_model 2.600, round 30.34 ms, draft/rd 2.62 ms, verify/rd 27.62 ms, refills 12 (0.103 ms), draft prefill 186.3 ms; positions p1=48/60=0.800 p2=30/30=1.000
+07:40:57   mtp k=2 adaptive  structured (32 tok): TTFT   664.7 ms  TPOT   16.2 ms  decode  61.66 tok/s  (load 2.15)
+07:40:57   mtp k=2 adaptive structured timed counters: rounds 90 (15.00/req), drafts 150, accepted 96, emitted 186, accept 0.640, depth 1.67, T_stream 2.067, T_count 2.067, T_model 2.257, round 33.52 ms, draft/rd 2.81 ms, verify/rd 30.58 ms, refills 36 (0.104 ms), draft prefill 1368.2 ms; positions p1=66/90=0.733 p2=30/42=0.714
+07:40:57   mtp k=2 adaptive counters: rounds 245, drafts 399, accepted 294, emitted 539, acceptance 0.737, ids/round 2.20, depth 1.63, refills 70 (0.109 ms), verify 13106.2 ms, draft 652.2 ms, draft prefill 2024.1 ms
+07:42:45   off (bracket A)            A (24 tok): TTFT   521.5 ms  TPOT   18.7 ms  decode  53.35 tok/s  (load 1.72)
+07:42:58   off (bracket A)            B (24 tok): TTFT   534.9 ms  TPOT   18.7 ms  decode  53.36 tok/s  (load 1.76)
+07:43:16   off (bracket A)   structured (32 tok): TTFT   434.1 ms  TPOT   19.7 ms  decode  50.83 tok/s  (load 1.62)
+07:43:16   off (bracket A) counters: rounds 0, drafts 0, accepted 0, emitted 0, acceptance 0.000, ids/round 0.00, depth 0.00, refills 0 (0.000 ms), verify 0.0 ms, draft 0.0 ms, draft prefill 0.0 ms
+07:45:09   mtp k=3                    A (24 tok): TTFT   554.8 ms  TPOT   13.0 ms  decode  77.00 tok/s  (load 1.42)
+07:45:09   mtp k=3 A timed counters: rounds 48 (8.00/req), drafts 144, accepted 96, emitted 144, accept 0.667, depth 3.00, T_stream 2.875, T_count 3.000, T_model 3.000, round 37.34 ms, draft/rd 4.09 ms, verify/rd 33.13 ms, refills 18 (0.104 ms), draft prefill 179.3 ms; positions p1=36/48=0.750 p2=30/36=0.833 p3=30/30=1.000
+07:45:20   mtp k=3                    B (24 tok): TTFT   569.3 ms  TPOT   13.2 ms  decode  75.85 tok/s  (load 1.36)
+07:45:20   mtp k=3 B timed counters: rounds 48 (8.00/req), drafts 144, accepted 96, emitted 144, accept 0.667, depth 3.00, T_stream 2.875, T_count 3.000, T_model 3.000, round 37.90 ms, draft/rd 4.15 ms, verify/rd 33.74 ms, refills 24 (0.102 ms), draft prefill 186.7 ms; positions p1=42/48=0.875 p2=30/42=0.714 p3=24/30=0.800
+07:45:39   mtp k=3           structured (32 tok): TTFT   667.0 ms  TPOT   15.3 ms  decode  65.53 tok/s  (load 1.45)
+07:45:39   mtp k=3 structured timed counters: rounds 66 (11.00/req), drafts 198, accepted 132, emitted 198, accept 0.667, depth 3.00, T_stream 2.818, T_count 3.000, T_model 3.000, round 43.01 ms, draft/rd 4.42 ms, verify/rd 38.32 ms, refills 30 (0.103 ms), draft prefill 1367.5 ms; positions p1=54/66=0.818 p2=42/54=0.778 p3=36/42=0.857
+07:45:39   mtp k=3 counters: rounds 189, drafts 567, accepted 378, emitted 567, acceptance 0.667, ids/round 3.00, depth 3.00, refills 84 (0.105 ms), verify 14078.0 ms, draft 825.4 ms, draft prefill 2023.6 ms
+07:47:30   mtp k=4                    A (24 tok): TTFT   555.3 ms  TPOT   15.3 ms  decode  65.17 tok/s  (load 1.33)
+07:47:30   mtp k=4 A timed counters: rounds 48 (8.00/req), drafts 192, accepted 108, emitted 156, accept 0.562, depth 4.00, T_stream 2.875, T_count 3.250, T_model 3.250, round 44.11 ms, draft/rd 5.23 ms, verify/rd 38.79 ms, refills 24 (0.103 ms), draft prefill 179.2 ms; positions p1=36/48=0.750 p2=24/36=0.667 p3=24/24=1.000 p4=24/24=1.000
+07:47:42   mtp k=4                    B (24 tok): TTFT   570.3 ms  TPOT   15.5 ms  decode  64.72 tok/s  (load 1.35)
+07:47:42   mtp k=4 B timed counters: rounds 48 (8.00/req), drafts 192, accepted 102, emitted 150, accept 0.531, depth 4.00, T_stream 2.875, T_count 3.125, T_model 3.125, round 44.42 ms, draft/rd 5.23 ms, verify/rd 39.08 ms, refills 30 (0.102 ms), draft prefill 185.9 ms; positions p1=36/48=0.750 p2=24/36=0.667 p3=24/24=1.000 p4=18/24=0.750
+07:48:01   mtp k=4           structured (32 tok): TTFT   665.7 ms  TPOT   17.6 ms  decode  56.69 tok/s  (load 1.52)
+07:48:01   mtp k=4 structured timed counters: rounds 66 (11.00/req), drafts 264, accepted 144, emitted 210, accept 0.545, depth 4.00, T_stream 2.818, T_count 3.182, T_model 3.182, round 49.71 ms, draft/rd 5.63 ms, verify/rd 43.95 ms, refills 36 (0.103 ms), draft prefill 1368.3 ms; positions p1=48/66=0.727 p2=36/48=0.750 p3=30/36=0.833 p4=30/30=1.000
+07:48:01   mtp k=4 counters: rounds 189, drafts 756, accepted 413, emitted 602, acceptance 0.546, ids/round 3.19, depth 4.00, refills 105 (0.105 ms), verify 16647.5 ms, draft 1050.4 ms, draft prefill 2022.2 ms
+07:49:59   mtp k=8                    A (24 tok): TTFT   557.7 ms  TPOT   19.2 ms  decode  52.09 tok/s  (load 1.42)
+07:49:59   mtp k=8 A timed counters: rounds 36 (6.00/req), drafts 288, accepted 120, emitted 156, accept 0.417, depth 8.00, T_stream 3.833, T_count 4.333, T_model 4.333, round 73.59 ms, draft/rd 9.72 ms, verify/rd 63.78 ms, refills 30 (0.104 ms), draft prefill 179.8 ms; positions p1=24/36=0.667 p2=18/24=0.750 p3=18/18=1.000 p4=18/18=1.000 p5=18/18=1.000 p6=12/18=0.667 p7=6/12=0.500 p8=6/6=1.000
+07:50:10   mtp k=8                    B (24 tok): TTFT   571.8 ms  TPOT   19.4 ms  decode  51.54 tok/s  (load 1.35)
+07:50:10   mtp k=8 B timed counters: rounds 36 (6.00/req), drafts 288, accepted 120, emitted 156, accept 0.417, depth 8.00, T_stream 3.833, T_count 4.333, T_model 4.333, round 74.37 ms, draft/rd 9.75 ms, verify/rd 64.37 ms, refills 36 (0.104 ms), draft prefill 188.2 ms; positions p1=30/36=0.833 p2=24/30=0.800 p3=24/24=1.000 p4=18/24=0.750 p5=18/18=1.000 p6=6/18=0.333 p7=0/6=0.000
+07:50:31   mtp k=8           structured (32 tok): TTFT   668.1 ms  TPOT   26.7 ms  decode  37.45 tok/s  (load 1.38)
+07:50:31   mtp k=8 structured timed counters: rounds 60 (10.00/req), drafts 480, accepted 174, emitted 234, accept 0.362, depth 8.00, T_stream 3.100, T_count 3.900, T_model 3.900, round 82.79 ms, draft/rd 10.48 ms, verify/rd 72.28 ms, refills 48 (0.107 ms), draft prefill 1367.4 ms; positions p1=48/60=0.800 p2=30/48=0.625 p3=24/30=0.800 p4=24/24=1.000 p5=12/24=0.500 p6=12/12=1.000 p7=12/12=1.000 p8=12/12=1.000
+07:50:31   mtp k=8 counters: rounds 154, drafts 1232, accepted 483, emitted 637, acceptance 0.392, ids/round 4.14, depth 8.00, refills 133 (0.106 ms), verify 20453.5 ms, draft 1584.2 ms, draft prefill 2024.4 ms
+07:52:22   off (bracket B)            A (24 tok): TTFT   521.2 ms  TPOT   18.8 ms  decode  53.24 tok/s  (load 1.51)
+07:52:33   off (bracket B)            B (24 tok): TTFT   534.4 ms  TPOT   18.8 ms  decode  53.31 tok/s  (load 1.51)
+07:52:53   off (bracket B)   structured (32 tok): TTFT   433.7 ms  TPOT   19.7 ms  decode  50.70 tok/s  (load 1.58)
+07:52:53   off (bracket B) counters: rounds 0, drafts 0, accepted 0, emitted 0, acceptance 0.000, ids/round 0.00, depth 0.00, refills 0 (0.000 ms), verify 0.0 ms, draft 0.0 ms, draft prefill 0.0 ms
+07:52:55 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1281.85s
+
+# ---------------------------------------------------------------------------
+# Derived table: medians of 6 samples + 1 discarded warm-up per arm/prompt
+# (4,096-context plan; A/B 24-token, structured 32-token replies; one stream;
+# greedy). All arms' text and token count equal the control's (harness assert;
+# the test passed 1/0).
+#
+# arm              |   A t/s   B t/s   S t/s | TPOT A/B/S (ms)
+# off              |   53.35   53.22   50.82 | 18.7/18.8/19.7
+# mtp k=1          |   67.52   67.91   64.10 | 14.8/14.7/15.6
+# mtp k=2          |   71.67   89.81   61.29 | 14.0/11.1/16.3
+# mtp k=2 adaptive |   79.48   75.81   61.66 | 12.6/13.2/16.2
+# off (bracket A)  |   53.35   53.36   50.83 | 18.7/18.7/19.7
+# mtp k=3          |   77.00   75.85   65.53 | 13.0/13.2/15.3
+# mtp k=4          |   65.17   64.72   56.69 | 15.3/15.5/17.6
+# mtp k=8          |   52.09   51.54   37.45 | 19.2/19.4/26.7
+# off (bracket B)  |   53.24   53.31   50.70 | 18.8/18.8/19.7
+#
+# Delta vs the 25dce60 baseline (W14-A2ROWS window, capped at 13 min so
+# k=3/4/8 and the closing bracket did not run):
+# off              +0.52 (+0.98%)  +0.58 (+1.10%)  +0.45 (+0.89%)
+# mtp k=1          +1.15 (+1.73%)  +2.23 (+3.40%)  +1.99 (+3.20%)
+# mtp k=2          +2.82 (+4.10%)  +3.42 (+3.96%)  +1.76 (+2.96%)
+# mtp k=2 adaptive +2.68 (+3.49%)  +2.54 (+3.47%)  +1.86 (+3.11%)
+# off (bracket A)  +0.58 (+1.10%)  +0.84 (+1.60%)  +0.50 (+0.99%)
+#
+# Control bracket reproducibility (rule 16): bracket A vs start-off
+# +0.00% / +0.26% / +0.02%; bracket B vs start-off -0.21% / +0.17% / -0.24%.
+#
+# Round wall R = TPOT x T_stream and the per-prompt counters (timed samples):
+# arm/prompt        | T_stream | R ms  | draft/rd | verify/rd | depth | accept
+# adaptive A        | 2.300    | 28.94 | 2.38     | 26.45     | 1.50  | 0.867
+# adaptive B        | 2.300    | 30.34 | 2.62     | 27.62     | 1.70  | 0.765
+# adaptive struct.  | 2.067    | 33.52 | 2.81     | 30.58     | 1.67  | 0.640
+# fixed k=2 A       | 2.300    | 32.09 | 2.96     | 29.04     | 2.00  | 0.700
+# fixed k=2 B       | 2.875    | 32.01 | 2.95     | 28.97     | 2.00  | 0.938
+# fixed k=2 struct. | 2.214    | 36.12 | 3.24     | 32.70     | 2.00  | 0.607
+# fixed k=1 A/B/S   | 1.769/1.769/1.824 | 26.20/26.05/28.46 | verify 24.20/24.13/26.40
+# fixed k=3 A/B/S   | 2.875/2.875/2.818 | 37.34/37.90/43.00 | verify 33.13/33.74/38.32
+# fixed k=8 A/B/S   | 3.833/3.833/3.100 | 73.59/74.37/82.79 | verify 63.78/64.37/72.28
+#
+# Adaptive vs the 25dce60 baseline counters (W14):
+#            round ms        draft/rd ms      verify/rd ms
+# A           29.95 -> 28.94  2.65 -> 2.38     27.15 -> 26.45   (-1.01 / -0.27 / -0.70)
+# B           31.39 -> 30.34  2.91 -> 2.62     28.46 -> 27.62   (-1.05 / -0.29 / -0.84)
+# structured  34.56 -> 33.52  3.10 -> 2.81     31.25 -> 30.58   (-1.04 / -0.29 / -0.67)
+#
+# Gap to 100 t/s (1000*T/R = 100 => R <= 10*T, or T >= 0.1*R):
+# A adaptive  T 2.300 R 28.94 -> need R <= 23.00 (-5.94, -20.5%) or T >= 2.894 (+25.8%)
+# B fixed k=2 T 2.875 R 32.01 -> need R <= 28.75 (-3.26, -10.2%) or T >= 3.201 (+11.3%)
+# S fixed k=3 T 2.818 R 43.00 -> need R <= 28.18 (-14.82, -34.5%) or T >= 4.300 (+52.6%)
+# S adaptive  T 2.067 R 33.52 -> need R <= 20.67 (-12.85, -38.3%) or T >= 3.352 (+62.2%)
+# B adaptive  T 2.300 R 30.34 -> need R <= 23.00 (-7.34, -24.2%) or T >= 3.034 (+31.9%)
+# A fixed k=3 T 2.875 R 37.34 -> need R <= 28.75 (-8.59, -23.0%) or T >= 3.734 (+29.9%)
+#
+# Extra-token cost (round - off_round)/(T-1), off rounds 18.7/18.8/19.7 ms:
+# adaptive A 7.88, B 8.88, S 12.95 ms/extra token; fixed k=2 B 7.05;
+# fixed k=3 A 9.94, B 10.19, S 12.82; k=4 A 13.55; k=8 A 19.37.
