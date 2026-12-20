@@ -2014,3 +2014,13 @@ Night lanes (all deepseek-flash off trunk 25dce60):
   150/160 (1 failed: model.runtime_check stop surface — unrelated).
 - Both real GDN-excess terms are hard (recurrence dependency + q8 projections). W15-CHOOSER is running its
   served arm on the lock.
+
+## 10:20 (12-20) — W15-GDNROW window-3 final (merged a9b8d67); W15-CHOOSER running session3
+
+- GDNROW final attribution (trunk-built control, window 3): excess 1.752 = `gdn_decode_reg_state_rows` 1.023
+  (58 %) + q8 shared (qkv/z/out) 0.673 (38 %) + prologue 0.060 (3 %). Fits: recurrence 0.548+0.342·rows;
+  q8 4.793+0.451·rows. Prediction refuted: the 0.342/row slope is NOT the shadow (skipping a shadow row
+  −0.065/−0.073) — 0.27/row is per-row serial work (3 barriers, recurrence, gate norm).
+- Trunk-controlled **Δverify k=1 −0.244, k=2 −0.434, k=4 +0.017 ms** (the landed last-row capture cut is
+  dead-work removal only). Left: serial chain ~0.81, q8 FFMA ~0.67.
+- W15-CHOOSER is running its `session3.sh` (queued on the lock, 28 min) — likely the prior-0.714 rerun.
