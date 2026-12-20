@@ -1421,6 +1421,360 @@ gemv_fp8_blockwise_bf16(const uint8_t *__restrict__ w,
     }
 }
 
+// One group of the row-batched E4M3-blockwise **fused gate/up** grouped GEMV
+// (`Fp8BlockGroupPairRows` in `gemv.zig`): one expert's gate and up matrices
+// (E4M3 codes and per-128 block inverse scales), the `m` activation rows its
+// pairs read from `x`, and the first `act` row its `silu(gate) * up` epilogue
+// writes (contiguous bf16 rows). The record is 48 bytes and `gemv.zig`
+// static-asserts the same layout.
+struct GemvFp8BlockGroupPairRows {
+    const uint8_t *w_codes_gate;
+    const __nv_bfloat16 *w_scales_gate;
+    const uint8_t *w_codes_up;
+    const __nv_bfloat16 *w_scales_up;
+    const int *x_rows;
+    int act_first;
+    int m;
+};
+static_assert(sizeof(GemvFp8BlockGroupPairRows) == 48,
+              "the row-batched grouped FP8 gate/up GEMV record is 48 bytes");
+
+// One group of the row-batched E4M3-blockwise **down** grouped GEMV
+// (`Fp8BlockGroupRows` in `gemv.zig`): one expert's matrix, the `m` contiguous
+// bf16 activation rows from `x_first`, and the `m` destination rows listed in
+// `y_rows`. The destination is f32 holding the bf16-rounded product widened,
+// the two words `gemv_fp8_blockwise_bf16` and `moe_convert_f32` write. The
+// record is 40 bytes and `gemv.zig` static-asserts the same layout.
+struct GemvFp8BlockGroupRows {
+    const uint8_t *w_codes;
+    const __nv_bfloat16 *w_scales;
+    const int *y_rows;
+    int x_first;
+    int m;
+    int pad;
+};
+static_assert(sizeof(GemvFp8BlockGroupRows) == 40,
+              "the row-batched grouped FP8 GEMV record is 40 bytes");
+
+// One row block of the row-batched **fused gate/up** E4M3-blockwise grouped
+// GEMV: `kRows` activation rows of one expert share the weight stream.
+//
+// Every product is `gemv_fp8_blockwise_bf16`'s: the same eight lanes per row,
+// the same `uint4` weight word, the same per-128 inverse scale bits and the
+// same four `dot_e4m3_4` sums folded with `fmaf` in the same ascending unit
+// order. The epilogue is the chain the ungrouped draft path ran after the two
+// launches: each total rounded to bf16 and widened (`moe_convert_f32`),
+// `silu(gate) * up` in f32 (`moe_silu_mul`), then rounded to bf16
+// (`model_cast_f32_bf16`).
+template <int kWarps, int kRows>
+__device__ __forceinline__ void gemv_fp8_blockwise_rows_block_gate_up_rows_at(
+    const uint8_t *__restrict__ gate_codes,
+    const __nv_bfloat16 *__restrict__ gate_scales,
+    const uint8_t *__restrict__ up_codes,
+    const __nv_bfloat16 *__restrict__ up_scales,
+    const __nv_bfloat16 *__restrict__ x,
+    const int *__restrict__ x_rows,
+    int row_base, int act_first, int m,
+    const float *__restrict__ e4m3,
+    __nv_bfloat16 *__restrict__ y, int n, int k, int block) {
+    const RowSlot slot = row_slot_at(block, kWarps * gemv_rows_per_warp);
+    if (slot.row >= n) {
+        return;
+    }
+
+    const int scale_cols = (k + fp8_scale_tile - 1) / fp8_scale_tile;
+    const int scale_row = slot.row / fp8_scale_tile;
+    const uint8_t *gate_row =
+        gate_codes + static_cast<size_t>(slot.row) * static_cast<size_t>(k);
+    const uint8_t *up_row =
+        up_codes + static_cast<size_t>(slot.row) * static_cast<size_t>(k);
+    const __nv_bfloat16 *gate_scale_row =
+        gate_scales + static_cast<size_t>(scale_row) *
+                          static_cast<size_t>(scale_cols);
+    const __nv_bfloat16 *up_scale_row =
+        up_scales + static_cast<size_t>(scale_row) *
+                        static_cast<size_t>(scale_cols);
+    const int units = k / nvfp4_block_elems;  // one uint4 == 16 E4M3 weights
+
+    const int rows_here = ((m - row_base) < kRows) ? (m - row_base) : kRows;
+    const __nv_bfloat16 *x_row_ptr[kRows];
+#pragma unroll
+    for (int b = 0; b < kRows; ++b) {
+        const int seq = row_base + ((b < rows_here) ? b : (rows_here - 1));
+        x_row_ptr[b] =
+            x + static_cast<size_t>(x_rows[seq]) * static_cast<size_t>(k);
+    }
+
+    float gate_acc[kRows];
+    float up_acc[kRows];
+#pragma unroll
+    for (int b = 0; b < kRows; ++b) {
+        gate_acc[b] = 0.0f;
+        up_acc[b] = 0.0f;
+    }
+    for (int unit = slot.chunk_lane; unit < units; unit += gemv_lanes_per_row) {
+        const uint4 gate_packed =
+            *reinterpret_cast<const uint4 *>(gate_row + unit * 16);
+        const uint4 up_packed =
+            *reinterpret_cast<const uint4 *>(up_row + unit * 16);
+        const int column = unit * nvfp4_block_elems;
+        const int block_col = column / fp8_scale_tile;
+        const uint32_t gate_bits =
+            __bfloat16_as_ushort(gate_scale_row[block_col]);
+        const float gate_scale = __uint_as_float(gate_bits << 16);
+        const uint32_t up_bits =
+            __bfloat16_as_ushort(up_scale_row[block_col]);
+        const float up_scale = __uint_as_float(up_bits << 16);
+#pragma unroll
+        for (int b = 0; b < kRows; ++b) {
+            const uint4 xa =
+                *reinterpret_cast<const uint4 *>(x_row_ptr[b] + column);
+            const uint4 xb =
+                *reinterpret_cast<const uint4 *>(x_row_ptr[b] + column + 8);
+            const float gate_partial =
+                dot_e4m3_4(gate_packed.x, xa.x, xa.y, e4m3) +
+                dot_e4m3_4(gate_packed.y, xa.z, xa.w, e4m3) +
+                dot_e4m3_4(gate_packed.z, xb.x, xb.y, e4m3) +
+                dot_e4m3_4(gate_packed.w, xb.z, xb.w, e4m3);
+            const float up_partial =
+                dot_e4m3_4(up_packed.x, xa.x, xa.y, e4m3) +
+                dot_e4m3_4(up_packed.y, xa.z, xa.w, e4m3) +
+                dot_e4m3_4(up_packed.z, xb.x, xb.y, e4m3) +
+                dot_e4m3_4(up_packed.w, xb.z, xb.w, e4m3);
+            gate_acc[b] = fmaf(gate_partial, gate_scale, gate_acc[b]);
+            up_acc[b] = fmaf(up_partial, up_scale, up_acc[b]);
+        }
+    }
+
+#pragma unroll
+    for (int b = 0; b < kRows; ++b) {
+        const float gate_total = reduce_row_group(gate_acc[b], slot.group_mask);
+        const float up_total = reduce_row_group(up_acc[b], slot.group_mask);
+        if (slot.chunk_lane == 0 && row_base + b < m) {
+            const float gate_word =
+                __bfloat162float(__float2bfloat16(gate_total));
+            const float up_word = __bfloat162float(__float2bfloat16(up_total));
+            const float act = silu_gate_up(gate_word) * up_word;
+            y[static_cast<size_t>(act_first + row_base + b) *
+                  static_cast<size_t>(n) +
+              slot.row] = __float2bfloat16_rn(act);
+        }
+    }
+}
+
+template <int kRows>
+__device__ __forceinline__ void gemv_fp8_blockwise_grouped_gate_up_rows_body(
+    const GemvFp8BlockGroupPairRows &group,
+    const __nv_bfloat16 *__restrict__ x,
+    __nv_bfloat16 *__restrict__ y,
+    const float *__restrict__ e4m3,
+    int n, int k) {
+    const int row_blocks = (n + gemv_rows_per_block - 1) / gemv_rows_per_block;
+    const int stride = static_cast<int>(gridDim.x);
+    for (int base = 0; base < group.m; base += kRows) {
+        for (int block = static_cast<int>(blockIdx.x); block < row_blocks;
+             block += stride) {
+            gemv_fp8_blockwise_rows_block_gate_up_rows_at<
+                gemv_warps_per_block, kRows>(
+                group.w_codes_gate, group.w_scales_gate,
+                group.w_codes_up, group.w_scales_up, x, group.x_rows,
+                base, group.act_first, group.m, e4m3, y, n, k, block);
+        }
+    }
+}
+
+// One launch for `group_count` experts' gate, up and `silu(gate) * up` over
+// every row routed to each: the E4M3-blockwise row-batched form of
+// `gemv_fp8_blockwise_bf16` plus its epilogue kernels.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_fp8_blockwise_grouped_gate_up_rows(
+    const GemvFp8BlockGroupPairRows *__restrict__ groups,
+    const __nv_bfloat16 *__restrict__ x,
+    __nv_bfloat16 *__restrict__ y,
+    int n, int k) {
+    __shared__ DecodeTables tables;
+    fill_decode_tables(&tables);
+    __syncthreads();
+    const GemvFp8BlockGroupPairRows group =
+        groups[static_cast<int>(blockIdx.y)];
+    if (group.m <= 1) {
+        gemv_fp8_blockwise_grouped_gate_up_rows_body<1>(
+            group, x, y, tables.e4m3, n, k);
+    } else if (group.m <= 2) {
+        gemv_fp8_blockwise_grouped_gate_up_rows_body<2>(
+            group, x, y, tables.e4m3, n, k);
+    } else {
+        gemv_fp8_blockwise_grouped_gate_up_rows_body<gemv_group_rows_tile>(
+            group, x, y, tables.e4m3, n, k);
+    }
+}
+
+// One row block of the row-batched E4M3-blockwise **down** grouped GEMV:
+// `kRows` contiguous activation rows of one expert share the weight stream and
+// each lands in its own destination row of `y_rows`. Every product is
+// `gemv_fp8_blockwise_bf16`'s and the store is that launch's bf16 word widened
+// to f32 exactly as `moe_convert_f32` widens it.
+template <int kWarps, int kRows>
+__device__ __forceinline__ void gemv_fp8_blockwise_rows_block_rows_at(
+    const uint8_t *__restrict__ w_codes,
+    const __nv_bfloat16 *__restrict__ w_scales,
+    const __nv_bfloat16 *__restrict__ x,
+    int x_first,
+    const int *__restrict__ y_rows,
+    int row_base, int m,
+    const float *__restrict__ e4m3,
+    float *__restrict__ y, int n, int k, int block) {
+    const RowSlot slot = row_slot_at(block, kWarps * gemv_rows_per_warp);
+    if (slot.row >= n) {
+        return;
+    }
+
+    const int scale_cols = (k + fp8_scale_tile - 1) / fp8_scale_tile;
+    const int scale_row = slot.row / fp8_scale_tile;
+    const uint8_t *w_row =
+        w_codes + static_cast<size_t>(slot.row) * static_cast<size_t>(k);
+    const __nv_bfloat16 *scale_row_ptr =
+        w_scales + static_cast<size_t>(scale_row) *
+                       static_cast<size_t>(scale_cols);
+    const int units = k / nvfp4_block_elems;  // one uint4 == 16 E4M3 weights
+
+    const int rows_here = ((m - row_base) < kRows) ? (m - row_base) : kRows;
+    const __nv_bfloat16 *x_row_ptr[kRows];
+#pragma unroll
+    for (int b = 0; b < kRows; ++b) {
+        const int seq = row_base + ((b < rows_here) ? b : (rows_here - 1));
+        x_row_ptr[b] = x + static_cast<size_t>(x_first + seq) *
+                               static_cast<size_t>(k);
+    }
+
+    float acc[kRows];
+#pragma unroll
+    for (int b = 0; b < kRows; ++b) {
+        acc[b] = 0.0f;
+    }
+    for (int unit = slot.chunk_lane; unit < units; unit += gemv_lanes_per_row) {
+        const uint4 packed = *reinterpret_cast<const uint4 *>(w_row + unit * 16);
+        const int column = unit * nvfp4_block_elems;
+        const uint32_t scale_bits =
+            __bfloat16_as_ushort(scale_row_ptr[column / fp8_scale_tile]);
+        const float scale = __uint_as_float(scale_bits << 16);
+#pragma unroll
+        for (int b = 0; b < kRows; ++b) {
+            const uint4 xa =
+                *reinterpret_cast<const uint4 *>(x_row_ptr[b] + column);
+            const uint4 xb =
+                *reinterpret_cast<const uint4 *>(x_row_ptr[b] + column + 8);
+            const float partial =
+                dot_e4m3_4(packed.x, xa.x, xa.y, e4m3) +
+                dot_e4m3_4(packed.y, xa.z, xa.w, e4m3) +
+                dot_e4m3_4(packed.z, xb.x, xb.y, e4m3) +
+                dot_e4m3_4(packed.w, xb.z, xb.w, e4m3);
+            acc[b] = fmaf(partial, scale, acc[b]);
+        }
+    }
+
+#pragma unroll
+    for (int b = 0; b < kRows; ++b) {
+        const float total = reduce_row_group(acc[b], slot.group_mask);
+        if (slot.chunk_lane == 0 && row_base + b < m) {
+            const int destination = y_rows[row_base + b];
+            y[static_cast<size_t>(destination) * static_cast<size_t>(n) +
+              slot.row] = __bfloat162float(__float2bfloat16(total));
+        }
+    }
+}
+
+template <int kRows>
+__device__ __forceinline__ void gemv_fp8_blockwise_grouped_rows_body(
+    const GemvFp8BlockGroupRows &group,
+    const __nv_bfloat16 *__restrict__ x,
+    float *__restrict__ y,
+    const float *__restrict__ e4m3,
+    int n, int k) {
+    const int row_blocks = (n + gemv_rows_per_block - 1) / gemv_rows_per_block;
+    const int stride = static_cast<int>(gridDim.x);
+    for (int base = 0; base < group.m; base += kRows) {
+        for (int block = static_cast<int>(blockIdx.x); block < row_blocks;
+             block += stride) {
+            gemv_fp8_blockwise_rows_block_rows_at<gemv_warps_per_block, kRows>(
+                group.w_codes, group.w_scales, x, group.x_first, group.y_rows,
+                base, group.m, e4m3, y, n, k, block);
+        }
+    }
+}
+
+// One launch for `group_count` experts' E4M3-blockwise down products over
+// every row routed to each, writing the bf16-rounded word widened to f32.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_fp8_blockwise_grouped_rows(
+    const GemvFp8BlockGroupRows *__restrict__ groups,
+    const __nv_bfloat16 *__restrict__ x,
+    float *__restrict__ y,
+    int n, int k) {
+    __shared__ DecodeTables tables;
+    fill_decode_tables(&tables);
+    __syncthreads();
+    const GemvFp8BlockGroupRows group = groups[static_cast<int>(blockIdx.y)];
+    if (group.m <= 1) {
+        gemv_fp8_blockwise_grouped_rows_body<1>(
+            group, x, y, tables.e4m3, n, k);
+    } else if (group.m <= 2) {
+        gemv_fp8_blockwise_grouped_rows_body<2>(
+            group, x, y, tables.e4m3, n, k);
+    } else {
+        gemv_fp8_blockwise_grouped_rows_body<gemv_group_rows_tile>(
+            group, x, y, tables.e4m3, n, k);
+    }
+}
+
+// One block, one thread per router slot: resolves the draft MoE module's
+// selected E4M3-blockwise experts into the two grouped GEMV record tables
+// above.
+//
+// `indices` is the router's top-k (`moe_indices`); `expert_ptrs` is the
+// module's own table of six device pointers per expert id (gate codes, gate
+// scales, up codes, up scales, down codes, down scales), built once when the
+// module is bound because those weights never move. The module holds every
+// expert, so nothing can miss and there is no status word or host readback
+// behind this kernel.
+//
+// Every record carries `m = 1` - one token a router slot. The pair record
+// reads activation row 0 of `x` (`x_rows[i] = 0`) and writes act row `i`; the
+// down record reads act row `i` (`x_first = i`) and writes destination row `i`
+// in the `.slot` combine layout, or the expert id in `.expert`.
+extern "C" __global__ void __launch_bounds__(32)
+gemv_fp8_blockwise_route_resolve(
+    const uint32_t *__restrict__ indices,
+    const unsigned long long *__restrict__ expert_ptrs,
+    int *__restrict__ x_rows,
+    int *__restrict__ dest_rows,
+    GemvFp8BlockGroupPairRows *__restrict__ pairs,
+    GemvFp8BlockGroupRows *__restrict__ groups,
+    int top_k, int expert_layout) {
+    const int i = static_cast<int>(threadIdx.x);
+    if (i >= top_k) {
+        return;
+    }
+    const uint32_t id = indices[i];
+    const unsigned long long *entry =
+        expert_ptrs + static_cast<size_t>(id) * 6;
+    x_rows[i] = 0;
+    dest_rows[i] = (expert_layout != 0) ? static_cast<int>(id) : i;
+    pairs[i].w_codes_gate = reinterpret_cast<const uint8_t *>(entry[0]);
+    pairs[i].w_scales_gate = reinterpret_cast<const __nv_bfloat16 *>(entry[1]);
+    pairs[i].w_codes_up = reinterpret_cast<const uint8_t *>(entry[2]);
+    pairs[i].w_scales_up = reinterpret_cast<const __nv_bfloat16 *>(entry[3]);
+    pairs[i].x_rows = x_rows + i;
+    pairs[i].act_first = i;
+    pairs[i].m = 1;
+    groups[i].w_codes = reinterpret_cast<const uint8_t *>(entry[4]);
+    groups[i].w_scales = reinterpret_cast<const __nv_bfloat16 *>(entry[5]);
+    groups[i].y_rows = dest_rows + i;
+    groups[i].x_first = i;
+    groups[i].m = 1;
+    groups[i].pad = 0;
+}
+
 // The destination half of the BF16 GEMV, one overload per output dtype. The
 // bf16 spelling rounds once; the f32 spelling rounds to bf16 and widens that
 // same value, which is what the head's separate `moe_convert_f32` launch would

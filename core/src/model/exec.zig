@@ -1581,16 +1581,23 @@ pub const DraftScratch = struct {
     ones: cuda_context.DeviceBuffer,
     /// bf16 `[hidden]`: the MoE activation row the E4M3-blockwise experts read.
     x_bf16: cuda_context.DeviceBuffer,
-    /// bf16 `[intermediate]` × 2, f32 `[2 * intermediate]` (the `[gate | up]`
-    /// pair `moe_silu_mul` reads) and `[intermediate]`, and the bf16
-    /// activation the down projection reads.
-    gate: cuda_context.DeviceBuffer,
-    up: cuda_context.DeviceBuffer,
-    gate_up_f32: cuda_context.DeviceBuffer,
-    act_f32: cuda_context.DeviceBuffer,
-    act_bf16: cuda_context.DeviceBuffer,
-    /// bf16 `[hidden]`: one expert's down projection before its widen.
-    down: cuda_context.DeviceBuffer,
+    /// bf16 `[top_k, intermediate]`: the grouped gate/up launch's
+    /// `silu(gate) * up` activation rows, one per router slot, which the
+    /// grouped down launch reads back.
+    act_bf16_rows: cuda_context.DeviceBuffer,
+    /// `[num_experts]` of `gemv.DraftExpertPointers`: the module's six weight
+    /// pointers per expert, read by the route resolver. Built once at bind,
+    /// because the module's weights never move.
+    expert_ptrs: cuda_context.DeviceBuffer,
+    /// u32 `[top_k]` each: the route resolver's gate/up activation row list
+    /// (all row 0) and the down launch's destination row list (the router
+    /// slot in `.slot`, the expert id in `.expert`).
+    x_rows: cuda_context.DeviceBuffer,
+    dest_rows: cuda_context.DeviceBuffer,
+    /// `[top_k]` of `gemv.Fp8BlockGroupPairRows` and `gemv.Fp8BlockGroupRows`:
+    /// the grouped launches' record tables, written on device every draft pass.
+    fp8_pairs: cuda_context.DeviceBuffer,
+    fp8_groups: cuda_context.DeviceBuffer,
 
     pub fn deinit(self: *DraftScratch) void {
         self.h.free();
@@ -1600,12 +1607,12 @@ pub const DraftScratch = struct {
         self.multi.free();
         self.ones.free();
         self.x_bf16.free();
-        self.gate.free();
-        self.up.free();
-        self.gate_up_f32.free();
-        self.act_f32.free();
-        self.act_bf16.free();
-        self.down.free();
+        self.act_bf16_rows.free();
+        self.expert_ptrs.free();
+        self.x_rows.free();
+        self.dest_rows.free();
+        self.fp8_pairs.free();
+        self.fp8_groups.free();
     }
 };
 
@@ -3602,6 +3609,12 @@ pub const Model = struct {
         const hyper: u64 = @as(u64, self.config.hc_count) * hidden;
         const intermediate: u64 = self.config.moe_intermediate_size;
         const streams: u64 = self.config.hc_count;
+        const top_k: u64 = self.config.num_experts_per_tok;
+        const experts: u64 = self.config.num_experts;
+        assert(top_k > 0 and top_k <= experts);
+        const loaded = self.loadedSource() orelse return error.NotLoaded;
+        const draft = loaded.draft orelse return error.DraftNotBound;
+        assert(draft.experts.len == experts);
         var scratch: DraftScratch = .{
             .h = try cuda_context.DeviceBuffer.allocate(
                 glue.allocationBytes(hyper * @sizeOf(f32)),
@@ -3624,23 +3637,23 @@ pub const Model = struct {
             .x_bf16 = try cuda_context.DeviceBuffer.allocate(
                 glue.allocationBytes(hidden * bf16_bytes),
             ),
-            .gate = try cuda_context.DeviceBuffer.allocate(
-                glue.allocationBytes(intermediate * bf16_bytes),
+            .act_bf16_rows = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(top_k * intermediate * bf16_bytes),
             ),
-            .up = try cuda_context.DeviceBuffer.allocate(
-                glue.allocationBytes(intermediate * bf16_bytes),
+            .expert_ptrs = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(experts * gemv.draft_expert_pointers_bytes),
             ),
-            .gate_up_f32 = try cuda_context.DeviceBuffer.allocate(
-                glue.allocationBytes(2 * intermediate * @sizeOf(f32)),
+            .x_rows = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(top_k * 4),
             ),
-            .act_f32 = try cuda_context.DeviceBuffer.allocate(
-                glue.allocationBytes(intermediate * @sizeOf(f32)),
+            .dest_rows = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(top_k * 4),
             ),
-            .act_bf16 = try cuda_context.DeviceBuffer.allocate(
-                glue.allocationBytes(intermediate * bf16_bytes),
+            .fp8_pairs = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(top_k * gemv.fp8_block_group_pair_rows_bytes),
             ),
-            .down = try cuda_context.DeviceBuffer.allocate(
-                glue.allocationBytes(hidden * bf16_bytes),
+            .fp8_groups = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(top_k * gemv.fp8_block_group_rows_bytes),
             ),
         };
         errdefer scratch.deinit();
@@ -3649,6 +3662,26 @@ pub const Model = struct {
         try self.state.uploadRawAt(
             &scratch.ones,
             std.mem.sliceAsBytes(ones[0..@intCast(streams)]),
+            .other,
+        );
+        // The module's expert pointers do not move, so the device resolver's
+        // lookup table is built once here rather than rebuilt from a host
+        // route on every draft pass.
+        const table = try self.allocator.alloc(gemv.DraftExpertPointers, draft.experts.len);
+        defer self.allocator.free(table);
+        for (draft.experts, 0..) |expert, index| {
+            table[index] = .{
+                .gate_codes = expert.gate_proj.codes.pointer,
+                .gate_scales = expert.gate_proj.scale_inv.pointer,
+                .up_codes = expert.up_proj.codes.pointer,
+                .up_scales = expert.up_proj.scale_inv.pointer,
+                .down_codes = expert.down_proj.codes.pointer,
+                .down_scales = expert.down_proj.scale_inv.pointer,
+            };
+        }
+        try self.state.uploadRawAt(
+            &scratch.expert_ptrs,
+            std.mem.sliceAsBytes(table),
             .other,
         );
         self.draft_scratch = scratch;
@@ -13396,30 +13429,40 @@ pub const Model = struct {
         assert(self.draft_cursor == position + 1);
     }
 
-    /// The module's MoE block at `tokens == 1`: the router's logits and top-k in
-    /// one launch, the shared expert, the ten selected E4M3-blockwise experts
-    /// (`gemv_fp8_blockwise_bf16`: bf16 activation in, bf16 product out) and one
-    /// combine into `state.stream_out`, all in the target's own MoE scratch.
+    /// The module's MoE block at `tokens == 1`: the router's logits and top-k
+    /// in one launch, the shared expert, the ten selected E4M3-blockwise
+    /// experts resolved on device and run by two grouped launches
+    /// (`gemv_fp8_blockwise_grouped_gate_up_rows`, `..._rows`) and one combine
+    /// into `state.stream_out`, all in the target's own MoE scratch.
+    ///
+    /// **No host route readback.** The router's top-k (`moe_indices`) stays on
+    /// the device; the route resolver reads it in stream order, fills the two
+    /// grouped GEMV record tables from the module's own pointer table, and the
+    /// two products queue behind it. Every expert of the module is resident,
+    /// so there is no miss to report and no status word to read.
     fn draftMoe(self: *Model, draft: LoadedDraft, scratch: *DraftScratch) !void {
         const hidden: u32 = self.config.hidden_size;
         const intermediate: u32 = self.config.moe_intermediate_size;
         const top_k: u32 = self.config.num_experts_per_tok;
         assert(draft.experts.len == self.config.num_experts);
-        assert(self.moe_selected.len >= top_k);
+        assert(top_k > 0 and top_k <= self.config.num_experts);
         const logit = draft.layer.params.shared_gate orelse
             return error.LayerNotBound;
         assert(self.state.moe_expert_out.raw.bytes >=
             @as(u64, self.config.num_experts) * hidden * @sizeOf(f32) or
             self.state.moe_expert_out.raw.bytes >=
                 @as(u64, top_k) * hidden * @sizeOf(f32));
+        assert(scratch.expert_ptrs.bytes >=
+            @as(u64, draft.experts.len) * gemv.draft_expert_pointers_bytes);
+        assert(scratch.act_bf16_rows.bytes >=
+            @as(u64, top_k) * intermediate * bf16_bytes);
+        assert(scratch.fp8_pairs.bytes >=
+            @as(u64, top_k) * gemv.fp8_block_group_pair_rows_bytes);
+        assert(scratch.fp8_groups.bytes >=
+            @as(u64, top_k) * gemv.fp8_block_group_rows_bytes);
 
         try self.loadedRouterRowTopk(draft.layer);
         try self.loadedSharedExpert(draft.layer, 1);
-        try self.state.downloadRawAt(
-            &self.state.moe_indices,
-            std.mem.sliceAsBytes(self.moe_selected[0..top_k]),
-            .route_ids,
-        );
         // The experts' activation row: one cast of the mixed row, read by all
         // ten (the FP8 kernel's operand is bf16).
         try glue.launchCastF32Bf16(
@@ -13429,109 +13472,38 @@ pub const Model = struct {
             scratch.x_bf16.pointer,
             hidden,
         );
-        const selected = self.moe_selected[0..top_k];
-        const rows = self.state.combine_layout.rows(
-            self.config.num_experts,
+        try gemv.launchGemvFp8BlockwiseRouteResolve(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &self.state.moe_indices,
+            &scratch.expert_ptrs,
+            &scratch.x_rows,
+            &scratch.dest_rows,
+            &scratch.fp8_pairs,
+            &scratch.fp8_groups,
+            top_k,
+            self.state.combine_layout == .expert,
+        );
+        try gemv.launchGemvFp8BlockwiseGroupedGateUpRows(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &scratch.fp8_pairs,
+            &scratch.x_bf16,
+            &scratch.act_bf16_rows,
+            intermediate,
+            hidden,
             top_k,
         );
-        assert(rows >= top_k);
-        const slot_bytes: u64 = @as(u64, hidden) * @sizeOf(f32);
-        const pair_up = state_module.view(
-            &scratch.gate_up_f32,
-            @as(u64, intermediate) * @sizeOf(f32),
-            @as(u64, intermediate) * @sizeOf(f32),
+        try gemv.launchGemvFp8BlockwiseGroupedRows(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &scratch.fp8_groups,
+            &scratch.act_bf16_rows,
+            &self.state.moe_expert_out.raw,
+            hidden,
+            intermediate,
+            top_k,
         );
-        for (selected) |expert_id| {
-            if (expert_id >= draft.experts.len) return error.IdOutOfRange;
-            const expert = &draft.experts[expert_id];
-            expert.gate_proj.check();
-            expert.up_proj.check();
-            expert.down_proj.check();
-            try gemv.launchGemvFp8Blockwise(
-                &self.gemv_kernels,
-                &self.ple.stream,
-                &expert.gate_proj.codes,
-                &expert.gate_proj.scale_inv,
-                &scratch.x_bf16,
-                &scratch.gate,
-                intermediate,
-                hidden,
-            );
-            try gemv.launchGemvFp8Blockwise(
-                &self.gemv_kernels,
-                &self.ple.stream,
-                &expert.up_proj.codes,
-                &expert.up_proj.scale_inv,
-                &scratch.x_bf16,
-                &scratch.up,
-                intermediate,
-                hidden,
-            );
-            // `silu(gate) * up` in f32 (`moe_silu_mul`'s `[gate | up]` pair),
-            // then the bf16 activation the down projection reads.
-            try moe.launchConvertF32(
-                &self.moe_kernels,
-                &self.ple.stream,
-                &scratch.gate,
-                intermediate,
-                &scratch.gate_up_f32,
-            );
-            try moe.launchConvertF32(
-                &self.moe_kernels,
-                &self.ple.stream,
-                &scratch.up,
-                intermediate,
-                &pair_up,
-            );
-            try moe.launchSiluMul(
-                &self.moe_kernels,
-                &self.ple.stream,
-                &scratch.gate_up_f32,
-                1,
-                intermediate,
-                &scratch.act_f32,
-            );
-            try glue.launchCastF32Bf16(
-                &self.glue_kernels,
-                self.ple.stream.handle,
-                scratch.act_f32.pointer,
-                scratch.act_bf16.pointer,
-                intermediate,
-            );
-            try gemv.launchGemvFp8Blockwise(
-                &self.gemv_kernels,
-                &self.ple.stream,
-                &expert.down_proj.codes,
-                &expert.down_proj.scale_inv,
-                &scratch.act_bf16,
-                &scratch.down,
-                hidden,
-                intermediate,
-            );
-            // One token in this forward, so the token index is 0 whatever the
-            // router slot is: `productIndex` is `row * tokens + token`, and the
-            // row it names is the slot (or the expert id) in this layout.
-            const at = self.state.combine_layout.productIndex(
-                0,
-                selected,
-                expert_id,
-                0,
-                1,
-                hidden,
-            );
-            const destination = state_module.view(
-                &self.state.moe_expert_out.raw,
-                at * @sizeOf(f32),
-                slot_bytes,
-            );
-            try moe.launchConvertF32(
-                &self.moe_kernels,
-                &self.ple.stream,
-                &scratch.down,
-                hidden,
-                &destination,
-            );
-        }
         const index = switch (self.state.combine_layout) {
             .slot => self.state.moe_slots.pointer,
             .expert => self.state.moe_indices.pointer,

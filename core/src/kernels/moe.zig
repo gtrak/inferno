@@ -10163,3 +10163,554 @@ test "the route resolver's miss flag is this launch's" {
     try std.testing.expectEqual(@as(u32, 1), missed_again[0]);
     try std.testing.expectEqual(@as(u32, route_no_slot), missed_again[1 + 4]);
 }
+
+// ---------------------------------------------------------------------------
+// The draft (MTP) module's E4M3-blockwise routed expert path: the route
+// resolver and the two row-batched grouped kernels, against the
+// one-launch-per-(expert, row) chain the draft pass ran before grouping.
+// ---------------------------------------------------------------------------
+
+/// Fills `bytes` with finite E4M3 codes from `gen` (exponent 0..14: no NaN).
+fn fillE4m3Codes(gen: *Generator, bytes: []u8) void {
+    assert(bytes.len > 0);
+    for (bytes) |*byte| {
+        const sign: u8 = if (gen.next() & 1 == 0) 0x00 else 0x80;
+        const exponent: u8 = @intCast(gen.next() % 15);
+        const mantissa: u8 = @intCast(gen.next() & 7);
+        byte.* = sign | (exponent << 3) | mantissa;
+    }
+}
+
+/// Fills `scales` with power-of-two BF16 inverse block scales (2^-13..2^-11).
+fn fillBlockScales(gen: *Generator, scales: []u16) void {
+    assert(scales.len > 0);
+    for (scales) |*scale| {
+        const step: i32 = @intCast(gen.next() % 3);
+        const exponent: i32 = -13 + step;
+        scale.* = @intCast((exponent + 127) << 7);
+    }
+}
+
+/// Fills an activation row with exact small BF16 values.
+fn fillFp8Activation(gen: *Generator, out: []u16) void {
+    assert(out.len > 0);
+    for (out) |*entry| {
+        const raw: i32 = @intCast(gen.next() % 33);
+        const value: f32 = @as(f32, @floatFromInt(raw - 16)) * 0.0625;
+        entry.* = quant.f32_to_bf16(value);
+    }
+}
+
+/// One E4M3-blockwise matrix on the device: `rows * cols` codes and one BF16
+/// inverse scale per 128x128 block, row-major over the blocks.
+const Fp8MatrixFixture = struct {
+    codes: cuda_context.DeviceBuffer,
+    scales: cuda_context.DeviceBuffer,
+
+    fn deinit(self: *Fp8MatrixFixture) void {
+        self.codes.free();
+        self.scales.free();
+    }
+};
+
+fn uploadFp8Matrix(
+    gen: *Generator,
+    stream: *const cuda_context.Stream,
+    rows: u32,
+    cols: u32,
+) !Fp8MatrixFixture {
+    assert(rows > 0 and cols > 0);
+    assert(rows % 128 == 0 and cols % 128 == 0);
+    const allocator = std.testing.allocator;
+    const code_bytes: u64 = @as(u64, rows) * cols;
+    const scale_entries: u64 = (@as(u64, rows) / 128) * (@as(u64, cols) / 128);
+    const codes_host = try allocator.alloc(u8, @intCast(code_bytes));
+    defer allocator.free(codes_host);
+    fillE4m3Codes(gen, codes_host);
+    const scales_host = try allocator.alloc(u16, @intCast(scale_entries));
+    defer allocator.free(scales_host);
+    fillBlockScales(gen, scales_host);
+
+    const codes = try allocate(code_bytes);
+    errdefer codes.free();
+    try uploadAt(stream, &codes, 0, codes_host);
+    const scales = try allocate(scale_entries * 2);
+    errdefer scales.free();
+    try uploadAt(stream, &scales, 0, std.mem.sliceAsBytes(scales_host));
+    return .{ .codes = codes, .scales = scales };
+}
+
+/// Byte-for-byte check of the two E4M3-blockwise grouped kernels (and, when
+/// `use_resolver`, the route resolver that builds their records) against the
+/// pre-grouping draft chain: `gemv_fp8_blockwise_bf16` for gate and up, the
+/// bf16 widen, `moe_silu_mul`, the bf16 cast, then `gemv_fp8_blockwise_bf16`
+/// for down and its widen.
+///
+/// `use_resolver` builds the tables on device from `indices` (router slot `i`
+/// selects `indices[i]`, `m = 1`) and `expert_layout` picks the `.expert`
+/// destination row (the expert id) over the `.slot` row (the slot). Otherwise
+/// the records are built on the host with `m = 1 + g % rows_max` rows per
+/// group, gathered from `x_rows` and scattered to `y_rows`.
+fn checkFp8BlockwiseGroupedAgree(
+    harness: *Harness,
+    gemv_kernels: *const gemv.Kernels,
+    gate_up: gemv.Shape,
+    down: gemv.Shape,
+    experts: u32,
+    indices: []const u32,
+    rows_max: u32,
+    use_resolver: bool,
+    expert_layout: bool,
+) !void {
+    assert(gate_up.n > 0 and gate_up.k > 0);
+    assert(down.n == gate_up.k and down.k == gate_up.n);
+    assert(gate_up.n % 128 == 0 and gate_up.k % 128 == 0);
+    assert(experts > 0 and indices.len > 0 and indices.len <= experts);
+    for (indices) |id| assert(id < experts);
+    if (use_resolver) {
+        assert(rows_max <= 1);
+    } else {
+        assert(!expert_layout);
+        assert(rows_max >= 1);
+    }
+
+    const allocator = std.testing.allocator;
+    const stream = &harness.stream;
+    const groups: usize = indices.len;
+    const gu_n: usize = gate_up.n;
+    const gu_k: usize = gate_up.k;
+    const dn_n: usize = down.n;
+    const dn_k: usize = down.k;
+    const expert_count: usize = experts;
+
+    var total_rows: usize = 0;
+    for (0..groups) |g| total_rows += if (use_resolver) 1 else 1 + (g % rows_max);
+
+    var gen = Generator.init(0x0f8b_1000 ^ (gate_up.n *% 31) ^ (rows_max *% 7));
+    const gate = try allocator.alloc(Fp8MatrixFixture, expert_count);
+    defer allocator.free(gate);
+    const up = try allocator.alloc(Fp8MatrixFixture, expert_count);
+    defer allocator.free(up);
+    const down_weights = try allocator.alloc(Fp8MatrixFixture, expert_count);
+    defer allocator.free(down_weights);
+    var uploaded: usize = 0;
+    defer for (gate[0..uploaded], up[0..uploaded], down_weights[0..uploaded]) |*g, *u, *d| {
+        g.deinit();
+        u.deinit();
+        d.deinit();
+    };
+    for (0..expert_count) |e| {
+        gate[e] = try uploadFp8Matrix(&gen, stream, gate_up.n, gate_up.k);
+        up[e] = try uploadFp8Matrix(&gen, stream, gate_up.n, gate_up.k);
+        down_weights[e] = try uploadFp8Matrix(&gen, stream, down.n, down.k);
+        uploaded = e + 1;
+    }
+
+    const ptr_table_host = try allocator.alloc(gemv.DraftExpertPointers, expert_count);
+    defer allocator.free(ptr_table_host);
+    for (ptr_table_host, 0..) |*entry, e| {
+        entry.* = .{
+            .gate_codes = gate[e].codes.pointer,
+            .gate_scales = gate[e].scales.pointer,
+            .up_codes = up[e].codes.pointer,
+            .up_scales = up[e].scales.pointer,
+            .down_codes = down_weights[e].codes.pointer,
+            .down_scales = down_weights[e].scales.pointer,
+        };
+    }
+    const ptr_table = try allocate(@as(u64, expert_count) * gemv.draft_expert_pointers_bytes);
+    defer ptr_table.free();
+    try uploadAt(stream, &ptr_table, 0, std.mem.sliceAsBytes(ptr_table_host));
+
+    // The design's x is one row read by every resolver record; the hand-built
+    // case gives every pair its own row and gathers them through `input_rows`.
+    const x_row_count: usize = if (use_resolver) 1 else total_rows;
+    const x_host = try allocator.alloc(u16, x_row_count * gu_k);
+    defer allocator.free(x_host);
+    fillFp8Activation(&gen, x_host);
+    const x = try allocate(@as(u64, x_row_count) * gu_k * 2);
+    defer x.free();
+    try uploadAt(stream, &x, 0, std.mem.sliceAsBytes(x_host));
+
+    const input_rows = try allocator.alloc(i32, total_rows);
+    defer allocator.free(input_rows);
+    if (use_resolver) {
+        @memset(input_rows, 0);
+    } else {
+        for (input_rows, 0..) |*row, p| row.* = @intCast(total_rows - 1 - p);
+    }
+
+    const act_grouped = try allocate(@as(u64, total_rows) * gu_n * 2);
+    defer act_grouped.free();
+    const down_output_rows: usize = if (use_resolver and expert_layout) expert_count else total_rows;
+    const down_grouped = try allocate(@as(u64, down_output_rows) * dn_n * 4);
+    defer down_grouped.free();
+
+    // ---- the pre-grouping chain, one launch per (expert, row) ----
+    const gate_ref = try allocate(@as(u64, gu_n) * 2);
+    defer gate_ref.free();
+    const up_ref = try allocate(@as(u64, gu_n) * 2);
+    defer up_ref.free();
+    const gate_up_f32_dev = try allocate(@as(u64, 2 * gu_n) * 4);
+    defer gate_up_f32_dev.free();
+    const act_f32_dev = try allocate(@as(u64, gu_n) * 4);
+    defer act_f32_dev.free();
+    const down_ref = try allocate(@as(u64, dn_n) * 2);
+    defer down_ref.free();
+
+    const expected_act = try allocator.alloc(u16, total_rows * gu_n);
+    defer allocator.free(expected_act);
+    const gate_host = try allocator.alloc(u16, gu_n);
+    defer allocator.free(gate_host);
+    const up_host = try allocator.alloc(u16, gu_n);
+    defer allocator.free(up_host);
+    const gate_up_host = try allocator.alloc(f32, 2 * gu_n);
+    defer allocator.free(gate_up_host);
+    const act_host = try allocator.alloc(f32, gu_n);
+    defer allocator.free(act_host);
+    const down_host = try allocator.alloc(u16, dn_n);
+    defer allocator.free(down_host);
+
+    const pair_expert = try allocator.alloc(u32, total_rows);
+    defer allocator.free(pair_expert);
+    {
+        var at: usize = 0;
+        for (0..groups) |g| {
+            const m: usize = if (use_resolver) 1 else 1 + (g % rows_max);
+            for (0..m) |b| pair_expert[at + b] = indices[g];
+            at += m;
+        }
+        assert(at == total_rows);
+    }
+
+    for (0..total_rows) |p| {
+        const expert = pair_expert[p];
+        const x_view = view(
+            &x,
+            @as(u64, @intCast(input_rows[p])) * gu_k * 2,
+            @as(u64, gu_k) * 2,
+        );
+        try gemv.launchGemvFp8Blockwise(
+            gemv_kernels,
+            stream,
+            &gate[expert].codes,
+            &gate[expert].scales,
+            &x_view,
+            &gate_ref,
+            gate_up.n,
+            gate_up.k,
+        );
+        try gemv.launchGemvFp8Blockwise(
+            gemv_kernels,
+            stream,
+            &up[expert].codes,
+            &up[expert].scales,
+            &x_view,
+            &up_ref,
+            gate_up.n,
+            gate_up.k,
+        );
+        try download(stream, std.mem.sliceAsBytes(gate_host), &gate_ref);
+        try download(stream, std.mem.sliceAsBytes(up_host), &up_ref);
+        for (0..gu_n) |c| {
+            gate_up_host[c] = quant.bf16_to_f32(gate_host[c]);
+            gate_up_host[gu_n + c] = quant.bf16_to_f32(up_host[c]);
+        }
+        try uploadAt(stream, &gate_up_f32_dev, 0, std.mem.sliceAsBytes(gate_up_host));
+        try launchSiluMul(
+            &harness.kernels,
+            stream,
+            &gate_up_f32_dev,
+            1,
+            gate_up.n,
+            &act_f32_dev,
+        );
+        try download(stream, std.mem.sliceAsBytes(act_host), &act_f32_dev);
+        for (0..gu_n) |c| {
+            expected_act[p * gu_n + c] = quant.f32_to_bf16(act_host[c]);
+        }
+    }
+
+    const act_ref = try allocate(@as(u64, total_rows) * gu_n * 2);
+    defer act_ref.free();
+    try uploadAt(stream, &act_ref, 0, std.mem.sliceAsBytes(expected_act));
+    const expected_down = try allocator.alloc(f32, total_rows * dn_n);
+    defer allocator.free(expected_down);
+    for (0..total_rows) |p| {
+        const expert = pair_expert[p];
+        const act_view = view(&act_ref, @as(u64, p) * dn_k * 2, @as(u64, dn_k) * 2);
+        try gemv.launchGemvFp8Blockwise(
+            gemv_kernels,
+            stream,
+            &down_weights[expert].codes,
+            &down_weights[expert].scales,
+            &act_view,
+            &down_ref,
+            down.n,
+            down.k,
+        );
+        try download(stream, std.mem.sliceAsBytes(down_host), &down_ref);
+        for (0..dn_n) |c| {
+            expected_down[p * dn_n + c] = quant.bf16_to_f32(down_host[c]);
+        }
+    }
+
+    // ---- the grouped launches ----
+    const dest_of_pair = try allocator.alloc(i32, total_rows);
+    defer allocator.free(dest_of_pair);
+    if (use_resolver) {
+        const indices_dev = try allocate(@as(u64, groups) * 4);
+        defer indices_dev.free();
+        try uploadAt(stream, &indices_dev, 0, std.mem.sliceAsBytes(indices));
+        const x_rows_dev = try allocate(@as(u64, groups) * 4);
+        defer x_rows_dev.free();
+        const dest_rows_dev = try allocate(@as(u64, groups) * 4);
+        defer dest_rows_dev.free();
+        const pairs_dev = try allocate(@as(u64, groups) * gemv.fp8_block_group_pair_rows_bytes);
+        defer pairs_dev.free();
+        const groups_dev = try allocate(@as(u64, groups) * gemv.fp8_block_group_rows_bytes);
+        defer groups_dev.free();
+
+        try gemv.launchGemvFp8BlockwiseRouteResolve(
+            gemv_kernels,
+            stream,
+            &indices_dev,
+            &ptr_table,
+            &x_rows_dev,
+            &dest_rows_dev,
+            &pairs_dev,
+            &groups_dev,
+            @intCast(groups),
+            expert_layout,
+        );
+        for (0..total_rows) |p| {
+            dest_of_pair[p] = if (expert_layout) @intCast(indices[p]) else @intCast(p);
+        }
+        try gemv.launchGemvFp8BlockwiseGroupedGateUpRows(
+            gemv_kernels,
+            stream,
+            &pairs_dev,
+            &x,
+            &act_grouped,
+            gate_up.n,
+            gate_up.k,
+            @intCast(groups),
+        );
+        try gemv.launchGemvFp8BlockwiseGroupedRows(
+            gemv_kernels,
+            stream,
+            &groups_dev,
+            &act_grouped,
+            &down_grouped,
+            down.n,
+            down.k,
+            @intCast(groups),
+        );
+    } else {
+        const x_rows_table = try allocator.alloc(i32, total_rows);
+        defer allocator.free(x_rows_table);
+        @memcpy(x_rows_table, input_rows);
+        const y_rows_table = try allocator.alloc(i32, total_rows);
+        defer allocator.free(y_rows_table);
+        for (y_rows_table, 0..) |*entry, p| {
+            entry.* = @intCast((p + total_rows - 1) % total_rows);
+        }
+        try std.testing.expect(!std.mem.eql(
+            u8,
+            std.mem.sliceAsBytes(y_rows_table),
+            std.mem.sliceAsBytes(x_rows_table),
+        ));
+        for (dest_of_pair, y_rows_table) |*dest, row| dest.* = row;
+
+        const x_rows_dev = try allocate(@as(u64, total_rows) * 4);
+        defer x_rows_dev.free();
+        try uploadAt(stream, &x_rows_dev, 0, std.mem.sliceAsBytes(x_rows_table));
+        const y_rows_dev = try allocate(@as(u64, total_rows) * 4);
+        defer y_rows_dev.free();
+        try uploadAt(stream, &y_rows_dev, 0, std.mem.sliceAsBytes(y_rows_table));
+
+        const pair_records = try allocator.alloc(gemv.Fp8BlockGroupPairRows, groups);
+        defer allocator.free(pair_records);
+        const group_records = try allocator.alloc(gemv.Fp8BlockGroupRows, groups);
+        defer allocator.free(group_records);
+        var first: usize = 0;
+        for (0..groups) |g| {
+            const m: usize = 1 + (g % rows_max);
+            const expert = indices[g];
+            pair_records[g] = .{
+                .w_codes_gate = gate[expert].codes.pointer,
+                .w_scales_gate = gate[expert].scales.pointer,
+                .w_codes_up = up[expert].codes.pointer,
+                .w_scales_up = up[expert].scales.pointer,
+                .x_rows = x_rows_dev.pointer + @as(u64, first) * 4,
+                .act_first = @intCast(first),
+                .m = @intCast(m),
+            };
+            group_records[g] = .{
+                .w_codes = down_weights[expert].codes.pointer,
+                .w_scales = down_weights[expert].scales.pointer,
+                .y_rows = y_rows_dev.pointer + @as(u64, first) * 4,
+                .x_first = @intCast(first),
+                .m = @intCast(m),
+                .pad = 0,
+            };
+            first += m;
+        }
+        assert(first == total_rows);
+
+        const pairs_dev = try allocate(@as(u64, groups) * gemv.fp8_block_group_pair_rows_bytes);
+        defer pairs_dev.free();
+        try uploadAt(stream, &pairs_dev, 0, std.mem.sliceAsBytes(pair_records));
+        const groups_dev = try allocate(@as(u64, groups) * gemv.fp8_block_group_rows_bytes);
+        defer groups_dev.free();
+        try uploadAt(stream, &groups_dev, 0, std.mem.sliceAsBytes(group_records));
+
+        try gemv.launchGemvFp8BlockwiseGroupedGateUpRows(
+            gemv_kernels,
+            stream,
+            &pairs_dev,
+            &x,
+            &act_grouped,
+            gate_up.n,
+            gate_up.k,
+            @intCast(groups),
+        );
+        try gemv.launchGemvFp8BlockwiseGroupedRows(
+            gemv_kernels,
+            stream,
+            &groups_dev,
+            &act_grouped,
+            &down_grouped,
+            down.n,
+            down.k,
+            @intCast(groups),
+        );
+    }
+    try stream.synchronize();
+
+    // ---- byte-for-byte comparison ----
+    const got_act = try allocator.alloc(u16, total_rows * gu_n);
+    defer allocator.free(got_act);
+    try download(stream, std.mem.sliceAsBytes(got_act), &act_grouped);
+    if (!std.mem.eql(
+        u8,
+        std.mem.sliceAsBytes(expected_act),
+        std.mem.sliceAsBytes(got_act),
+    )) {
+        var at: usize = 0;
+        while (at < expected_act.len and
+            expected_act[at] == got_act[at]) : (at += 1)
+        {}
+        std.debug.print(
+            "  FAIL fp8 grouped gate_up {d}x{d}: act word {d} (pair {d} col {d}) " ++
+                "differs: want 0x{x:0>4} got 0x{x:0>4} ({d} pairs over {d} groups)\n",
+            .{
+                gu_n,
+                gu_k,
+                at,
+                at / gu_n,
+                at % gu_n,
+                if (at < expected_act.len) expected_act[at] else 0,
+                if (at < got_act.len) got_act[at] else 0,
+                total_rows,
+                groups,
+            },
+        );
+        return error.Fp8BlockGroupedActMismatch;
+    }
+
+    const got_down = try allocator.alloc(f32, down_output_rows * dn_n);
+    defer allocator.free(got_down);
+    try download(stream, std.mem.sliceAsBytes(got_down), &down_grouped);
+    for (0..total_rows) |p| {
+        const destination: usize = @intCast(dest_of_pair[p]);
+        assert(destination < down_output_rows);
+        const want = expected_down[p * dn_n ..][0..dn_n];
+        const got = got_down[destination * dn_n ..][0..dn_n];
+        for (want, got, 0..) |expected, measured, c| {
+            if (@as(u32, @bitCast(expected)) != @as(u32, @bitCast(measured))) {
+                std.debug.print(
+                    "  FAIL fp8 grouped down {d}x{d}: pair {d} -> row {d} col {d} " ++
+                        "differs: want {e} got {e} ({d} pairs over {d} groups)\n",
+                    .{
+                        dn_n,
+                        dn_k,
+                        p,
+                        destination,
+                        c,
+                        expected,
+                        measured,
+                        total_rows,
+                        groups,
+                    },
+                );
+                return error.Fp8BlockGroupedDownMismatch;
+            }
+        }
+    }
+
+    std.debug.print(
+        "  fp8 blockwise grouped gate_up {d}x{d} down {d}x{d}: {d} rows over " ++
+            "{d} groups byte-identical ({s}, {s})\n",
+        .{
+            gu_n,
+            gu_k,
+            dn_n,
+            dn_k,
+            total_rows,
+            groups,
+            if (use_resolver) "resolver" else "host records",
+            if (use_resolver and expert_layout) ".expert rows" else ".slot rows",
+        },
+    );
+}
+
+test "the fp8 blockwise route resolver's grouped gemv is bit-identical to the one-launch-per-expert chain" {
+    var harness = try Harness.open();
+    defer harness.close();
+    const gemv_kernels = try gemv.Kernels.load();
+    defer gemv.Kernels.unload(&gemv_kernels);
+
+    // The draft module's real shapes: ten routed experts over the 2,560-wide
+    // hidden and 640-wide intermediate, one token: gate/up [640, 2560], down
+    // [2560, 640], ten groups. Twelve experts in the table and a permuted
+    // ten-expert route, so a lookup by slot instead of by expert id is caught.
+    const route = [_]u32{ 7, 0, 11, 3, 9, 5, 1, 10, 4, 2 };
+    try checkFp8BlockwiseGroupedAgree(
+        &harness,
+        &gemv_kernels,
+        .{ .n = 640, .k = 2560 },
+        .{ .n = 2560, .k = 640 },
+        12,
+        &route,
+        1,
+        true,
+        false,
+    );
+    // The `.expert` combine row rule: the destination row is the expert id,
+    // not the slot.
+    try checkFp8BlockwiseGroupedAgree(
+        &harness,
+        &gemv_kernels,
+        .{ .n = 128, .k = 256 },
+        .{ .n = 256, .k = 128 },
+        7,
+        &[_]u32{ 4, 1, 6, 0, 3 },
+        1,
+        true,
+        true,
+    );
+    // The row-batched record form: mixed group row counts (1, 2, 3, 1, 2) with
+    // gathered activation rows and a scattered destination list.
+    try checkFp8BlockwiseGroupedAgree(
+        &harness,
+        &gemv_kernels,
+        .{ .n = 128, .k = 256 },
+        .{ .n = 256, .k = 128 },
+        7,
+        &[_]u32{ 4, 1, 6, 0, 3 },
+        3,
+        false,
+        false,
+    );
+}
