@@ -2024,3 +2024,23 @@ Night lanes (all deepseek-flash off trunk 25dce60):
 - Trunk-controlled **Δverify k=1 −0.244, k=2 −0.434, k=4 +0.017 ms** (the landed last-row capture cut is
   dead-work removal only). Left: serial chain ~0.81, q8 FFMA ~0.67.
 - W15-CHOOSER is running its `session3.sh` (queued on the lock, 28 min) — likely the prior-0.714 rerun.
+
+## 10:45 (12-20) — W15-CHOOSER merged (8ecb0bb): adaptive chooser fixed — B 91.81 (+21.5 %), A 79.24 flat, auto structured 69.91
+
+- Diagnosis: trunk's `AdaptiveDepth` used RoundCost::MEASURED (fixed 41.7, decaying 13.2) + flat 0.5 prior
+  → k=2 threshold a0≥0.6335; on B the first two k=1 stands (0.625, 0.719) kept it at k=1 for 3/10 rounds and
+  shifted every boundary vs fixed k=2 (8 rounds, T 2.875). A true trace `M,M,A,A,A` (r 0,0,1,1,1).
+- Landed 80f9208: `RoundCost::SERVED` (R(k)=20.86+7.74k flat marginal) replaces MEASURED;
+  `AdaptiveDepth::PRIOR_ALPHA = [0.5, 0.714, 0.714, …]` (window (0.7036, 0.7249] preserves A's 5+5 and turns
+  B to k=2 after one stand); `inferno_gpu_local_spec_rounds_k{0..8}` counters + harness per-depth histogram
+  + fixed-k=2 reference arm.
+- **Served confirm window (control vs arm 0.714):** adaptive **A 79.27→79.24 (−0.04 %), B 75.59→91.81
+  (+21.5 %), structured 61.53→61.73**; **auto A 79.02→79.14, B 75.64→91.61 (+21.1 %), structured
+  67.90→69.91 (+2.96 %)**; off/fixed-k=2 unchanged. Depths: A k1=30 k2=30; B k1=6 k2=42 (T 2.875,
+  accept 1.000); auto structured k1=18 k2=30 suffix k4=24.
+- Gates: host lib 215 passed; clippy clean (host+server); fmt; harness byte-identical text/token counts;
+  window's first attempt hit the known first-forward watchdog flake, retry ran all 5 arms green.
+- **Gap to 100**: **B 91.81 needs ΔR −2.56 ms (−8.2 %) or T +0.256**; A 79.24 needs −6.02 ms (−20.7 %);
+  structured auto 69.91 needs −11.12 ms (−30.1 %). Extra-token cost B 6.62 / A 7.78 / struct 10.83 ms
+  (basalt 4.9). B round = 2.80 draft + 28.37 verify + 0.14 host → next term is the verify/round wall.
+- Production config rec: `auto` (or adaptive for prose-only).
