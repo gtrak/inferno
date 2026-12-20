@@ -1,0 +1,35 @@
+gpu-lock: acquired whole box (2026-12-20T12:41:17+00:00, busiest card 2 MiB)
+=== session open load=1.49 1.86 1.84 2026-12-20T12:41:17Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4685        6607           0       53602       59513
+MemTotal:       65739564 kB
+MemFree:         6764428 kB
+Buffers:            3020 kB
+Cached:         53993888 kB
+0, 2 MiB, 0 %, 44
+1, 2 MiB, 0 %, 43
+2, 2 MiB, 0 %, 44
+3, 2 MiB, 0 %, 47
+d5b2dc3297e02339c2ba83091718c1cb88fae18e18502b4fe6ba5e96f2cc79cf  /tmp/w16-served2/mtp_server_throughput
+f68bab6784d21d0886e13d6ee9cf9ba9b760759ef5f7c2c4147d7ab87441b94b  /tmp/w16-served2/perfbench
+=== warmup: perfbench decode 64 steps load=1.49 1.86 1.84 2026-12-20T12:41:17Z
+warm exit=2
+=== harness: mtp_server_throughput (5 arms x 3 prompts) load=1.49 1.86 1.84 2026-12-20T12:41:17Z
+Terminated                 timeout 1800 env $COMMON "$OUT/mtp_server_throughput" --nocapture > "$OUT/logs/harness.log" 2>&1
+harness exit=143
+=== retry warmup: perfbench decode 64 steps load=0.28 0.84 1.40 2026-12-20T12:50:20Z
+warm2 exit=0
+=== harness retry load=1.30 1.17 1.45 2026-12-20T12:52:28Z
+harness retry exit=0
+=== session close (harness exit=0) load=2.61 2.18 1.77 2026-12-20T13:04:16Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4850        2003           0       58180       59347
+MemTotal:       65739564 kB
+MemFree:         2050704 kB
+Buffers:            3020 kB
+Cached:         58682804 kB
+0, 2 MiB, 0 %, 48
+1, 2 MiB, 0 %, 48
+2, 2 MiB, 0 %, 48
+3, 2 MiB, 0 %, 54
+gpu-lock: released (status 0)
