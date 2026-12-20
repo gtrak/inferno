@@ -14907,9 +14907,12 @@ pub const Model = struct {
         // runs a row at a time, which is `attendRow`'s single-row launch, and
         // the MMA tile (`attn_prefill_rows`) is the prefill form and not this
         // arithmetic. Which rows the indexer selected for a row is the row's
-        // own selection either way; only the form differs.
-        if (tokens > 1 and !self.decodeForm(tokens) and
-            attention.prefillRowsUsesMma(shapes))
+        // own selection either way; only the form differs, so
+        // `qsaAttnRowsEnabled` is what puts a decode-form step of two or more
+        // rows through the rows kernel as well - one launch a layer, the cache
+        // read directly, at the price of the prefill form's arithmetic.
+        if (tokens > 1 and attention.prefillRowsUsesMma(shapes) and
+            (!self.decodeForm(tokens) or qsaAttnRowsEnabled()))
         {
             const slots: u32 = shapes.slots();
             assert(self.state.index_selected.bytes >=
@@ -16938,6 +16941,28 @@ pub fn unionPrefillEnabled() bool {
         return false;
     } else {
         assert(value.len == 0 or !std.mem.eql(u8, value, "0"));
+        return true;
+    }
+}
+
+/// `INFERNO_QSA_ATTN_ROWS=1` routes a decode-form step of two or more rows (a
+/// `k + 1`-row verify) through the rows kernel (`attn_prefill_rows`) instead of
+/// one `attn_prefill_row` launch per row. Unset is the per-row launch.
+///
+/// **Arithmetic change, hence a switch and not the default.** The rows kernel is
+/// the prefill form: the MMA tile (fp16 P, MMA accumulation order, tiled
+/// softmax) where the per-row launch streams an f32 softmax one key at a time —
+/// so the two do not agree word for word, and the arm owes a paired KLD leg
+/// (rule 20) before it can be the default. Read once per `attend`, like the
+/// other measurement switches in this file.
+pub fn qsaAttnRowsEnabled() bool {
+    const value = std.posix.getenv("INFERNO_QSA_ATTN_ROWS") orelse "0";
+    assert(value.len > 0);
+    if (std.mem.eql(u8, value, "0")) {
+        assert(value.len == 1);
+        return false;
+    } else {
+        assert(!std.mem.eql(u8, value, "0"));
         return true;
     }
 }
