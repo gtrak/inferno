@@ -1986,3 +1986,17 @@ Night lanes (all deepseek-flash off trunk 25dce60):
   watchdog (`collective.zig` Barrier/Gate) at the FIRST prefill forward of a freshly loaded engine
   (2×stage_timeout+2×barrier_timeout; 4×barrier_timeout); the same binary then ran 9/9 engine starts green
   (slot-19 6/6) — a startup race/watchdog flake in the multi-rank prefill's first forward.
+
+## 08:45 (12-20) — W15-HYPERROW merged (e0c0f41): hyper verify excess attributed & cut — Δverify k=2 −1.247, k=4 −1.320
+
+- Attribution (1.710 ms, +2.4 % vs 1.67): **up 1.250 (73.1 %)** + down 0.407 (23.8 %) + norm 0.037 (2.2 %).
+  Not launches (97/phase at every row count), not bytes (13.19 MB/phase flat; floor 2.78 ms); mechanism =
+  **memory-level parallelism** — the lane holds one 2-byte weight load per stream per step and the row tile
+  lengthens dependent adds between steps (`up` 20.8→30.1→37.3→47.7 µs/launch at rows 1/2/3/5).
+- Landed 7086134: `ew_hyper_up_column_rows` two weight steps in flight; exact 3-row tile; 4-stream bound
+  entry (`__launch_bounds__(128,8)`, 64 regs/8 blocks vs 128/4) for `streams == 4`. Bit-identical.
+- Gates: mtp_verify identity k=3 guard bands; digest dc85c99fe0092e4d ×2; ids chain; test-cpu 0; host lib 211.
+- **Δverify k=1 −0.832 (24.165→23.333), k=2 −1.247 (28.843→27.596), k=4 −1.320 (38.978→37.658)**.
+- Projected on the 25dce60 baseline: A 76.8→79.6, B 73.3→76.0, structured 59.8→61.8, fixed k=2 85.2→88.5;
+  applied on the current served 79.48/75.81/61.66 → ~**82.3 / 78.5 / 63.7** (projection, not served-measured).
+- Left on the table: down's 0.407 ms (two output rows a warp / row-split reduction); rows-5 residual +7.7 µs.
