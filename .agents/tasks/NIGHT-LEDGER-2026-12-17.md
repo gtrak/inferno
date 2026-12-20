@@ -2093,3 +2093,23 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   gate/up rows pair `gemv_q8_pair_f32x_rows_f16` — bit-identical, −0.4…−0.5 ms → ~99.0) and
   **W16-QSAATTN** (slot-16 `b1b6d8d5`: qsa_attention via `attn_prefill_rows` — arithmetic, −0.6 ms →
   ~100.3–100.8, needs KLD verdict/approval). Also live: W16-SERVED2 measuring served on the merged trunk.
+
+## 13:20 (12-20) — W16-SERVED2 (merged 9ad24c6): MEASURED served on trunk 1d49915 — adaptive A 82.58 / B 95.89 / structured 64.16, auto structured 71.99
+
+| arm | A | B | structured |
+| off | 53.13 | 53.12 | 50.66 |
+| mtp k=2 fixed | 74.82 | **93.72** | 63.81 |
+| **adaptive** | **82.58** | **95.89** | 64.16 |
+| **auto** | 82.38 | 95.63 | **71.99** |
+| off bracket | 53.03 | 53.02 | 50.69 |
+
+- vs the W16-VERIFYFORM projections: A 83.2→82.58, B 96.9→95.89, structured auto 72.9→71.99 — uniform
+  ~1 % below; the gap is one term (k=2 verify delivered −1.42/−1.60/−1.37 ms vs projected −1.743; paired
+  Δverify sums over-count by ~0.28 ms ≈ the box wall spread). No arm regressed.
+- **Gap to 100:** **B adaptive 95.89 — T 2.875, R 29.98 → need R ≤ 28.75 (ΔR −1.23, −4.1 %) or T ≥ 2.998
+  (+0.123)**; A 82.58 — ΔR −4.85 (−17.4 %) or T +0.485; structured auto 71.99 — ΔR −10.06 (−28.0 %) or
+  T +1.006. B round = 2.81 draft + 27.05 verify + 0.12 host; extra-token cost 5.96 ms (basalt 4.9);
+  base step 18.8 vs basalt ~16.1.
+- Watchdog finding: a REAL warm-up (perfbench 6×64 steps) makes 5/5 engine starts green; --samples 1 is
+  refused so earlier warm-ups never executed. Attempt 1 died at arm 2's first forward with barrier_timeout.
+- Since this window, ATTNROW merged (Δverify k=2 −0.729 → B ~98.3); PAIRSPLIT + QSAATTN in flight.
