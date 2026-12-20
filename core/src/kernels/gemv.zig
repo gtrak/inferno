@@ -595,6 +595,13 @@ pub const Kernels = struct {
     /// `gemv_q8_pair_f32x_rows_f16`: the same kernel over f16 block scales, the
     /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
     q8_pair_f32x_rows_f16: kernel.Function,
+    /// `gemv_q8_pair_f32x_rows_split`: the split grid of the paired rows form -
+    /// `split_rows_per_block` (eight) output rows a block on a 64-thread block,
+    /// for the shared expert's 640-row `gate`/`up` pair.
+    q8_pair_f32x_rows_split: kernel.Function,
+    /// `gemv_q8_pair_f32x_rows_split_f16`: the same kernel over f16 block
+    /// scales.
+    q8_pair_f32x_rows_split_f16: kernel.Function,
     q8_rows_tiled_f32x: kernel.Function,
     /// `gemv_q8_rows_tiled_f32x_f16`: the same kernel over f16 block scales, the
     /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
@@ -731,6 +738,8 @@ pub const Kernels = struct {
             .q8_pair_f32x_f16 = try module.function("gemv_q8_pair_f32x_f16"),
             .q8_pair_f32x_rows = try module.function("gemv_q8_pair_f32x_rows"),
             .q8_pair_f32x_rows_f16 = try module.function("gemv_q8_pair_f32x_rows_f16"),
+            .q8_pair_f32x_rows_split = try module.function("gemv_q8_pair_f32x_rows_split"),
+            .q8_pair_f32x_rows_split_f16 = try module.function("gemv_q8_pair_f32x_rows_split_f16"),
             .q8_rows_tiled_f32x = try module.function("gemv_q8_rows_tiled_f32x"),
             .q8_rows_tiled_f32x_f16 = try module.function("gemv_q8_rows_tiled_f32x_f16"),
             .q8_rows_mma = try module.function("gemv_q8_rows_mma"),
@@ -3092,6 +3101,12 @@ pub const shared_tokens_max: u32 = 9;
 /// split grid measured **6 % slower** in the engine's family table (0.156 ->
 /// 0.166 ms on rank 0 at three rows), so the bound is where the block count
 /// stops being the cost.
+///
+/// The shared expert's `gate`/`up` **pair** rows launch
+/// (`launchGemvQ8PairF32xRowsSplit`) takes the same bound: its 640-row half is
+/// 20 blocks in x per (half, row), and the splits measured 1.16x/1.20x/1.12x/
+/// 1.05x at rows 1/2/3/5 while a pair at n=2,560 measured 1.01-1.02x - the
+/// whole-block grid is already 80 blocks there.
 pub const rows_split_max_n: u32 = 640;
 
 /// Launches `gemv_q8_rows_shared_f32`: the head's f32 product over `rows`
@@ -3628,8 +3643,98 @@ pub fn launchGemvQ8PairF32xRows(
     rows: u32,
     row_stride: u32,
 ) kernel.KernelError!void {
+    try launchQ8PairRows(
+        q8Function(&kernels.q8_pair_f32x_rows, &kernels.q8_pair_f32x_rows_f16),
+        stream,
+        first_weight,
+        first_scale,
+        first_out,
+        second_weight,
+        second_scale,
+        second_out,
+        x,
+        shape,
+        rows,
+        row_stride,
+        rows_per_block,
+        block_threads,
+    );
+}
+
+/// Launches `gemv_q8_pair_f32x_rows_split`: the same product on the split grid,
+/// `split_rows_per_block` (eight) output rows a block on a 64-thread block.
+///
+/// The shared expert's `gate`/`up` pair is 640 rows a half, so the full-width
+/// grid is 20 blocks in x per (half, row) on a 36-SM card. Every output word is
+/// the full-width grid's (`row_slot_at` only picks the block), pinned by `the
+/// split paired int8 rows gemv is bit-identical to the whole-block grid`.
+/// Measured at n=640, k=2560 on 24 distinct matrices: 10.9/14.4/18.4/26.4 us
+/// (full width) against 9.4/12.0/16.3/25.3 us at rows 1/2/3/5 - 1.16x/1.20x/
+/// 1.12x/1.05x - and 1.01-1.02x at n=2560, which is what `rows_split_max_n`
+/// bounds.
+pub fn launchGemvQ8PairF32xRowsSplit(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    first_weight: *const cuda_context.DeviceBuffer,
+    first_scale: *const cuda_context.DeviceBuffer,
+    first_out: *const cuda_context.DeviceBuffer,
+    second_weight: *const cuda_context.DeviceBuffer,
+    second_scale: *const cuda_context.DeviceBuffer,
+    second_out: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    shape: Shape,
+    rows: u32,
+    row_stride: u32,
+) kernel.KernelError!void {
+    try launchQ8PairRows(
+        q8Function(&kernels.q8_pair_f32x_rows_split, &kernels.q8_pair_f32x_rows_split_f16),
+        stream,
+        first_weight,
+        first_scale,
+        first_out,
+        second_weight,
+        second_scale,
+        second_out,
+        x,
+        shape,
+        rows,
+        row_stride,
+        split_rows_per_block,
+        split_block_threads,
+    );
+}
+
+/// The launch `launchGemvQ8PairF32xRows` and its split grid end in, with the
+/// grid's row coverage and block size named: `rows_per_block`/`block_threads`
+/// for the full-width grid and `split_rows_per_block`/`split_block_threads` for
+/// the split one.
+///
+/// The two numbers are a grid change and nothing else (`row_slot_at` decides
+/// only which block an output row lands in), which is why each entry point
+/// exists for one pair of named constants and the kernel's own `kRowsPerBlock`
+/// has to be the coverage passed here.
+fn launchQ8PairRows(
+    function: *const kernel.Function,
+    stream: *const cuda_context.Stream,
+    first_weight: *const cuda_context.DeviceBuffer,
+    first_scale: *const cuda_context.DeviceBuffer,
+    first_out: *const cuda_context.DeviceBuffer,
+    second_weight: *const cuda_context.DeviceBuffer,
+    second_scale: *const cuda_context.DeviceBuffer,
+    second_out: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    shape: Shape,
+    rows: u32,
+    row_stride: u32,
+    rows_per_block_launch: u32,
+    block_threads_launch: u32,
+) kernel.KernelError!void {
     assert(rows > 0);
     assert(row_stride >= shape.n);
+    assert(function.handle != null);
+    assert(rows_per_block_launch > 0 and rows_per_block_launch % lanes_per_row == 0);
+    assert(block_threads_launch / warp_threads * (warp_threads / lanes_per_row) ==
+        rows_per_block_launch);
     checkQ8RowsBuffers(first_weight, first_scale, x, shape, rows, q8_activation_f32);
     checkQ8RowsBuffers(second_weight, second_scale, x, shape, rows, q8_activation_f32);
     assert(first_out.pointer % vector_alignment == 0);
@@ -3667,9 +3772,9 @@ pub fn launchGemvQ8PairF32xRows(
     };
     assert(parameters.len == 11);
 
-    try q8Function(&kernels.q8_pair_f32x_rows, &kernels.q8_pair_f32x_rows_f16).launch(
-        .{ gridRows(shape.n, rows_per_block), 2, rows },
-        .{ block_threads, 1, 1 },
+    try function.launch(
+        .{ gridRows(shape.n, rows_per_block_launch), 2, rows },
+        .{ block_threads_launch, 1, 1 },
         0,
         stream.handle,
         parameters[0..],
@@ -12188,6 +12293,108 @@ test "the row-batched paired int8 gemv is bit-identical to one launch a row" {
     try checkPairQ8F32xRows(&harness, .{ .n = 512, .k = 2560 }, 2);
     try checkPairQ8F32xRows(&harness, .{ .n = 512, .k = 2560 }, 5);
     try checkPairQ8F32xRows(&harness, .{ .n = 200, .k = 128 }, 3);
+}
+
+/// Byte-for-byte comparison of `gemv_q8_pair_f32x_rows_split` against the
+/// whole-block grid of the same product (`launchGemvQ8PairF32xRows`), at the
+/// shared expert's interleaved `[token][gate | up]` layout.
+fn checkPairQ8F32xRowsSplitAgrees(harness: *Harness, shape: Shape, rows: u32) !void {
+    assert(shape.n > 0 and shape.k > 0);
+    assert(rows > 0);
+
+    const allocator = std.testing.allocator;
+    var first_random = std.Random.DefaultPrng.init(0x0092_3900 + shape.n + shape.k + rows);
+    var second_random = std.Random.DefaultPrng.init(0x0092_3901 + shape.n + shape.k + rows);
+    var activation_random = std.Random.DefaultPrng.init(0x0092_3902 + shape.n + shape.k);
+    var first = try prepareQ8(allocator, shape, rows, first_random.random(), activation_random.random());
+    defer first.deinit();
+    var second = try prepareQ8(allocator, shape, rows, second_random.random(), activation_random.random());
+    defer second.deinit();
+
+    const first_weights = try upload(&harness.stream, first.blob);
+    defer first_weights.free();
+    const second_weights = try upload(&harness.stream, second.blob);
+    defer second_weights.free();
+    const first_scales = viewAfter(first_weights, first.codes_bytes);
+    const second_scales = viewAfter(second_weights, second.codes_bytes);
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(first.activation));
+    defer x.free();
+
+    // A padded `[token][gate | up]` stride, as the shared expert's
+    // `moe_shared_gate_up` row is, kept 16-byte aligned for the launch contract.
+    const row_stride: u32 = 2 * shape.n + 4;
+    const total: u64 = @as(u64, rows) * row_stride * f32_bytes;
+    const whole = try cuda_context.DeviceBuffer.allocate(allocBytes(total));
+    defer whole.free();
+    const split = try cuda_context.DeviceBuffer.allocate(allocBytes(total));
+    defer split.free();
+    const half: u64 = @as(u64, shape.n) * f32_bytes;
+
+    try launchGemvQ8PairF32xRows(
+        &harness.kernels,
+        &harness.stream,
+        &first_weights,
+        &first_scales,
+        &whole,
+        &second_weights,
+        &second_scales,
+        &subView(whole, half, total - half),
+        &x,
+        shape,
+        rows,
+        row_stride,
+    );
+    try launchGemvQ8PairF32xRowsSplit(
+        &harness.kernels,
+        &harness.stream,
+        &first_weights,
+        &first_scales,
+        &split,
+        &second_weights,
+        &second_scales,
+        &subView(split, half, total - half),
+        &x,
+        shape,
+        rows,
+        row_stride,
+    );
+    try harness.stream.synchronize();
+
+    const expected = try allocator.alloc(u8, @intCast(total));
+    defer allocator.free(expected);
+    try download(&harness.stream, &whole, expected);
+    const measured = try allocator.alloc(u8, @intCast(total));
+    defer allocator.free(measured);
+    try download(&harness.stream, &split, measured);
+
+    var differing: usize = 0;
+    for (expected, measured) |want, got| {
+        if (want != got) differing += 1;
+    }
+    std.debug.print(
+        "    q8 pair rows split {d}x{d} rows={d}: {d} of {d} bytes differ\n",
+        .{ shape.n, shape.k, rows, differing, expected.len },
+    );
+    try std.testing.expectEqual(@as(usize, 0), differing);
+}
+
+test "the split paired int8 rows gemv is bit-identical to the whole-block grid" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "gemv_q8_pair_f32x_rows_split",
+        std.mem.span(harness.kernels.q8_pair_f32x_rows_split.name),
+    );
+    // The shared expert's `gate`/`up` pair at the verify's row counts, a pair
+    // that is the widest the bound admits, and a band that does not fill the
+    // last whole-block grid's 32 rows.
+    try checkPairQ8F32xRowsSplitAgrees(&harness, .{ .n = 640, .k = 2560 }, 2);
+    try checkPairQ8F32xRowsSplitAgrees(&harness, .{ .n = 640, .k = 2560 }, 3);
+    try checkPairQ8F32xRowsSplitAgrees(&harness, .{ .n = 640, .k = 2560 }, 5);
+    try checkPairQ8F32xRowsSplitAgrees(&harness, .{ .n = 640, .k = 2560 }, 9);
+    try checkPairQ8F32xRowsSplitAgrees(&harness, .{ .n = 512, .k = 2560 }, 3);
+    try checkPairQ8F32xRowsSplitAgrees(&harness, .{ .n = 200, .k = 128 }, 3);
 }
 
 /// Byte-for-byte comparison of the f32-activation family against the BF16 one

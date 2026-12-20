@@ -12441,6 +12441,33 @@ pub const Model = struct {
                 start,
                 @as(u64, tokens) * row_stride * 4 - start,
             );
+            // A `k + 1`-row verify's pair at a small `n` takes the **split**
+            // grid: the shared expert's 640-row `gate`/`up` half is 20
+            // full-width blocks in x on a 36-SM card. Every output word is the
+            // full grid's (pinned by `the split paired int8 rows gemv is
+            // bit-identical to the whole-block grid`); one row keeps the grid
+            // the decode step has always measured, and a wide `n` keeps it
+            // because the x grid is no longer the cost
+            // (`gemv.rows_split_max_n`).
+            if (tokens > 1 and tokens <= gemv.shared_tokens_max and
+                left.rows <= gemv.rows_split_max_n)
+            {
+                try gemv.launchGemvQ8PairF32xRowsSplit(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    &left.codes,
+                    &left.scales,
+                    out,
+                    &right.codes,
+                    &right.scales,
+                    &second_out,
+                    x,
+                    .{ .n = left.rows, .k = left.cols },
+                    tokens,
+                    row_stride,
+                );
+                return;
+            }
             try gemv.launchGemvQ8PairF32xRows(
                 &self.gemv_kernels,
                 &self.ple.stream,
