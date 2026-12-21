@@ -11432,7 +11432,7 @@ test "the rows route resolver's union table is the host plan's at rows 2, 3, 5 a
         for (0..tokens) |row| {
             for (0..fixture.top_k) |slot| {
                 ids[row * fixture.top_k + slot] =
-                    residents[(row * 5 + slot * 2) % residents.len];
+                    residents[(row * 2 + slot * 2) % residents.len];
             }
         }
         const plan = routeRowsHostPlan(&fixture, 0, ids, tokens, false);
