@@ -2261,3 +2261,21 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   position (its k=1 round 0 shifts the boundaries); 99.18 / 99.34 unaffected. REFUTED.md row added
   (conflict resolved with the DRAFTLOOP row; the gdn fixed row updated with VERIFYFIXED's spill fix).
 - **W17-SERVED4 (slot-16) is running the served confirmation on trunk a4aed17** — the verdict on B ≥ 100.
+
+## 06:35 (12-21) — W17-SERVED4 merged (0669f7a): **B CROSSES 100 — adaptive 100.35 / auto 100.21 t/s** on trunk a4aed17
+
+| arm | A | B | structured |
+| off | 52.94 | 53.10 | 50.62 |
+| mtp k=2 fixed | 77.51 | 98.48 | 66.82 |
+| **adaptive** | **85.86** | **100.35** | 66.60 |
+| **auto** | 85.56 | **100.21** | **75.33** |
+| off bracket | 52.90 | 53.05 | 50.50 |
+
+- **B adaptive R 28.65 ms (need ≤ 28.75 → +0.10 ms / +0.35 t/s headroom); auto R 28.69 (+0.06 ms).**
+  Off-normalised to either control's ratio vs W17-SERVED3: adaptive 100.31/100.27, auto 100.17/100.13.
+- Vs W17-SERVED3: rows-forward +0.57…+1.20 t/s (+0.76…+1.25 %), fixed k=2 prompt A −0.16; controls green
+  (opening off +0.25/+0.04/+0.06 %, bracket ≤0.24 %). Lanes transferred: draft/rd mean −0.046, verify/rd
+  mean −0.288 on 8/9 rows (sole outlier fixed k=2 A +0.13). Depth histograms/positions identical.
+- Progression: 95.89 (W16-SERVED2, 12-20 13:00) → 99.18 (W17-SERVED3, 03:35) → **100.35** (06:25).
+  vs basalt: their prose 101.8–102.7 — we are ~1.5–2.3 t/s behind their prose; their structured 161–184.5
+  vs our auto 75.33; our raw 53.10 vs their 58.7–59.6.
