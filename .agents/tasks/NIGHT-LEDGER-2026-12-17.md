@@ -2429,3 +2429,21 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   lib 215; gpu-support 157/162 (sole failure pre-existing model.glue).
 - Recommendation: flip `INFERNO_HYPER_HC8` default off→`down` (one-line `switchMode` fallback).
   **W19-HC8FLIP dispatched** for the flip + gates + served window.
+
+## 23:35 (12-21) — W19-HC8FLIP reported (lane/w19-hc8flip, NOT merged): flip measured — raw +2.2 % but MTP-served A −23 %, B flat; trunk build repairs cherry-picked (b17bee5)
+
+- Flip commit `6b11828` (default off→down), gates all green (default digest `101c439098961068`; hc8=off
+  reproduces `dc85c99fe0092e4d`; ids diverge at token 24; identity k=3 PASS; decode burst **−0.403
+  ms/token (−2.21 %)**; verify walls k=1 −0.556, k=2 −0.293, **k=4 +1.073 (real)**).
+- **Served on the flipped default**: off **56.31/56.29/53.51** (+2.2 %); fixed k2 62.31/102.49/64.60;
+  adaptive 68.28/104.64/64.54; auto 68.34/104.74/77.25. Control (hc8 off): 55.09/55.02/52.37;
+  82.21/102.98/69.47; 88.75/104.83/68.93; 88.82/104.85/77.64.
+- **Trade**: raw/off +2.2 %; B prose flat; **A (conv) −23 % (88.75→68.28 adaptive, accept .867→.667,
+  depth k1=30/k2=30→k1=78/k2=6)**; structured adaptive −6 %, auto flat (77.64→77.25). Cause: hc8-down
+  perturbs the target residual stream while the MTP draft module stays bf16 (hc8 deliberately excludes
+  the `.mtp` mixers) → acceptance falls. Also k=4 verify +1.07 ms is real.
+- **Decision: flip NOT merged as default** (trunk keeps hc8 off). Trunk repairs `37a685a` (build broke
+  after A2WARM+OPTSET merge: FOREIGN_VARIABLES 71 vs 72; `zig build abi` segfault at 118 KB text)
+  cherry-picked → `b17bee5`. **W20-HC8FIX dispatched**: test hc8-down on the draft MTP hyper tensors
+  (draft arithmetic is verified → no KLD question) and the k=4 rows-5 penalty; flip only if A/structured
+  recover.
