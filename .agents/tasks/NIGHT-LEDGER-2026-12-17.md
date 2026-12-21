@@ -2228,3 +2228,21 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   (22.75/26.19/35.65), burst flat. Merged; **B 99.18 → 99.34 (R 28.94)** — still 0.19 ms short of 28.75.
   Realistic draft remainder <0.15 ms/round. W17-VERIFYFIXED (fixed pool) + W17-FIRSTDRAFT (first-round
   p2) in flight. REFUTED.md row added.
+
+## 06:00 (12-21) — W17-VERIFYFIXED merged (262e282): gdn rows 660 B/thread ptxas spills fixed — Δverify k=2 −0.284 ms; B crosses 100 in projection (~100.16)
+
+- Root cause of W16-VERIFYFORM's "gdn_decode_reg_state_rows fixed +0.243 ms": **ptxas spills**, not the
+  state load/write or first `__syncthreads`. At 651504a: 254 regs, 664 B stack, **660 B spill stores +
+  660 B spill loads per thread** (85 STL + 85 LDL) — the final store repeated the load loop's flat index
+  `state[state_base + (long)dim*v_head + column]`, so ptxas CSE'd the 128 64-bit per-dim addresses and
+  hoisted them into local memory (~8.1 MB local traffic per launch). The 1-row kernel (187 regs, 0
+  spills) was untouched.
+- Fix (`d69621d`): final state store walks `float *state_dst = state + state_base + column` advanced by
+  `v_head` per dim (same addresses, order, words) → **168 regs, 0 B stack, 0 spills**; test harness
+  staging 16→32 MiB + row loops tokens {2,3,5,9}.
+- **Δverify (paired, medians of 4 ranks): k=1 −0.286, k=2 −0.284 (3× STEPS=96 pairs both orders), k=4
+  −0.483 ms.** Gates: digest dc85c99fe0092e4d ×2, 65-id chain identical, burst +0.0075 ms/tok noise,
+  test-cpu 0, host lib 215. Merged; test-cpu 0, release build green.
+- **Projected served: B adaptive 99.18 → 100.16 (R 28.99 → 28.705), auto B 99.34 → 100.33**, fixed k=2
+  98.24, A 85.71, structured auto 75.53. Margin thin (+0.16 t/s) — needs a served confirmation window.
+  Remaining fixed items for margin: `moe_route_resolve` +0.180, `gemv_q8_rows_shared_f16` +0.129.
