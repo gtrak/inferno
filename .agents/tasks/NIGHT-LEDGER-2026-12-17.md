@@ -2193,3 +2193,22 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   burst +0.014 ms/token (noise), 59 kernel tests pass, test-cpu 0, host lib 215. Merged; test-cpu 0,
   release build green. **B ~98.4 (PLESHARED + HYPERDOWN), A ~83.6, structured auto ~72.8** — B still
   needs ~−0.35 ms/round for 100. REFUTED.md updated with the W17 rows.
+
+## 03:35 (12-21) — W17-SERVED3 (merged c78a78d): MEASURED served on trunk aa031cb — adaptive A 84.80 / B 99.18 / struct 65.95, auto B 99.34 / struct 74.76
+
+| arm | A | B | structured |
+| off | 52.81 | 53.08 | 50.59 |
+| mtp k=2 fixed | 77.67 | 97.28 | 66.11 |
+| **adaptive** | **84.80** | **99.18** | 65.95 |
+| **auto** | 84.82 | **99.34** | **74.76** |
+| off bracket | 53.04 | 52.99 | 50.56 |
+
+- **B is 0.19–0.24 ms/round from 100:** adaptive R 28.99 (need ≤ 28.75, −0.8 %; or T ≥ 2.899,
+  +0.024); auto R 28.94 (−0.19 ms / +0.019 T). A needs −4.12 ms (−15.2 %); structured auto −8.72 ms
+  (−25.2 %). No arm reaches 100 yet.
+- Δ vs W16-SERVED2: rows-forward arms +1.79–3.71 t/s (adaptive ΔR −0.73/−0.99/−0.87), off flat.
+  Matches the additive per-depth Δverify (84.75/99.34/74.96 within ±0.2 t/s); the ledger's 98.4
+  projection was 0.8 % low because the chain anchored ATTNROW on its older control.
+- First attempt green (real perfbench --samples 6 warm-up, no barrier_timeout); 1 passed 0 failed, 744 s.
+- **The remaining gap is the draft loop (W17-DRAFTLOOP in flight): 1.50 ms/draft step vs 1.13 ms
+  kernel → ~0.3 ms/step exposed × 1.875 = ~0.55 ms/round.**
