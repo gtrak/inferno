@@ -2165,3 +2165,15 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
 - **B: 97.3 → ~98.3–98.4 projected** (A 82.58→83.50, struct auto 71.99→72.70); B needs R ≤ 28.75,
   still ~−0.4–0.5 ms/round (this lane supplies ~40 %). ATTNFOLD + HYPERDOWN walls pre-read nil;
   their lanes still parsing/pushing.
+
+## 02:00 (12-21) — W17-ATTNFOLD: fold is bit-identical, −48 launches, **wall-neutral** (+0.04 ms at k=2) — code NOT merged, note only (d8ed47c)
+
+- The `.attn` residual injection fold (tail in the rows out_proj GEMV) removed all 48 `model_inject{,_bf16}`
+  launches (family pair launches 1393→1345, `hyper_write` 0.170→0.000 ms) but device total flat
+  (32.350→32.360); Δverify final: k=1 +0.048, k=2 +0.042, k=4 +0.148 ms → **rejected** (a small
+  regression, not a lever). First build regressed +0.336/+0.212/+0.199 because the tail made ptxas
+  drop `gemv_q8_rows_shared{,_f16}` 61→48 regs and spill; `__launch_bounds__(..., 4)` restored 60 regs.
+- Side finding: trunk `test-gpu-support` shard had a pre-existing `model.glue` decode test failure
+  (pinned to the f32 scale layout; passes 152/152 on the lane). Not merged (code rejected).
+- W17-HYPERDOWN (`3695693` grouped down rows as single-tile entries) still running `session_final.sh`
+  on the lock; pre-read walls were nil (k=2 +0.04).
