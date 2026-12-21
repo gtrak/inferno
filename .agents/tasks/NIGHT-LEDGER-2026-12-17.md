@@ -2147,3 +2147,21 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   excess), `.attn` residual injection (+0.172, +48 launches, fold work priced in W16-VERIFYFORM §7),
   `gdn_decode_reg_state_rows` fixed 0.243, `moe_route_resolve` fixed 0.180, ple rows 0.29, shared
   0.31. Dispatched: **W17-ATTNFOLD** (slot-15), **W17-HYPERDOWN** (slot-16), **W17-PLESHARED** (slot-18).
+
+## 00:55 (12-21) — W17-PLESHARED merged (6837c42, fast-forward): ple block once over the verify rows — Δverify k=2 −0.348 ms, B → ~98.3–98.4
+
+- Mechanism: `runPle`'s `row_capture` walked the verify's rows one at a time; `ple_project_bf16`
+  untiled (`blockIdx.y` = row) re-read the 65.5 MB bf16 projection weights per row. Landed
+  `ple_conv_shadows` (one launch writes the conv ring after each row but the last), batched block
+  call once over all rows with per-row `RowShadow` (per-row `copy_d_to_d` loop gone), tiled
+  projection body from rows ≥ 2 (was 4).
+- Attribution (rank 0, bracketed): ple family rows 2 0.40→0.22, rows 3 0.61→0.22, rows 5 1.01→0.36;
+  launches in block 14→8 / 21→8 / 35→8. Rank 0 stage 8.02→7.86 (r2), 9.34→8.96 (r3), 12.66→12.01 (r5).
+- **Δverify (10 interleaved runs, median of 4 ranks): k=1 −0.259, k=2 −0.348 (mean −0.303; session-3
+  pairs mean −0.400), k=4 −0.455 ms.** Gates: digest dc85c99fe0092e4d ×2, 65-id chains ×28 identical,
+  mtp_verify identity k=3 PASS, paired decode burst +0.04–0.09 % (flat), kernel bit-identity tests
+  PASS, test-cpu 0, host lib 215 passed. One pre-existing `model.glue` gemv failure also fails on
+  clean trunk c8c27c3.
+- **B: 97.3 → ~98.3–98.4 projected** (A 82.58→83.50, struct auto 71.99→72.70); B needs R ≤ 28.75,
+  still ~−0.4–0.5 ms/round (this lane supplies ~40 %). ATTNFOLD + HYPERDOWN walls pre-read nil;
+  their lanes still parsing/pushing.
