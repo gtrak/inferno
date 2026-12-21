@@ -3150,9 +3150,6 @@ moe_route_resolve(const uint32_t *__restrict__ indices,
     const bool active = i < pair_count;
     __shared__ uint32_t s_expert[route_pairs_max];
     __shared__ uint32_t s_slot[route_pairs_max];
-    __shared__ uint32_t s_rank[route_pairs_max];
-    __shared__ uint32_t s_start[route_pairs_max];
-    __shared__ uint32_t s_count[route_pairs_max];
     __shared__ uint8_t s_leader[route_pairs_max];
     if (active) {
         const uint32_t id = indices[i];
@@ -3168,47 +3165,42 @@ moe_route_resolve(const uint32_t *__restrict__ indices,
 
     // The pair's rank in (expert, token, slot) order - `planRoutedPairs`'
     // expert-major counting sort, computed by comparison: at most 144 pairs, so
-    // every active thread scans the shared keys once.
+    // every active thread scans the shared keys once. The pairs arrive
+    // row-major (`i = token * top_k + slot`), so within one expert the
+    // `(token, slot)` order is the index order: `j < i` replaces the per-j
+    // division by `top_k` the loop used to run (the fixed cost that made this
+    // kernel 6 us at rows 2 against 0.8 at a decode token). The smallest index
+    // of an expert has the smallest rank, so `first` is its group's leader;
+    // its own rank and its same-expert count are the group's `start` and `m`.
+    uint32_t rank_i = 0;
+    uint32_t group_rows = 0;
+    bool first = true;
     if (active) {
         const uint32_t id = s_expert[i];
-        const int token_i = i / top_k;
-        const int slot_i = i % top_k;
         int rank = 0;
-        for (int j = 0; j < pair_count; ++j) {
-            const uint32_t other = s_expert[j];
-            const int token_j = j / top_k;
-            const int slot_j = j % top_k;
-            const bool before =
-                other < id ||
-                (other == id &&
-                 (token_j < token_i ||
-                  (token_j == token_i && slot_j < slot_i)));
-            rank += before ? 1 : 0;
-        }
-        s_rank[i] = static_cast<uint32_t>(rank);
-    }
-    __syncthreads();
-
-    if (active) {
-        const uint32_t id = s_expert[i];
-        uint32_t start = s_rank[i];
         uint32_t count = 0;
         for (int j = 0; j < pair_count; ++j) {
-            if (s_expert[j] != id) {
-                continue;
+            const uint32_t other = s_expert[j];
+            if (other == id) {
+                count += 1;
+                if (j < i) {
+                    first = false;
+                }
             }
-            start = s_rank[j] < start ? s_rank[j] : start;
-            count += 1;
+            if (other < id || (other == id && j < i)) {
+                rank += 1;
+            }
         }
-        s_start[i] = start;
-        s_count[i] = count;
-        s_leader[i] = s_rank[i] == start ? 1u : 0u;
+        rank_i = static_cast<uint32_t>(rank);
+        group_rows = count;
+        s_leader[i] = first ? 1u : 0u;
         const uint32_t token_i = static_cast<uint32_t>(i / top_k);
         const uint32_t slot_i = static_cast<uint32_t>(i % top_k);
         const uint32_t combine_row = expert_layout != 0 ? id : slot_i;
-        route_table[s_rank[i]] = token_i;
-        route_table[pair_count + s_rank[i]] =
+        route_table[rank_i] = token_i;
+        const uint32_t destination =
             combine_row * static_cast<uint32_t>(tokens) + token_i;
+        route_table[pair_count + rank_i] = destination;
         if (s_slot[i] == route_no_slot) {
             // A miss's destination row stays finite: a no-readback step (A2)
             // launches the products before the host sees `status[0]`, and the
@@ -3216,10 +3208,7 @@ moe_route_resolve(const uint32_t *__restrict__ indices,
             // pair's row; the retry recomputes it eagerly. Each pair's row is
             // its own, so no two threads write the same destination.
             float *const row =
-                expert_out +
-                static_cast<int64_t>(
-                    route_table[pair_count + s_rank[i]]) *
-                    hidden;
+                expert_out + static_cast<int64_t>(destination) * hidden;
             for (int c = 0; c < hidden; ++c) {
                 row[c] = 0.0f;
             }
@@ -3231,8 +3220,8 @@ moe_route_resolve(const uint32_t *__restrict__ indices,
         return;
     }
     const uint32_t id = s_expert[i];
-    const int gstart = static_cast<int>(s_start[i]);
-    const int group_rows = static_cast<int>(s_count[i]);
+    const int gstart = static_cast<int>(rank_i);
+    const int rows_in_group = static_cast<int>(group_rows);
     uint32_t group = 0;
     uint32_t distinct = 0;
     for (int j = 0; j < pair_count; ++j) {
@@ -3282,7 +3271,7 @@ moe_route_resolve(const uint32_t *__restrict__ indices,
     pair_rows.gate_scale_2 = gate_up_scale;
     pair_rows.up_scale_2 = gate_up_scale;
     pair_rows.act_first = gstart;
-    pair_rows.m = group_rows;
+    pair_rows.m = rows_in_group;
     row_pairs[group] = pair_rows;
     RouteGroupRows down_rows{};
     down_rows.w_packed = reinterpret_cast<const uint8_t *>(base + ext[8]);
@@ -3291,7 +3280,7 @@ moe_route_resolve(const uint32_t *__restrict__ indices,
         route_table + pair_count + gstart);
     down_rows.scale_2 = down_scale;
     down_rows.x_first = gstart;
-    down_rows.m = group_rows;
+    down_rows.m = rows_in_group;
     down_rows.pad = 0;
     row_groups[group] = down_rows;
 }

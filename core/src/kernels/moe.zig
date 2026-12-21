@@ -11411,6 +11411,81 @@ test "the rows route resolver addresses the down rows the layout names" {
     );
 }
 
+test "the rows route resolver's union table is the host plan's at rows 2, 3, 5 and 9" {
+    var harness = try Harness.open();
+    defer harness.close();
+    const residents = route_rows_residents;
+    var fixture = try RouteFixture.initWith(&harness.stream, &residents, 4);
+    defer fixture.deinit();
+
+    // The row-count sweep covers both single-warp resolves (rows 2 and 3: 20
+    // and 30 pairs) and the multi-warp ones (rows 5 and 9: 50 and 90 pairs),
+    // where a rank/leader table written by one warp is read by another. Each
+    // row's ten experts are distinct (a real router's top-k), the rows overlap
+    // so experts span several tokens, and the row offsets are not ascending.
+    const row_counts = [_]u32{ 2, 3, 5, 9 };
+    const allocator = std.testing.allocator;
+    for (row_counts) |tokens| {
+        const pair_count: usize = @as(usize, tokens) * fixture.top_k;
+        const ids = try allocator.alloc(u32, pair_count);
+        defer allocator.free(ids);
+        for (0..tokens) |row| {
+            for (0..fixture.top_k) |slot| {
+                ids[row * fixture.top_k + slot] =
+                    residents[(row * 5 + slot * 2) % residents.len];
+            }
+        }
+        const plan = routeRowsHostPlan(&fixture, 0, ids, tokens, false);
+        try std.testing.expect(plan.distinct_len >= fixture.top_k);
+        try std.testing.expect(plan.distinct_len < pair_count);
+
+        var status: [2 + route_fixture_pairs]u32 = undefined;
+        try fixture.resolveRows(&harness, 0, ids, tokens, false, status[0..]);
+        try std.testing.expectEqual(@as(u32, 0), status[0]);
+        try std.testing.expectEqual(@as(u32, @intCast(plan.distinct_len)), status[1]);
+        for (plan.distinct[0..plan.distinct_len], 0..) |expert, index| {
+            try std.testing.expectEqual(fixture.dir_host[expert], status[2 + index]);
+        }
+
+        var table: [2 * route_fixture_pairs]u32 = undefined;
+        try download(
+            &harness.stream,
+            std.mem.sliceAsBytes(table[0 .. 2 * pair_count]),
+            &fixture.route_table,
+        );
+        for (0..pair_count) |index| {
+            try std.testing.expectEqual(plan.sources[index], table[index]);
+            try std.testing.expectEqual(
+                plan.destinations[index],
+                table[pair_count + index],
+            );
+        }
+
+        var actual_pairs: [route_fixture_pairs]gemv.F32GroupPairRows = undefined;
+        var actual_groups: [route_fixture_pairs]gemv.F32GroupRows = undefined;
+        try download(
+            &harness.stream,
+            std.mem.sliceAsBytes(actual_pairs[0..plan.distinct_len]),
+            &fixture.pairs,
+        );
+        try download(
+            &harness.stream,
+            std.mem.sliceAsBytes(actual_groups[0..plan.distinct_len]),
+            &fixture.groups,
+        );
+        try std.testing.expectEqualSlices(
+            u8,
+            std.mem.sliceAsBytes(plan.pairs[0..plan.distinct_len]),
+            std.mem.sliceAsBytes(actual_pairs[0..plan.distinct_len]),
+        );
+        try std.testing.expectEqualSlices(
+            u8,
+            std.mem.sliceAsBytes(plan.groups[0..plan.distinct_len]),
+            std.mem.sliceAsBytes(actual_groups[0..plan.distinct_len]),
+        );
+    }
+}
+
 test "the rows route resolver's miss is a flag and an inert record" {
     var harness = try Harness.open();
     defer harness.close();
