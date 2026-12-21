@@ -2518,6 +2518,26 @@ var head_band_row_pairs: [placement.rank_count][mtp_k_max + 1]HeadBandPair =
 var route_spec_rank_miss: [placement.rank_count]u8 =
     [_]u8{0} ** placement.rank_count;
 
+/// The A2 no-sync device route switch (W13-A2, `INFERNO_ROUTE_SPECULATIVE`).
+///
+/// Shipped default **ON** since W19-A2WARM (warm-only, the operator's
+/// decision): absent is ON, and `0`, `off` or `false` selects the A1/eager
+/// per-layer status readback path — the convention `INFERNO_Q8_SCALES_F16`
+/// uses. The switch is read in two places, `allocateHostScratch` below and
+/// `loaded.openSequence`'s snapshot reservation, and both read it through this
+/// function so the snapshot and the armed step cannot disagree.
+pub const route_speculative_variable = "INFERNO_ROUTE_SPECULATIVE";
+
+pub fn routeSpeculativeEnabled() bool {
+    assert(route_speculative_variable.len > 0);
+
+    const value = std.posix.getenv(route_speculative_variable) orelse
+        return true;
+    return !(std.mem.eql(u8, value, "0") or
+        std.mem.eql(u8, value, "off") or
+        std.mem.eql(u8, value, "false"));
+}
+
 /// A layer split's stage boundary: the one place a rank talks to its
 /// neighbours.
 ///
@@ -2905,9 +2925,19 @@ pub const Model = struct {
     /// back, so the retry overwrites them.
     route_points: ?*snapshot_module.RowPoints = null,
     /// `INFERNO_ROUTE_SPECULATIVE`, read once at scratch allocation like the
-    /// route instruments. Off by default: the A2 step is the arm, A1 (one
-    /// sync per layer) is the shipped path.
+    /// route instruments. Default ON since W19-A2WARM (warm-only): the A2
+    /// no-sync step is the shipped path and A1 (one sync per layer) is behind
+    /// `INFERNO_ROUTE_SPECULATIVE=0`.
     route_speculative_enabled: bool = false,
+    /// Whether the snapshot capture's device span is timed and printed
+    /// (`INFERNO_ROUTE_SNAPSHOT_AUDIT=1`, W19-A2WARM): two event marks around
+    /// `captureRouteState`'s copies, read after the step's walk drain.
+    route_snapshot_audit: bool = false,
+    /// The audit's two event marks on the compute stream; created with the
+    /// host scratch only when the audit is asked for.
+    route_snapshot_marks: [2]?cuda_context.Event = .{ null, null },
+    /// True while the marks hold a capture this forward has not reported yet.
+    route_snapshot_pending: bool = false,
     /// This walk runs the no-sync device route path: set at the top of
     /// `forward` when the step is armed, read by `moeRoutedDevice`, and false
     /// for the retry so it runs the eager path.
@@ -3531,6 +3561,10 @@ pub const Model = struct {
             if (slot.*) |event| event.destroy();
             slot.* = null;
         }
+        for (&self.route_snapshot_marks) |*slot| {
+            if (slot.*) |event| event.destroy();
+            slot.* = null;
+        }
         if (self.attention_feed) |event| event.destroy();
         self.attention_feed = null;
         if (self.attention_return) |event| event.destroy();
@@ -4048,12 +4082,18 @@ pub const Model = struct {
         const route_dump = std.posix.getenv("INFERNO_ROUTE_DUMP");
         self.route_dump.enabled = route_dump != null and
             !std.mem.eql(u8, route_dump.?, "0");
+        // The snapshot capture's own device span (`INFERNO_ROUTE_SNAPSHOT_AUDIT`,
+        // off by default): the two event marks around `captureRouteState`'s
+        // copies, printed once per armed forward. It exists to price the
+        // capture W19-A2WARM measured, not to run on a shipped path.
+        const snapshot_audit = std.posix.getenv("INFERNO_ROUTE_SNAPSHOT_AUDIT");
+        self.route_snapshot_audit = snapshot_audit != null and
+            !std.mem.eql(u8, snapshot_audit.?, "0");
         // The no-sync device route step (W13-DS A2, `INFERNO_ROUTE_SPECULATIVE`):
-        // off by default, and its snapshot is reserved by the loaded sequence
-        // open (`loaded.openSequence`) before the tier sizes its pool.
-        const route_spec = std.posix.getenv("INFERNO_ROUTE_SPECULATIVE");
-        self.route_speculative_enabled = route_spec != null and
-            !std.mem.eql(u8, route_spec.?, "0");
+        // default ON since W19-A2WARM (warm-only), and its snapshot is reserved
+        // by the loaded sequence open (`loaded.openSequence`) before the tier
+        // sizes its pool.
+        self.route_speculative_enabled = routeSpeculativeEnabled();
         self.route_pairs = try self.allocator.alloc(
             u32,
             2 * tokens * self.config.num_experts_per_tok,
@@ -4115,6 +4155,18 @@ pub const Model = struct {
         for (&self.route_marks) |*slot| {
             assert(slot.* == null);
             slot.* = try cuda_context.Event.create();
+        }
+        if (self.route_snapshot_audit) {
+            assert(self.route_snapshot_marks[0] == null and
+                self.route_snapshot_marks[1] == null);
+            self.route_snapshot_marks[0] = try cuda_context.Event.create();
+            errdefer {
+                for (&self.route_snapshot_marks) |*slot| {
+                    if (slot.*) |event| event.destroy();
+                    slot.* = null;
+                }
+            }
+            self.route_snapshot_marks[1] = try cuda_context.Event.create();
         }
         assert(self.attention_feed == null and self.attention_return == null);
         self.attention_feed = try cuda_context.Event.create();
@@ -4257,6 +4309,7 @@ pub const Model = struct {
         }
         assert(done == tokens);
         assert(last_width >= 1 and last_width == tokens - (done - last_width));
+        if (self.route_snapshot_audit) try self.reportRouteSnapshotAudit(tokens);
         // A single-rank deployment reaches its head directly: a speculative
         // miss voids the token here, before any head work, and the rerun's
         // output is what the head reads. A layer split reconciles the four
@@ -5146,6 +5199,11 @@ pub const Model = struct {
             return error.RouteSnapshotMissing;
         assert(points.rows >= 1 and points.slot_count > 0);
         const stream = &self.ple.stream;
+        if (self.route_snapshot_audit) {
+            const start = self.route_snapshot_marks[0] orelse
+                return error.SnapshotAuditEventMissing;
+            try start.record(stream);
+        }
         for (points.slots[0..points.slot_count]) |slot| {
             const cache = self.state.layers[slot.index].gdn orelse {
                 assert(false);
@@ -5168,6 +5226,31 @@ pub const Model = struct {
         } else {
             assert(!self.ple_open);
         }
+        if (self.route_snapshot_audit) {
+            const end = self.route_snapshot_marks[1] orelse
+                return error.SnapshotAuditEventMissing;
+            try end.record(stream);
+            self.route_snapshot_pending = true;
+        }
+    }
+
+    /// Reads and prints the device span between the audit's two marks around
+    /// this forward's capture copies (`INFERNO_ROUTE_SNAPSHOT_AUDIT=1`). The
+    /// step's `finishFiniteness` drain already waited the stream out, so the
+    /// events are complete by the time `forward` reaches here.
+    fn reportRouteSnapshotAudit(self: *Model, tokens: u32) !void {
+        assert(self.route_snapshot_audit);
+        if (!self.route_snapshot_pending) return;
+        const start = self.route_snapshot_marks[0] orelse
+            return error.SnapshotAuditEventMissing;
+        const end = self.route_snapshot_marks[1] orelse
+            return error.SnapshotAuditEventMissing;
+        const ns = try cuda_context.Event.elapsed_nanoseconds(&start, &end);
+        self.route_snapshot_pending = false;
+        std.debug.print(
+            "route snapshot audit rank={d} tokens={d} capture_ns={d}\n",
+            .{ self.rank, tokens, ns },
+        );
     }
 
     /// Restores the pre-token state the speculative attempt advanced and

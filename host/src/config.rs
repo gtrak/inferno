@@ -283,7 +283,7 @@ include!(concat!(env!("OUT_DIR"), "/core_variables.rs"));
 /// The generated half above cannot take a name away from this one, so the
 /// hand-maintained list shrinks only when a name's reader stops being spelled
 /// as a bare `getenv` call in `core/src`.
-const FOREIGN_VARIABLES: [(&str, &str); 70] = [
+const FOREIGN_VARIABLES: [(&str, &str); 71] = [
     (
         "layer_gaps",
         "core/src/hw/kernel_family.zig: the W13-GAP inter-launch gap census (default off)",
@@ -474,6 +474,12 @@ const FOREIGN_VARIABLES: [(&str, &str); 70] = [
     ),
     ("quality_trace", "host/tests/real_quality.rs input"),
     ("route_audit", "core/model/exec.zig"),
+    (
+        "route_speculative",
+        "core/model/{exec,loaded}.zig: the no-sync device route (W13-A2; default \
+         ON warm-only since W19-A2WARM, absent = ON and `0`/`off`/`false` = the \
+         A1 per-layer status readback path)",
+    ),
     ("route_stats", "core/model/{exec,loaded}.zig"),
     (
         "shard_load",
