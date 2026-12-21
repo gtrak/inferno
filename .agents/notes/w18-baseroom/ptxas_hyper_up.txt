@@ -1,0 +1,13 @@
+ptxas info    : Compiling entry function 'ew_hyper_up_bf16_rows_streams4' for 'sm_120a'
+    8 bytes stack frame, 12 bytes spill stores, 16 bytes spill loads
+ptxas info    : Used 64 registers, used 0 barriers, 8 bytes cumulative stack size
+ptxas info    : Compiling entry function 'ew_hyper_up_bf16_rows' for 'sm_120a'
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 0 barriers
+--
+ptxas info    : Compiling entry function 'ew_hyper_up_bf16_streams4' for 'sm_120a'
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 0 barriers
+ptxas info    : Compiling entry function 'ew_hyper_up_bf16' for 'sm_120a'
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 80 registers, used 0 barriers

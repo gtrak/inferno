@@ -1,0 +1,13 @@
+gpu-lock: acquired whole box (2026-12-21T12:16:13+00:00, busiest card 2 MiB)
+== gemv_q8_rows_shared_f16: old (no prefetch) vs new (prefetch) ==
+shape  rows   blocks  old plain  new plain    old brk    new brk    ratio
+qkv      2      320      66.27      66.71      68.45      68.83   0.993x  diff=0
+qkv      3      320      69.27      71.33      71.42      73.32   0.971x  diff=0
+qkv      5      320      75.69      80.88      77.92      83.04   0.936x  diff=0
+out      2       80      44.61      40.76      46.67      42.86   1.094x  diff=0
+out      3       80      43.88      41.45      45.96      43.49   1.058x  diff=0
+out      5       80      56.22      51.58      58.35      53.68   1.090x  diff=0
+z        2      192      40.76      40.96      42.85      43.29   0.995x  diff=0
+z        3      192      43.30      45.06      45.38      46.92   0.961x  diff=0
+z        5      192      50.38      53.28      52.54      55.39   0.946x  diff=0
+gpu-lock: released (status 0)
