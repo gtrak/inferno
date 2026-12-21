@@ -2177,3 +2177,19 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   (pinned to the f32 scale layout; passes 152/152 on the lane). Not merged (code rejected).
 - W17-HYPERDOWN (`3695693` grouped down rows as single-tile entries) still running `session_final.sh`
   on the lock; pre-read walls were nil (k=2 +0.04).
+
+## 02:50 (12-21) — W17-HYPERDOWN merged (d0eba82): hyper down rows grouped 3-rows-a-warp — Δverify k=2 −0.072 (family −0.253), k=4 −0.410; B → ~98.4
+
+- Attribution: down rows growth is activation-row re-read traffic (row-0 diagnostic flat ~17 µs; shipped
+  18.21→21.16→25.24 µs at rows 2/3/5). Landed `ew_hyper_down_rows_grouped<kRows>` (3 weight rows a warp,
+  warp sums parked in shared, rolled lane-0 store) as single-tile entries `ew_hyper_down_bf16_rows3/rows5`
+  (216/226 regs, 0 spill, 12,288 B smem, 3 blocks/SM; one-token kernel untouched 79 regs).
+- v1 (`fafabf4`+`72871d1`) multi-branch entry (210 regs, 9 inlined epilogues) regressed k=2 +0.163 /
+  k=4 +0.474 (entry cost 2.8–3.5 µs/launch + cold code) → replaced by v2 `3695693`.
+- **Δverify: k=1 −0.007, k=2 median −0.072 (−0.073 3-pair), k=4 −0.410/−0.318.** Family k=2 down
+  2.367→2.114 (−0.253), k=4 −0.335. k=2 wall moves only −0.072 while the family moves −0.253 — exposed
+  host/gap absorbs part at 3 rows (open question).
+- Gates: digest dc85c99fe0092e4d ×2, 65-id chain ×6 logs identical, mtp_verify identity k=3 PASS, decode
+  burst +0.014 ms/token (noise), 59 kernel tests pass, test-cpu 0, host lib 215. Merged; test-cpu 0,
+  release build green. **B ~98.4 (PLESHARED + HYPERDOWN), A ~83.6, structured auto ~72.8** — B still
+  needs ~−0.35 ms/round for 100. REFUTED.md updated with the W17 rows.

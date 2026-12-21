@@ -35,7 +35,7 @@ Notation: Δverify = ctl→arm on `mtp_verify`; ΔR = ms/round on the served pro
 | A2 extended to rows (W14-A2ROWS) | — | parity (Δverify k=1 −0.224, k=2 +0.001, k=4 +0.145); miss gate 46.56 cold fetches/token | same as A2 | default OFF | `w14-a2rows-2026-12-20.md` |
 | GDN rows shadow / last-row restore (W15-GDNROW) | shadow 0.07 ms/row | prediction refuted: ~0.27 ms/row is **serial recurrence** (3 barriers + gate norm/row); landed only the last-row restore-capture cut (−0.244/−0.434/+0.017) | the recurrence is the floor, not the capture | landed (partial) | `w15-gdnrow-2026-12-20.md` |
 | shared band for the rows form; rows-a-lane on small n (W16-ATTNROW) | — | worse at every row count; 10 blocks | refuted arms kept as negative evidence | closed | `w16-attnrow-2026-12-20.md` |
-| hyper `down` rows pre-read (W17-HYPERDOWN) | 0.407 ms | pre-read walls nil (k=2 +0.04); see its note | in flight / see note | — | `w17-hyperdown-2026-12-20.md` |
+| hyper `down` rows (W17-HYPERDOWN) | 0.407 ms | family k=2 −0.253 (24.4→21.8 µs/launch), k=4 −0.335; **wall k=2 only −0.072**, k=4 −0.410/−0.318 | row growth is **activation-row re-read** (row-0 diagnostic flat ~17 µs); grouped 3-rows-a-warp fixes the kernel, but at k=2 exposed host/gap absorbs part of it (unresolved). v1 multi-branch entry (210 regs, 9 inlined epilogues) regressed +0.163/+0.474 (2.8–3.5 µs/launch entry cost + cold code) → v2 single-tile entries rows3/rows5 | merged (small win); stops at rule 44 (~0.2 ms addressable) | `w17-hyperdown-2026-12-20.md` |
 
 ## Raw decode / launches / graph
 
