@@ -1,6 +1,8 @@
 # NIGHT PLAN — 2026-12-21 → 12-22: close the perf gap · production parity · tech-debt sweep
 
 Operator directive: close the perf gap, reach production parity, do a tech-debt sweep.
+Worker model (operator, 12-21 ~23:30): `synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1214:xhigh` for all new dispatches/resumes going forward (Wave A lanes were launched on opencode-go).
+
 Trunk at plan time: `0e9935b` (W19-OPTSET merged; W19-HC8FLIP in flight in slot-15 flipping
 `INFERNO_HYPER_HC8` default `off` → `down`).
 
