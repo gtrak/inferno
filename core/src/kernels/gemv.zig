@@ -1513,13 +1513,15 @@ pub fn launchGemvNvfp4F32SplitGroupedRows(
 /// gate/up kernel for a no-readback step (W14-A2ROWS), where the host has not
 /// read `distinct` and so cannot shape a `(x, distinct)` grid.
 ///
-/// The grid is one wave of `grouped_fused_target_blocks` blocks (or more when
+/// The grid is the sync rows launch's **full grid** with `gridDim.y` set to
 /// `group_capacity` - the route's pair count, an upper bound on `distinct` -
-/// exceeds it), with `gridDim.y` 1: each block reads `distinct` from
-/// `status[1]` (the resolver's `[miss_flag, distinct, ...]` record), takes
-/// `group = blockIdx.x % distinct` and `worker = blockIdx.x / distinct`, and
-/// spars its group's row blocks over the workers it has. Group slots past
-/// `distinct` are never indexed.
+/// and the kernel reads `distinct` from `status[1]` (the resolver's
+/// `[miss_flag, distinct, ...]` record) so a block in a group slot past
+/// `distinct` returns before reading `groups` (W19-A2WARM: the one-wave
+/// static-worker grid this replaces partitioned the row blocks by group
+/// rather than by work and left an `m = 3` group's block running three times
+/// as long as an `m = 1` group's; the full grid is `groupedRowsPasses`').
+/// A missing group's `m == 0` record stages and writes nothing.
 pub fn launchGemvNvfp4F32SplitGroupedGateUpRowsCounted(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -1561,9 +1563,11 @@ pub fn launchGemvNvfp4F32SplitGroupedGateUpRowsCounted(
     };
     assert(parameters.len == 6);
 
-    const blocks = @max(grouped_fused_target_blocks, group_capacity);
+    const row_blocks = gridRows(n, rows_per_block);
+    const passes = groupedRowsPasses(true, row_blocks, group_capacity);
+    assert(group_capacity <= 65535);
     try kernels.nvfp4_f32_split_grouped_gate_up_rows_counted.launch(
-        .{ blocks, 1, 1 },
+        .{ gridRows(row_blocks, passes), group_capacity, 1 },
         .{ block_threads, 1, 1 },
         nvfp4StageRowsBytes(k, group_rows_tile),
         stream.handle,
@@ -1572,9 +1576,9 @@ pub fn launchGemvNvfp4F32SplitGroupedGateUpRowsCounted(
 }
 
 /// Launches `gemv_nvfp4_f32_split_grouped_rows_counted`: the rows down kernel
-/// for a no-readback step; the same device-read `distinct` mapping as
-/// `launchGemvNvfp4F32SplitGroupedGateUpRowsCounted` over one wave of
-/// `grouped_target_blocks`.
+/// for a no-readback step; the same full grid and device-read `distinct` gate
+/// as `launchGemvNvfp4F32SplitGroupedGateUpRowsCounted`, with the down
+/// kernel's `groupedRowsPasses` pass count shaped by the pair bound.
 pub fn launchGemvNvfp4F32SplitGroupedRowsCounted(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -1616,9 +1620,11 @@ pub fn launchGemvNvfp4F32SplitGroupedRowsCounted(
     };
     assert(parameters.len == 6);
 
-    const blocks = @max(grouped_target_blocks, group_capacity);
+    const row_blocks = gridRows(n, rows_per_block);
+    const passes = groupedRowsPasses(false, row_blocks, group_capacity);
+    assert(group_capacity <= 65535);
     try kernels.nvfp4_f32_split_grouped_rows_counted.launch(
-        .{ blocks, 1, 1 },
+        .{ gridRows(row_blocks, passes), group_capacity, 1 },
         .{ block_threads, 1, 1 },
         nvfp4StageRowsBytes(k, group_rows_tile),
         stream.handle,

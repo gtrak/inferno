@@ -9389,13 +9389,12 @@ pub const Model = struct {
         }
     }
 
-    /// Whether `INFERNO_ROUTE_SPECULATIVE` asked for the no-sync route step:
-    /// the same reading `exec.Model`'s scratch parse uses, so the snapshot and
-    /// the arm agree.
+    /// Whether the no-sync route step is on (default ON since W19-A2WARM):
+    /// `exec.routeSpeculativeEnabled` is the one reading of
+    /// `INFERNO_ROUTE_SPECULATIVE` (absent = ON, `0`/`off`/`false` = OFF), so
+    /// the snapshot reservation and the armed step cannot disagree.
     fn routeSpeculativeRequested() bool {
-        const value = std.posix.getenv("INFERNO_ROUTE_SPECULATIVE") orelse
-            return false;
-        return !std.mem.eql(u8, value, "0");
+        return exec.routeSpeculativeEnabled();
     }
 
     /// Allocates the route-speculative step's pre-token restore point: one row
