@@ -837,10 +837,19 @@ gdn_decode_reg_state_rows(
         __syncthreads();
     }
 
+    // The final state store walks a pointer rather than repeating the load
+    // loop's flat index: ptxas CSEs that index with the load's and hoists all
+    // 128 64-bit addresses across the token loop, spilling them to local
+    // memory (660 B a thread, ~8 MB a launch). One pointer advanced by
+    // `v_head` writes the same words at the same addresses in the same order.
+    float *state_dst = state + state_base + column;
     #pragma unroll
     for (int dim = 0; dim < head_dim_max; ++dim) {
-        if (live && dim < k_head) {
-            state[state_base + (long)dim * v_head + column] = state_reg[dim];
+        if (dim < k_head) {
+            if (live) {
+                state_dst[0] = state_reg[dim];
+            }
+            state_dst += v_head;
         }
     }
 }

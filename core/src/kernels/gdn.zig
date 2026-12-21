@@ -1144,8 +1144,9 @@ const ref_conv = @import("../ref/conv.zig");
 const ref_gdn = @import("../ref/gdn.zig");
 const ref_ops = @import("../ref/ops.zig");
 
-/// Bytes of pinned host memory a suite stages uploads through.
-const staging_bytes: u64 = 16 * 1024 * 1024;
+/// Bytes of pinned host memory a suite stages uploads through. One
+/// `dense_row_rows_max`-row restore-point shadow is 28.3 MiB, staged whole.
+const staging_bytes: u64 = 32 * 1024 * 1024;
 
 /// Bytes of device memory a suite allocates once and bumps within.
 const device_bytes: u64 = 64 * 1024 * 1024;
@@ -3686,7 +3687,7 @@ test "the row-batched decode is bit-identical to one launch a row" {
     defer harness.deinit();
 
     // The production geometry the engine launches both forms at, at the row
-    // counts a `k + 1`-row verify runs (k = 1..4).
+    // counts a `k + 1`-row verify runs (k = 1..8; the rows kernel's bound).
     const base = DeltaShape{
         .tokens = 2,
         .num_k_heads = 16,
@@ -3705,7 +3706,7 @@ test "the row-batched decode is bit-identical to one launch a row" {
     const key_per_token: usize = @as(usize, base.num_k_heads) * base.k_head;
     const value_per_token: usize = @as(usize, base.num_v_heads) * base.v_head;
 
-    for ([_]u32{ 2, 3, 5 }) |tokens| {
+    for ([_]u32{ 2, 3, 5, 9 }) |tokens| {
         var shape = base;
         shape.tokens = tokens;
         const query = try decodeTestRamp(allocator, key_per_token * tokens, 11, 0.0078125);
@@ -3926,7 +3927,7 @@ test "the row-batched decode captures the restore points and not the last row" {
     // the kernel wrote and one it left alone are told apart by one comparison.
     const canary: f32 = -4096.0;
 
-    for ([_]u32{ 2, 3, 5 }) |tokens| {
+    for ([_]u32{ 2, 3, 5, 9 }) |tokens| {
         var shape = base;
         shape.tokens = tokens;
         const query = try decodeTestRamp(allocator, key_per_token * tokens, 11, 0.0078125);
