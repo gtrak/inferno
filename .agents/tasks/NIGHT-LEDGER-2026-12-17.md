@@ -2313,3 +2313,25 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   failures), test-cpu 0, host lib 215. Merged; test-cpu 0, release build green.
 - **Projected B 100.35 → 100.76 adaptive (R 28.65→28.532), auto 100.62, A 86.31, structured 75.75, off
   53.58.** Basalt 101.8–102.7 still ~0.4–0.9 ms/round away; remaining pool is in the verify rows kernels.
+
+## 15:15 (12-21) — W18-VERIFYROOM merged (ff efb3a2e): fresh tokens=3 room table; 3 rows-form kernels fixed — Δverify k=2 −0.732 ms; **B → 103.07 projected (clears basalt 101.8–102.7)**
+
+- Fresh tokens=3 verify room (trunk 68010cd, 1,208 launches): net 24.932 ms vs 16.858 floor → **room +8.075
+  ms (67.6 % of ceiling)**. Largest: `gemv_q8_rows_shared_f16` 5.638 (room +0.987, 82.5 %),
+  `ew_hyper_up_bf16_rows_streams4` 2.193 (+0.852, 61.1 %), `gemv_q8_rows_f32x_f16` 1.391 (+0.792, 43.1 %),
+  `gdn_decode_reg_state_rows` 1.214 (+0.737, 39.3 %), `ew_hyper_down_bf16_rows3` 1.836 (+0.479),
+  `gemv_q8_pair_f32x_rows_split_f16` 0.737 (+0.385), `moe_router_rows_topk` 0.623 (+0.358),
+  routed gate/up 4.509 (+0.335), routed rows 2.360 (+0.273).
+- Landed (bit-identical): `64ea7ca`/`04adc17` exact rows-3 `gemv_q8_rows_shared_m3(_f16)` (256-thread,
+  62 regs 0 spills, n≤4096) + `_m3_16(_f16)` (128-thread, 40 regs) — family 5.638→5.240; `abb331d`
+  `gemv_q8_rows_f32x_shared_rows2(_f16)` (two output rows a lane, weight once, 94 regs) — 1.391→1.235
+  (−0.156); `abb331d` `ew_hyper_up_bf16_rows3_streams4` (`__launch_bounds__(128,9)`, 56 regs, 9 blocks/SM)
+  — 2.193→2.036 (−0.157).
+- **Δverify (paired, medians of 4 ranks): k=2 −0.682 / −0.717 / −0.798, mean −0.732 ms** (all 12 rank
+  deltas negative); k=1 +0.016; k=4 −0.206. Whole verify forward device −0.714 — **wall tracks device 1:1
+  (no absorption)**. Gates: digest ×2, identity k=3, ids, burst −0.016 ms/tok noise, shards green,
+  test-cpu 0, host lib 215. Merged; test-cpu 0, release build green.
+- **Projected served B: R 28.532 → 27.893 → adaptive 103.07, auto 102.92; fixed k=2 101.34; A 87.48;
+  structured auto 76.58; off 53.58. Clears basalt's prose band 101.8–102.7 on projection; served
+  confirmation window (W18-SERVED5) dispatched.** Remaining pools: gdn rows serial recurrence 0.737,
+  hyper down rows3 0.479, q8 pair 0.385, router rows topk 0.358.
