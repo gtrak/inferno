@@ -1,0 +1,31 @@
+gpu-lock: acquired whole box (2026-12-21T06:07:44+00:00, busiest card 2 MiB)
+=== session open load=1.63 1.90 1.62 2026-12-21T06:07:44Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4190       18997           0       41707       60008
+MemTotal:       65739564 kB
+MemFree:        19453188 kB
+Buffers:            3032 kB
+Cached:         41822460 kB
+0, 2 MiB, 0 %, 39
+1, 2 MiB, 0 %, 36
+2, 2 MiB, 0 %, 37
+3, 2 MiB, 0 %, 41
+8c8607a2ddf86d0ac786428a8fd550b628488b8b157e955ab991d93a50f28698  /tmp/w17-served4/mtp_server_throughput
+8401d27c9eec67cb9ac1ea027b8476a87158374896ea3ab9709720ef07bd7efe  /tmp/w17-served4/perfbench
+=== warmup: perfbench decode 6x64 steps (warm.log) load=1.63 1.90 1.62 2026-12-21T06:07:44Z
+warm warm.log exit=0
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 3.6 ms; whole forward 18.8 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+=== harness: mtp_server_throughput (5 arms x 3 prompts) load=1.23 1.69 1.58 2026-12-21T06:09:35Z
+harness exit=0
+=== session close (harness exit=0) load=1.18 1.45 1.51 2026-12-21T06:21:30Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        3797        1816           0       59281       60401
+MemTotal:       65739564 kB
+MemFree:         1859768 kB
+Buffers:            3032 kB
+Cached:         59828028 kB
+0, 2 MiB, 0 %, 49
+1, 2 MiB, 0 %, 47
+2, 2 MiB, 0 %, 48
+3, 2 MiB, 0 %, 54
+gpu-lock: released (status 0)
