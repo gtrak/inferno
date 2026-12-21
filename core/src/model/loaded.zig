@@ -2015,10 +2015,9 @@ const PleBindings = struct {
 /// three and not four.
 const FinalMixerViews = struct {
     norm: ?exec.Bf16Matrix = null,
-    /// The two mix matrices, in whichever format their slots hold: BF16 for the
-    /// draft module's mixer, BF16 or hc8 for the model's own (`hc8` is the arm
-    /// the load's `hyper_hc8` whitelist claims — 48 decoder layers' blocks and
-    /// this mixer's two matrices, never the draft's).
+    /// The two mix matrices, in whichever format their slots hold: BF16, or hc8
+    /// where the load's `hyper_hc8` whitelist claims them — the model's own
+    /// mixer, and the draft module's while `hyper_hc8.draftMixers` is on.
     mix_down: ?exec.HcMix = null,
     mix_up: ?exec.HcMix = null,
 
@@ -13113,18 +13112,26 @@ const Binder = struct {
                 item.rows,
                 try matrixCols(item.ref),
             ),
-            .mixer_down => bindings.mixer.mix_down = .{ .bf16 = try bf16ViewOf(
-                model.arena,
-                extent,
-                item.rows,
-                try matrixCols(item.ref),
-            ) },
-            .mixer_up => bindings.mixer.mix_up = .{ .bf16 = try bf16ViewOf(
-                model.arena,
-                extent,
-                item.rows,
-                try matrixCols(item.ref),
-            ) },
+            .mixer_down => {
+                const view = try hcMixViewOf(
+                    model.arena,
+                    extent,
+                    item.rows,
+                    try matrixCols(item.ref),
+                );
+                view.check();
+                bindings.mixer.mix_down = view;
+            },
+            .mixer_up => {
+                const view = try hcMixViewOf(
+                    model.arena,
+                    extent,
+                    item.rows,
+                    try matrixCols(item.ref),
+                );
+                view.check();
+                bindings.mixer.mix_up = view;
+            },
             .layer => |kind| {
                 if (bindings.tensor_count >= draft_layer_tensor_max) {
                     return BindError.WrongShape;
