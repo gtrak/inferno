@@ -4567,6 +4567,31 @@ ew_hyper_up_bf16_rows_streams4(const float *__restrict__ lowrank_values,
         rows);
 }
 
+// The exact three-row `up` entry: the `k = 2` verify's depth, the bulk of an
+// adaptive serve round. The same `ew_hyper_up_column_rows<4, 3>` body as the
+// dispatcher above, bound as one single-tile entry with a nine-block budget
+// (`__launch_bounds__(128, 9)`, 56 registers, 0 spills) rather than carried
+// inside the dispatcher's minute-of-code, 64-register, eight-block function.
+// Measured on 16 cold matrices at the production shape (`bench_up`): rows 3
+// 22.57 -> 21.59 us a launch (0 words differ); the 640-block grid's 36 warps a
+// SM land it on 1.98 waves against the dispatcher's 2.22.
+extern "C" __global__ void __launch_bounds__(ew_hyper_up_threads, 9)
+ew_hyper_up_bf16_rows3_streams4(const float *__restrict__ lowrank_values,
+                                const __nv_bfloat16 *__restrict__ mix_up,
+                                const float *__restrict__ normed,
+                                float *__restrict__ mixed,
+                                __nv_bfloat16 *__restrict__ mixed_bf16,
+                                int lowrank, int hidden, int streams,
+                                int rows) {
+    assert(lowrank > 0);
+    assert(hidden > 0);
+    assert(rows == 3);
+    assert(streams == ew_hyper_up_streams);
+    ew_hyper_up_column_rows<ew_hyper_up_streams, 3>(
+        lowrank_values, mix_up, normed, mixed, mixed_bf16, lowrank, hidden,
+        rows);
+}
+
 // The mixed mean used to be a fourth launch — the sigmoid mix weights `up`
 // produces on `hyper` output rows, reduced four streams at a time on the
 // `hidden` columns they share. `ew_hyper_up_bf16` owns the weights and the mean

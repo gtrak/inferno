@@ -71,6 +71,7 @@ const name_hyper_down_bf16_rows3 = "ew_hyper_down_bf16_rows3";
 const name_hyper_down_bf16_rows5 = "ew_hyper_down_bf16_rows5";
 const name_hyper_up_bf16_rows = "ew_hyper_up_bf16_rows";
 const name_hyper_up_bf16_rows_streams4 = "ew_hyper_up_bf16_rows_streams4";
+const name_hyper_up_bf16_rows3_streams4 = "ew_hyper_up_bf16_rows3_streams4";
 const name_silu_mul = "ew_silu_mul";
 const name_sigmoid_gate = "ew_sigmoid_gate";
 const name_softmax = "ew_softmax_rows";
@@ -412,6 +413,10 @@ pub const Kernels = struct {
     /// The same `up` rows launch bound to the four-stream shape, which is the
     /// checkpoint's `hc_count` (`hyper_up_streams`).
     hyper_up_bf16_rows_streams4: kernel.Function,
+    /// The exact three-row four-stream `up` rows entry: the `k = 2` verify's
+    /// depth, one single-tile body with nine blocks a SM (`__launch_bounds__
+    /// (128, 9)`), 56 registers, 0 spills.
+    hyper_up_bf16_rows3_streams4: kernel.Function,
     silu_mul: kernel.Function,
     sigmoid_gate: kernel.Function,
     softmax: kernel.Function,
@@ -459,6 +464,7 @@ pub const Kernels = struct {
             .hyper_down_bf16_rows5 = entry.hyper_down_bf16_rows5,
             .hyper_up_bf16_rows = entry.hyper_up_bf16_rows,
             .hyper_up_bf16_rows_streams4 = entry.hyper_up_bf16_rows_streams4,
+            .hyper_up_bf16_rows3_streams4 = entry.hyper_up_bf16_rows3_streams4,
             .silu_mul = entry.silu_mul,
             .sigmoid_gate = entry.sigmoid_gate,
             .softmax = entry.softmax,
@@ -532,6 +538,7 @@ const EntryPoints = struct {
     hyper_down_bf16_rows5: kernel.Function,
     hyper_up_bf16_rows: kernel.Function,
     hyper_up_bf16_rows_streams4: kernel.Function,
+    hyper_up_bf16_rows3_streams4: kernel.Function,
     silu_mul: kernel.Function,
     sigmoid_gate: kernel.Function,
     softmax: kernel.Function,
@@ -588,6 +595,9 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         .hyper_up_bf16_rows = try module.function(name_hyper_up_bf16_rows),
         .hyper_up_bf16_rows_streams4 = try module.function(
             name_hyper_up_bf16_rows_streams4,
+        ),
+        .hyper_up_bf16_rows3_streams4 = try module.function(
+            name_hyper_up_bf16_rows3_streams4,
         ),
         .silu_mul = try module.function(name_silu_mul),
         .sigmoid_gate = try module.function(name_sigmoid_gate),
@@ -2320,7 +2330,15 @@ pub fn launchHyperMixDecodeRows(
         // it: the general one carries every stream count in one function and
         // pays the eight-stream instantiation's register count for it (128
         // against 64, four blocks a SM against eight).
-        if (shape.streams == hyper_up_streams) {
+        if (shape.streams == hyper_up_streams and shape.tokens == 3) {
+            try kernels.hyper_up_bf16_rows3_streams4.launch(
+                .{ up_blocks, 1, 1 },
+                .{ hyper_up_warps * hyper_warp, 1, 1 },
+                0,
+                stream,
+                parameters[0..],
+            );
+        } else if (shape.streams == hyper_up_streams) {
             try kernels.hyper_up_bf16_rows_streams4.launch(
                 .{ up_blocks, 1, 1 },
                 .{ hyper_up_warps * hyper_warp, 1, 1 },

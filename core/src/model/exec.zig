@@ -13014,6 +13014,30 @@ pub const Model = struct {
             );
         } else {
             assert(tokens < gemv.tile_tokens);
+            // At the verify's row counts a **wide `n`** shares the weight row
+            // across the batch instead: two output rows a lane over the weight
+            // read once (`launchGemvQ8RowsF32xSharedRows2`). The decode step
+            // (one row) and an injected `out_proj` keep the row-batched grid;
+            // the shared form is pinned row for row by `the shared-band rows2
+            // f32x gemv is bit-identical to the row-batched launch`.
+            if (tokens > 1 and tokens <= gemv.shared_tokens_max and
+                self.decodeForm(tokens) and inject_record == null and
+                shape.n > gemv.rows_split_max_n)
+            {
+                try gemv.launchGemvQ8RowsF32xSharedRows2(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    codes,
+                    scales,
+                    x,
+                    out,
+                    row_stride,
+                    first,
+                    shape,
+                    tokens,
+                );
+                return;
+            }
             // A `k + 1`-row verify takes the **split** grid for a small `n`: the
             // full-width grid puts 32 rows in a block, which leaves the
             // attention's 640-row `out_proj` on 20 blocks of a 36-SM card and its
