@@ -1,0 +1,28 @@
+W19-OPTSET gate phase (slot-15, tree a76ebec with the hc8 port; built under the lock
+19:03-ish before commit; the first gate attempt 18:51-19:02 stopped at the known
+pre-existing test-gpu-support failure before commit, then the port was committed as
+a76ebec and the two test binaries were built and copied to /tmp/w19-optset/bin):
+
+  zig build abi -Dabi-write=true (core/src/abi/walk.zig header trimmed for the Zig
+    0.14.1 comptime crash; pins unchanged)            ok
+  zig build abi (check, 3 artifacts up to date)       ok
+  cargo build --workspace --release                   ok (49.9 s)
+  cargo clippy --workspace --all-targets -- -D warnings  ok
+  cargo fmt --all -- --check                          ok
+  zig fmt --check core/src core/build.zig             ok
+  cargo test --release -p inferno-host --lib          215 passed, 0 failed, 1 ignored
+  INFERNO_MODEL_DIR=... zig build test-cpu            ok
+  INFERNO_MODEL_DIR=... zig build test-attn-ew        ok (73 s; hc8 decode tests green)
+  INFERNO_MODEL_DIR=... zig build test-gpu-support    157/162 passed, 4 skipped,
+      1 failed: model.glue.test "the decode out_proj gemv carries model_inject in
+      the same launch" — the pre-existing trunk failure recorded in
+      w17-pleshared-2026-12-20.md §kernel bit-identity, w17-draftloop-2026-12-20.md
+      §gates, w15-gdnrow-2026-12-20.md (reproduced on clean trunk; untouched here)
+  cargo test --release --test mtp_verify --no-run       ok
+  cargo test --release --test real_determinism --no-run ok
+
+Runtime gates inside the measurement batch:
+  default-path 4-chunk T=66 rows: byte-identical to recorded rows-brn (md5 42bca7a1…)
+  INFERNO_Q8_SCALES_F16=0 4-chunk rows: byte-identical to recorded rows-ctl (md5 85e6675d…)
+  default-path real_determinism 16,384 ×2: ROW-DIGEST dc85c99fe0092e4d both forwards,
+      0 of 248,320 logits differ

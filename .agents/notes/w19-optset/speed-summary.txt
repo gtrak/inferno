@@ -1,0 +1,38 @@
+== perfbench decode bursts (64 steps, 6 samples + 1 warm-up, layer-split, ctx 4096) ==
+control   median 1198.615 ms  p10 1193.008  p90 1204.096  18.728 ms/token  whole forward 18.5 ms
+both      median 1152.285 ms  p10 1150.875  p90 1153.774  18.004 ms/token  whole forward 17.9 ms
+down      median 1170.006 ms  p10 1168.494  p90 1170.813  18.281 ms/token  whole forward 18.1 ms
+control2  median 1193.385 ms  p10 1192.567  p90 1195.252  18.647 ms/token  whole forward 18.5 ms
+  both vs control2 (1193.385): -41.100 ms/64 = -0.6422 ms/token (-3.44%)
+  both vs control1 (1198.615): -46.330 ms/64 = -0.7239 ms/token (-3.87%)
+  both vs mean ctl  (1196.000): -43.715 ms/64 = -0.6830 ms/token (-3.66%)
+  down vs control2 (1193.385): -23.379 ms/64 = -0.3653 ms/token (-1.96%)
+  down vs control1 (1198.615): -28.609 ms/64 = -0.4470 ms/token (-2.39%)
+  down vs mean ctl  (1196.000): -25.994 ms/64 = -0.4062 ms/token (-2.17%)
+  control1 vs control2: +5.230 ms/64 = +0.0817 ms/token (+0.44%)
+
+== mtp_verify walls (INFERNO_MTP_VERIFY_STEPS=96, DIGEST=0; ms) ==
+k=1 (2 rows, 143 checked rounds/rank):
+  ctl  verify median-of-ranks  23.081 ms  ranks [23.080 23.081 23.086 23.058]  wrong-draft verify  23.820  step 33.698
+  both verify median-of-ranks  23.278 ms  ranks [23.261 23.260 23.295 23.305]  wrong-draft verify  24.206  step 32.397
+  down verify median-of-ranks  22.443 ms  ranks [22.448 22.453 22.437 22.422]  wrong-draft verify  29.901  step 53.819
+  Δ both − ctl: +0.197 ms   (per-rank +0.181 +0.179 +0.209 +0.247)
+  Δ down − ctl: -0.638 ms   (per-rank -0.632 -0.628 -0.649 -0.636)
+k=2 (3 rows, 79 checked rounds/rank):
+  ctl  verify median-of-ranks  26.357 ms  ranks [26.372 26.397 26.331 26.342]  wrong-draft verify  27.345  step 35.668
+  both verify median-of-ranks  28.081 ms  ranks [28.092 28.071 28.116 28.066]  wrong-draft verify  29.218  step 31.254
+  down verify median-of-ranks  25.853 ms  ranks [25.840 25.866 25.877 25.835]  wrong-draft verify  32.596  step 46.580
+  Δ both − ctl: +1.724 ms   (per-rank +1.720 +1.674 +1.785 +1.724)
+  Δ down − ctl: -0.504 ms   (per-rank -0.532 -0.531 -0.454 -0.507)
+k=4 (5 rows, 42 checked rounds/rank):
+  ctl  verify median-of-ranks  34.977 ms  ranks [34.955 34.954 35.000 35.008]  wrong-draft verify  36.999  step 31.611
+  both verify median-of-ranks  36.733 ms  ranks [36.732 36.733 36.729 36.738]  wrong-draft verify  39.326  step 29.352
+  down verify median-of-ranks  36.112 ms  ranks [36.088 36.128 36.161 36.096]  wrong-draft verify  44.390  step 40.094
+  Δ both − ctl: +1.755 ms   (per-rank +1.777 +1.779 +1.729 +1.730)
+  Δ down − ctl: +1.134 ms   (per-rank +1.133 +1.174 +1.161 +1.088)
+
+== digest ==
+determinism: forward 57.037 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+determinism: forward 45.623 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+determinism: runs 0/1: 0 of 248320 logits values differ, max |d| 0.000000e0, first at None
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 437.13s

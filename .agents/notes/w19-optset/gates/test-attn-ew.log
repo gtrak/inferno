@@ -1,0 +1,327 @@
+test-attn-ew
++- run test stderr
+  silu_mul         scaled 6.593e-8  abs 9.537e-7  ref 1.447e1  911/1024
+  sigmoid_gate     scaled 1.214e-7  abs 1.192e-7  ref 9.819e-1  892/1024
+  softmax          scaled 4.798e-7  abs 2.235e-8  ref 4.658e-2  242/1024
+  rmsnorm hc       scaled 1.891e-7  abs 3.576e-7  ref 1.891e0  23590/30720
+  rmsnorm row      scaled 1.276e-7  abs 2.384e-7  ref 1.869e0  8685/12800
+  rmsnorm tiny     scaled 1.246e-7  abs 2.384e-7  ref 1.914e0  896/1024
+  rmsnorm bf16     scaled 1.072e-3  abs 1.976e-3  ref 1.844e0  0/20480
+  bf16 ulp         worst 0.4010 bf16 ulp (bound 0.5)
+  gated sigmoid    scaled 8.482e-8  abs 1.118e-8  ref 1.318e-1  9022/10240
+  gated silu       scaled 3.885e-8  abs 2.980e-8  ref 7.671e-1  9012/10240
+  rope cos         scaled 5.960e-8  abs 5.960e-8  ref 1.000e0  310/320
+  rope sin         scaled 5.997e-8  abs 5.960e-8  ref 9.939e-1  308/320
+  mrope lanes      105/160 frequencies read a non-temporal grid
+  rope q           scaled 6.523e-8  abs 2.533e-7  ref 3.884e0  4880/5120
+  rope k           scaled 1.167e-7  abs 4.768e-7  ref 4.087e0  4916/5120
+  rope coverage    prefix changed 1189/1280, tail changed 0/3840
+  rope q only      scaled 7.126e-8  abs 2.384e-7  ref 3.346e0  1490/1536
+  hc tiny          scaled 1.431e-7  abs 1.229e-7  ref 8.590e-1  100/384
+  hc injection     scaled 0.000e0  abs 0.000e0  ref 1.297e0  6/6
+  hc range         injected weights in (0.825255, 1.296922)
+  hc mixer         scaled 1.431e-7  abs 1.229e-7  ref 8.590e-1  100/384
+  hc production    scaled 1.552e-7  abs 1.192e-7  ref 7.682e-1  1552/5120
+  hc injection     scaled 1.108e-7  abs 1.192e-7  ref 1.076e0  6/8
+  hc range         injected weights in (0.796099, 1.076206)
+  hc mixer         scaled 1.552e-7  abs 1.192e-7  ref 7.682e-1  1552/5120
+  hc bf16 tiny     scaled 1.133e-7  abs 8.941e-8  ref 7.891e-1  236/384
+  hc bf16 tiny       rel rms 5.956e-8  worst 1.0 f32 ulp
+  hc bf16 inject   scaled 1.110e-7  abs 1.192e-7  ref 1.074e0  3/6
+  hc bf16 inject     rel rms 9.188e-8  worst 0.9 f32 ulp
+  hc bf16 production scaled 1.554e-7  abs 1.192e-7  ref 7.671e-1  1438/5120
+  hc bf16 production rel rms 9.869e-8  worst 1.3 f32 ulp
+  hc bf16 inject   scaled 1.054e-7  abs 1.192e-7  ref 1.131e0  4/8
+  hc bf16 inject     rel rms 6.597e-8  worst 0.9 f32 ulp
+  hc bf16 mixer    scaled 1.568e-7  abs 1.192e-7  ref 7.602e-1  1439/5120
+  hc bf16 mixer      rel rms 1.061e-7  worst 1.3 f32 ulp
+  hc bf16 gemm     scaled 1.468e-7  abs 1.192e-7  ref 8.119e-1  11573/40960
+  hc bf16 gemm       rel rms 1.068e-7  worst 1.2 f32 ulp
+  hc bf16 inject   scaled 2.094e-7  abs 2.384e-7  ref 1.139e0  34/64
+  hc bf16 inject     rel rms 8.665e-8  worst 1.8 f32 ulp
+  hc bf16 mma      scaled 7.363e-5  abs 5.972e-5  ref 8.112e-1  25/40960
+  hc bf16 mma        rel rms 4.689e-5  worst 617.6 f32 ulp
+  hc bf16 inject   scaled 1.051e-7  abs 1.192e-7  ref 1.135e0  47/64
+  hc bf16 inject     rel rms 5.897e-8  worst 0.9 f32 ulp
+  hc mma mixed     scaled 5.205e-4  abs 4.837e-4  ref 9.293e-1  13/81920
+  hc mma inject    scaled 1.020e-7  abs 1.192e-7  ref 1.169e0  102/128
+  hc mma tail      scaled 5.042e-4  abs 4.717e-4  ref 9.356e-1  9/43520
+  hc mma tail inject scaled 1.041e-7  abs 1.192e-7  ref 1.145e0  53/68
+  hc fused mixed   scaled 8.312e-4  abs 9.040e-4  ref 1.088e0  88/176640
+  hc fused inject  scaled 2.012e-7  abs 2.384e-7  ref 1.185e0  226/276
+  hc fused pf mixed scaled 8.312e-4  abs 9.040e-4  ref 1.088e0  88/176640
+  hc fused pf inject scaled 2.012e-7  abs 2.384e-7  ref 1.185e0  226/276
+  hc down-only hc8 tiny scaled 6.928e-8  abs 5.960e-8  ref 8.603e-1  53/128
+  hc down-only hc8 tiny rel rms 6.790e-8  worst 0.6 f32 ulp
+  hc down-only hc8 inject scaled 0.000e0  abs 0.000e0  ref 1.160e0  2/2
+  hc down-only hc8 production scaled 1.581e-7  abs 1.192e-7  ref 7.542e-1  713/2560
+  hc down-only hc8 production rel rms 1.055e-7  worst 1.3 f32 ulp
+  hc down-only hc8 inject scaled 2.054e-7  abs 2.384e-7  ref 1.161e0  3/4
+  hc down-only hc8 rows scaled 1.540e-7  abs 1.192e-7  ref 7.739e-1  2587/7680
+  hc down-only hc8 rows rel rms 9.433e-8  worst 1.3 f32 ulp
+  hc down-only hc8 inject scaled 1.613e-7  abs 1.788e-7  ref 1.109e0  9/12
+  hc hc8 tiny      scaled 8.206e-8  abs 6.333e-8  ref 7.717e-1  41/128
+  hc hc8 tiny        rel rms 7.877e-8  worst 0.7 f32 ulp
+  hc hc8 inject    scaled 6.636e-8  abs 5.960e-8  ref 8.982e-1  1/2
+  hc hc8 inject      rel rms 4.758e-8  worst 0.6 f32 ulp
+  hc hc8 production scaled 1.847e-7  abs 1.490e-7  ref 8.068e-1  615/2560
+  hc hc8 production  rel rms 1.123e-7  worst 1.5 f32 ulp
+  hc hc8 inject    scaled 1.074e-7  abs 1.192e-7  ref 1.110e0  3/4
+  hc hc8 inject      rel rms 5.960e-8  worst 0.9 f32 ulp
+  hc hc8 mixer     scaled 1.691e-7  abs 1.341e-7  ref 7.929e-1  462/2560
+  hc hc8 mixer       rel rms 1.262e-7  worst 1.4 f32 ulp
+  hc hc8 two rows  scaled 1.056e-7  abs 8.941e-8  ref 8.469e-1  122/256
+  hc hc8 two rows    rel rms 6.434e-8  worst 0.9 f32 ulp
+  hc hc8 inject    scaled 1.026e-7  abs 1.192e-7  ref 1.162e0  3/4
+  hc hc8 inject      rel rms 5.940e-8  worst 0.9 f32 ulp
+  hc hc8 four rows scaled 8.286e-8  abs 7.451e-8  ref 8.992e-1  297/512
+  hc hc8 four rows   rel rms 5.696e-8  worst 0.7 f32 ulp
+  hc hc8 inject    scaled 9.691e-8  abs 1.192e-7  ref 1.230e0  7/8
+  hc hc8 inject      rel rms 4.060e-8  worst 0.8 f32 ulp
+  hc hc8 four rows mixer scaled 1.867e-7  abs 1.490e-7  ref 7.980e-1  2807/10240
+  hc hc8 four rows mixer rel rms 1.014e-7  worst 1.6 f32 ulp
+  hyper mix rows=1: bit-identical to 1 one-token splits
+  hyper mix rows=2: bit-identical to 2 one-token splits
+  hyper mix rows=3: bit-identical to 3 one-token splits
+  hyper mix rows=5: bit-identical to 5 one-token splits
+  hyper mix rows=9: bit-identical to 9 one-token splits
+  seed             99/100 draws change with the seed
+  distribution     90 distinct ids, busiest id 4 (48/1000)
+  mean             empirical mean 19.623, analytic 19.504
+  greedy logprob   expected -1.946936e0  actual -1.946936e0  rel 0.000e0
+  greedy logprob   expected -1.946936e0  actual -1.946936e0  rel 0.000e0
+  greedy logprob   expected -1.946936e0  actual -1.946936e0  rel 0.000e0
+  greedy logprob   expected -1.946936e0  actual -1.946936e0  rel 0.000e0
+  greedy logprob   expected -1.946936e0  actual -1.946936e0  rel 0.000e0
+  greedy logprob   expected -1.946936e0  actual -1.946936e0  rel 0.000e0
+  greedy logprob   expected -1.946936e0  actual -1.946936e0  rel 0.000e0
+  greedy logprob   expected -1.946936e0  actual -1.946936e0  rel 0.000e0
+  filter           k 3 p 1.00 min 0.00 -> 3 retained
+  filter logprob   expected -1.118746e0  actual -1.118746e0  rel 0.000e0
+  filter logprob   expected -1.118746e0  actual -1.118746e0  rel 0.000e0
+  filter logprob   expected -1.118746e0  actual -1.118746e0  rel 0.000e0
+  filter logprob   expected -1.078746e0  actual -1.078746e0  rel 0.000e0
+  filter logprob   expected -1.118746e0  actual -1.118746e0  rel 0.000e0
+  filter logprob   expected -1.078746e0  actual -1.078746e0  rel 0.000e0
+  filter logprob   expected -1.118746e0  actual -1.118746e0  rel 0.000e0
+  filter logprob   expected -1.078746e0  actual -1.078746e0  rel 0.000e0
+  filter logprob   expected -1.118746e0  actual -1.118746e0  rel 0.000e0
+  filter logprob   expected -1.078746e0  actual -1.078746e0  rel 0.000e0
+  filter logprob   expected -1.078746e0  actual -1.078746e0  rel 0.000e0
+  filter logprob   expected -1.078746e0  actual -1.078746e0  rel 0.000e0
+  filter logprob   expected -1.098746e0  actual -1.098746e0  rel 0.000e0
+  filter logprob   expected -1.098746e0  actual -1.098746e0  rel 0.000e0
+  filter logprob   expected -1.098746e0  actual -1.098746e0  rel 0.000e0
+  filter logprob   expected -1.118746e0  actual -1.118746e0  rel 0.000e0
+  filter           k 2048 p 0.50 min 0.00 -> 35 retained
+  filter logprob   expected -3.495665e0  actual -3.495665e0  rel 0.000e0
+  filter logprob   expected -3.715665e0  actual -3.715665e0  rel 0.000e0
+  filter logprob   expected -3.675665e0  actual -3.675665e0  rel 0.000e0
+  filter logprob   expected -3.695665e0  actual -3.695665e0  rel 0.000e0
+  filter logprob   expected -3.695665e0  actual -3.695665e0  rel 0.000e0
+  filter logprob   expected -3.715665e0  actual -3.715665e0  rel 0.000e0
+  filter logprob   expected -3.655665e0  actual -3.655665e0  rel 0.000e0
+  filter logprob   expected -3.675665e0  actual -3.675665e0  rel 0.000e0
+  filter logprob   expected -3.715665e0  actual -3.715665e0  rel 0.000e0
+  filter logprob   expected -3.815665e0  actual -3.815665e0  rel 0.000e0
+  filter logprob   expected -3.755665e0  actual -3.755665e0  rel 0.000e0
+  filter logprob   expected -3.735665e0  actual -3.735665e0  rel 0.000e0
+  filter logprob   expected -3.295665e0  actual -3.295665e0  rel 0.000e0
+  filter logprob   expected -3.315665e0  actual -3.315665e0  rel 0.000e0
+  filter logprob   expected -3.675665e0  actual -3.675665e0  rel 0.000e0
+  filter logprob   expected -3.275665e0  actual -3.275665e0  rel 0.000e0
+  filter           k 2048 p 1.00 min 0.90 -> 6 retained
+  filter logprob   expected -1.782343e0  actual -1.782343e0  rel 6.688e-8
+  filter logprob   expected -1.802343e0  actual -1.802343e0  rel 0.000e0
+  filter logprob   expected -1.822343e0  actual -1.822343e0  rel 6.542e-8
+  filter logprob   expected -1.822343e0  actual -1.822343e0  rel 6.542e-8
+  filter logprob   expected -1.802343e0  actual -1.802343e0  rel 0.000e0
+  filter logprob   expected -1.742343e0  actual -1.742343e0  rel 6.842e-8
+  filter logprob   expected -1.842343e0  actual -1.842343e0  rel 6.471e-8
+  filter logprob   expected -1.742343e0  actual -1.742343e0  rel 6.842e-8
+  filter logprob   expected -1.782343e0  actual -1.782343e0  rel 6.688e-8
+  filter logprob   expected -1.802343e0  actual -1.802343e0  rel 0.000e0
+  filter logprob   expected -1.802343e0  actual -1.802343e0  rel 0.000e0
+  filter logprob   expected -1.802343e0  actual -1.802343e0  rel 0.000e0
+  filter logprob   expected -1.802343e0  actual -1.802343e0  rel 0.000e0
+  filter logprob   expected -1.822343e0  actual -1.822343e0  rel 6.542e-8
+  filter logprob   expected -1.842343e0  actual -1.842343e0  rel 6.471e-8
+  filter logprob   expected -1.782343e0  actual -1.782343e0  rel 6.688e-8
+  filter           k 2048 p 0.90 min 0.00 -> 231 retained
+  filter logprob   expected -5.005626e0  actual -5.005626e0  rel 0.000e0
+  filter logprob   expected -5.825626e0  actual -5.825626e0  rel 8.185e-8
+  filter logprob   expected -4.865626e0  actual -4.865626e0  rel 9.800e-8
+  filter logprob   expected -4.735626e0  actual -4.735626e0  rel 0.000e0
+  filter logprob   expected -5.445626e0  actual -5.445626e0  rel 8.756e-8
+  filter logprob   expected -4.945626e0  actual -4.945626e0  rel 9.642e-8
+  filter logprob   expected -4.715626e0  actual -4.715626e0  rel 0.000e0
+  filter logprob   expected -6.335626e0  actual -6.335626e0  rel 0.000e0
+  filter logprob   expected -4.745626e0  actual -4.745626e0  rel 0.000e0
+  filter logprob   expected -5.625626e0  actual -5.625626e0  rel 0.000e0
+  filter logprob   expected -4.995626e0  actual -4.995626e0  rel 0.000e0
+  filter logprob   expected -6.185626e0  actual -6.185626e0  rel 0.000e0
+  filter logprob   expected -6.175626e0  actual -6.175626e0  rel 7.721e-8
+  filter logprob   expected -4.545626e0  actual -4.545626e0  rel 0.000e0
+  filter logprob   expected -5.085626e0  actual -5.085626e0  rel 0.000e0
+  filter logprob   expected -4.525626e0  actual -4.525626e0  rel 0.000e0
+  penalty logprob  expected -2.780964e0  actual -2.780964e0  rel 8.573e-8
+layer2/attn/q (rope on bf16)                   max_abs_err 7.652e-3 max|ref| 3.157e0 rel 2.424e-3
+layer2/attn/k (rope on bf16)                   max_abs_err 1.095e-2 max|ref| 2.717e0 rel 4.031e-3
+layer2/attn/indexer/selected                   entries 108, selected 70, set_difference 0, list_order 4
+layer2/attn/gate (fp32 projection)             max_abs_err 8.941e-8 max|ref| 2.943e-1 rel 3.038e-7
+layer2/attn/out (bf16 kernels)                 max_abs_err 5.614e-5 max|ref| 2.572e-2 rel 2.183e-3
+block scores: transcription vs reference       max_abs_err 0.000e0 max|ref| 6.434e0 rel 0.000e0
+block scores: fp32 pooled vs cache dtype (cause of the drift) max_abs_err 1.928e-2 max|ref| 6.434e0 rel 2.996e-3
+indexer selection vs fp32 transcription        entries 16408, selected 16396, set_difference 0, list_order 0
+indexer selection vs reference, kernel storage entries 16408, selected 16396, set_difference 0, list_order 0
+selection vs f32-pooled oracle (floor 0.99)    16388/16396 shared (1.000)
+whole layer vs fp32 oracle (bf16 kernels)      max_abs_err 4.831e-5 max|ref| 2.787e-2 rel 1.733e-3
+round trip: 0 of 41943040 bytes differ
+rope cos table                                 max_abs_err 2.980e-7 max|ref| 1.000e0 rel 2.980e-7
+rope sin table                                 max_abs_err 4.619e-7 max|ref| 1.000e0 rel 4.619e-7
+rope apply (bf16 storage)                      max_abs_err 0.000e0 max|ref| 1.383e0 rel 0.000e0
+rope cos table                                 max_abs_err 5.960e-8 max|ref| 1.000e0 rel 5.960e-8
+rope sin table                                 max_abs_err 5.960e-8 max|ref| 1.000e0 rel 5.961e-8
+rope apply (bf16 storage)                      max_abs_err 0.000e0 max|ref| 1.188e0 rel 0.000e0
+rope apply (fp16 storage)                      max_abs_err 0.000e0 max|ref| 1.407e0 rel 0.000e0
+rope apply (fp16 storage)                      max_abs_err 0.000e0 max|ref| 1.318e0 rel 0.000e0
+indexer block scores (last 1024-block group): max_abs_diff 2.803e-3 at row 1 block 900 (kernel 2.2289e0 oracle 2.2318e0)
+indexer operands: pooled 1/131072 differ, queries 1/4096 differ
+indexer selection (real shapes)                entries 16408, selected 16396, set_difference 0, list_order 136
+query 5: selected 2050 tokens, first 1140, last -1
+query 6: selected 2051 tokens, first 1500, last 4094
+query 7: selected 2048 tokens, first 3668, last -1
+    indexer project rows 1 vs 16, k 2560: y[0]=-5.275e-1
+    indexer project rows 1 vs 16, k 64: y[0]=-4.546e-2
+    indexer project rows 2 vs 16, k 2560: y[0]=-4.652e-1
+    indexer project rows 3 vs 16, k 2560: y[0]=5.538e-2
+    indexer project rows 4 vs 16, k 2560: y[0]=6.618e-1
+    indexer project rows 5 vs 16, k 2560: y[0]=-1.045e0
+    indexer project rows 6 vs 16, k 2560: y[0]=5.472e-1
+    indexer project rows 7 vs 16, k 2560: y[0]=1.790e-1
+    indexer project rows 8 vs 16, k 2560: y[0]=-2.436e-2
+    indexer project rows 9 vs 16, k 2560: y[0]=-1.592e-1
+    indexer project rows 2 vs 16, k 64: y[0]=5.183e-2
+    indexer project rows 5 vs 16, k 64: y[0]=3.331e-2
+    indexer project rows 9 vs 16, k 64: y[0]=-1.162e-1
+tie-break take 2 of 8 tied blocks: kernel 7 5
+tie-break take 4 of 8 tied blocks: kernel 7 5 3 1
+corrupt selection, prefill                     violations 1 (expected 1)
+corrupt selection, prefill vs oracle           max_abs_err 1.215e-4 max|ref| 4.742e-2 rel 2.562e-3
+corrupt selection, decode                      violations 1 (expected 1)
+corrupt selection, decode vs oracle            max_abs_err 1.215e-4 max|ref| 4.742e-2 rel 2.562e-3
+step with no new block: 1024 blocks pooled, 1024 visible, selected 2049 tokens
+indexer selection after a step with no new block entries 2051, selected 2049, set_difference 0, list_order 0
+indexer block scores (last 32768-block group): max_abs_diff 2.821e-3 at row 1 block 41937 (kernel 3.3793e0 oracle 3.3821e0)
+indexer operands: pooled 106/8388608 differ, queries 1/1536 differ
+indexer selection (real shapes)                entries 6153, selected 6149, set_difference 0, list_order 412
+query 0: selected 2050 tokens, first 22448, last -1
+query 1: selected 2051 tokens, first 50228, last 262142
+query 2: selected 2048 tokens, first 17196, last -1
+prefill                                        violations 0 (expected 0)
+prefill count=64 rows=1 pos<=127               max_abs_err 8.947e-4 max|ref| 2.917e-1 rel 3.067e-3
+prefill                                        violations 0 (expected 0)
+decode                                         violations 0 (expected 0)
+prefill count=64 rows=1 pos<=127 decode        max_abs_err 8.947e-4 max|ref| 2.917e-1 rel 3.067e-3
+prefill count=64 rows=1 pos<=127 decode==prefill max_abs_err 9.537e-7 max|ref| 2.910e-1 rel 3.277e-6
+prefill                                        violations 0 (expected 0)
+prefill count=512 rows=1 pos<=1023             max_abs_err 2.440e-4 max|ref| 1.003e-1 rel 2.433e-3
+prefill                                        violations 0 (expected 0)
+decode                                         violations 0 (expected 0)
+prefill count=512 rows=1 pos<=1023 decode      max_abs_err 2.440e-4 max|ref| 1.003e-1 rel 2.433e-3
+prefill count=512 rows=1 pos<=1023 decode==prefill max_abs_err 5.960e-8 max|ref| 1.001e-1 rel 5.955e-7
+prefill                                        violations 0 (expected 0)
+prefill count=128 rows=256 pos<=1023           max_abs_err 5.230e-4 max|ref| 2.480e-1 rel 2.109e-3
+prefill                                        violations 0 (expected 0)
+prefill count=32 rows=1024 pos<=1023           max_abs_err 2.102e-3 max|ref| 9.961e-1 rel 2.111e-3
+prefill                                        violations 0 (expected 0)
+prefill count=2048 rows=1 pos<=4095            max_abs_err 1.206e-4 max|ref| 4.966e-2 rel 2.429e-3
+prefill                                        violations 0 (expected 0)
+decode                                         violations 0 (expected 0)
+prefill count=2048 rows=1 pos<=4095 decode     max_abs_err 1.206e-4 max|ref| 4.966e-2 rel 2.429e-3
+prefill count=2048 rows=1 pos<=4095 decode==prefill max_abs_err 1.907e-6 max|ref| 4.956e-2 rel 3.849e-5
+prefill                                        violations 0 (expected 0)
+prefill count=64 rows=256 pos<=4095            max_abs_err 9.932e-4 max|ref| 3.179e-1 rel 3.124e-3
+prefill                                        violations 0 (expected 0)
+prefill count=32 rows=1024 pos<=4095           max_abs_err 1.045e-3 max|ref| 4.723e-1 rel 2.213e-3
+prefill fp16                                   violations 0 (expected 0)
+prefill fp16 kv count=64 rows=1                max_abs_err 9.042e-4 max|ref| 2.597e-1 rel 3.481e-3
+prefill fp16                                   violations 0 (expected 0)
+prefill fp16 kv count=16 rows=16               max_abs_err 2.027e-3 max|ref| 9.985e-1 rel 2.030e-3
+decode fp16                                    violations 0 (expected 0)
+decode fp16 kv                                 max_abs_err 9.042e-4 max|ref| 2.597e-1 rel 3.481e-3
+prefill rows fp16 kv                           max_abs_err 2.027e-3 max|ref| 9.985e-1 rel 2.030e-3
+verify row                                     violations 0 (expected 0)
+rows kernel vs per-row launch rows=2 past=40 (1218/12288 words differ)
+rows kernel vs per-row launch rows=2 past=40 (1218/12288 words differ) max_abs_err 9.766e-4 max|ref| 3.496e-1 rel 2.793e-3
+verify row                                     violations 0 (expected 0)
+rows kernel vs per-row launch rows=3 past=40 (1874/18432 words differ)
+rows kernel vs per-row launch rows=3 past=40 (1874/18432 words differ) max_abs_err 9.766e-4 max|ref| 3.262e-1 rel 2.994e-3
+verify row                                     violations 0 (expected 0)
+rows kernel vs per-row launch rows=5 past=40 (2968/30720 words differ)
+rows kernel vs per-row launch rows=5 past=40 (2968/30720 words differ) max_abs_err 9.766e-4 max|ref| 3.066e-1 rel 3.185e-3
+prefill                                        violations 0 (expected 0)
+prefill count=2048 rows=1 pos<=262143          max_abs_err 1.220e-4 max|ref| 5.043e-2 rel 2.419e-3
+prefill                                        violations 0 (expected 0)
+decode                                         violations 0 (expected 0)
+prefill count=2048 rows=1 pos<=262143 decode   max_abs_err 1.220e-4 max|ref| 5.043e-2 rel 2.419e-3
+prefill count=2048 rows=1 pos<=262143 decode==prefill max_abs_err 7.629e-6 max|ref| 5.054e-2 rel 1.510e-4
+indexer at 65536 blocks (2 groups of 32768): score buffer 131072 B flat; steady state 172.2 us = block_scores 92.9 + select 71.2 + project/norm/append 8.1 (2066.0 us/token across 12 layers, limit 2900); cold cache 446.3 us (5355.1 us/token, limit 7200)
+decode row vs warp-scalar prefill, list 0: 0 of 12288 bytes differ
+decode row vs warp-scalar prefill, list 1: 0 of 12288 bytes differ
+decode row split                               violations 0 (expected 0)
+decode row split list 0                        max_abs_err 1.213e-4 max|ref| 4.579e-2 rel 2.649e-3
+decode row split                               4 of 6144 outputs differ from the streaming row, worst 1.907e-6 rel 4.156e-5
+decode row split masked                        violations 2 (expected 2)
+decode row split masked list 1                 max_abs_err 1.215e-4 max|ref| 4.536e-2 rel 2.678e-3
+decode row split masked                        2 of 6144 outputs differ from the streaming row, worst 3.815e-6 rel 8.401e-5
+attn_decode flatness pos=4095 count=2051: 47.42 us
+attn_decode flatness pos=32767 count=2051: 47.43 us
+attn_decode flatness pos=131071 count=2051: 47.43 us
+attn_decode flatness pos=262143 count=2051: 47.42 us
+indexer at 1024 blocks (1 groups of 1024): score buffer 131072 B flat; steady state 33.1 us = block_scores 8.7 + select 14.5 + project/norm/append 9.9 (397.2 us/token across 12 layers, limit 2900); cold cache 38.6 us (463.3 us/token, limit 7200)
+indexer at 8192 blocks (1 groups of 8192): score buffer 131072 B flat; steady state 41.1 us = block_scores 13.7 + select 17.6 + project/norm/append 9.8 (493.6 us/token across 12 layers, limit 2900); cold cache 68.7 us (824.1 us/token, limit 7200)
+indexer at 32768 blocks (1 groups of 32768): score buffer 131072 B flat; steady state 92.5 us = block_scores 46.5 + select 36.0 + project/norm/append 9.9 (1109.9 us/token across 12 layers, limit 2900); cold cache 235.0 us (2820.1 us/token, limit 7200)
+S=4096 budget=2048: indexer selected 2048 tokens of 4096 visible
+prefill                                        violations 0 (expected 0)
+prefill count=2051 rows=1 pos<=4095            max_abs_err 1.216e-4 max|ref| 5.141e-2 rel 2.366e-3
+prefill                                        violations 0 (expected 0)
+decode                                         violations 0 (expected 0)
+prefill count=2051 rows=1 pos<=4095 decode     max_abs_err 1.216e-4 max|ref| 5.141e-2 rel 2.366e-3
+prefill count=2051 rows=1 pos<=4095 decode==prefill max_abs_err 1.221e-4 max|ref| 5.151e-2 rel 2.370e-3
+attn_decode count=2051 pos=4095: 47.3 us per launch (23.1 ns/key, median of 7 samples of 4)
+indexer_scores S=4096 rows=1: 38.5 us per launch
+attn_prefill count=2048 rows=256: 1129.3 us per launch = 4.41 us/token/layer
+indexer selection vs reference, rows=1         entries 2051, selected 2048, set_difference 0, list_order 0
+indexer selection vs reference, rows=64        entries 131264, selected 131168, set_difference 0, list_order 0
+indexer selection vs reference, rows=256       entries 525056, selected 524672, set_difference 0, list_order 388
+union batch visible=2051 rows=8 union=2051 last_row=2051 ratio 1.000
+union prefill vs per-row: max_abs 2.441e-4 against 6.809e-4 (fp16 P + bf16 out)
+union batch visible=2052 rows=8 union=2051 last_row=2048 ratio 1.001
+union prefill vs per-row: max_abs 2.441e-4 against 6.685e-4 (fp16 P + bf16 out)
+union batch visible=2100 rows=8 union=2079 last_row=2048 ratio 1.015
+union prefill vs per-row: max_abs 2.441e-4 against 6.809e-4 (fp16 P + bf16 out)
+row mask rows=1 union=64 budget=2048 union/budget 0.031 selected/row=64
+row mask prefill vs per-row oracle             max_abs_err 4.868e-4 max|ref| 2.468e-1 rel 1.973e-3
+row mask: union-only differs by max_abs 2.532e-1 (must be nonzero)
+row mask rows=64 union=1781 budget=2048 union/budget 0.870 selected/row=64
+row mask prefill vs per-row oracle             max_abs_err 1.011e-3 max|ref| 3.321e-1 rel 3.045e-3
+row mask: union-only differs by max_abs 3.347e-1 (must be nonzero)
+row mask rows=256 union=2048 budget=2048 union/budget 1.000 selected/row=64
+row mask prefill vs per-row oracle             max_abs_err 9.921e-4 max|ref| 3.719e-1 rel 2.668e-3
+row mask: union-only differs by max_abs 3.630e-1 (must be nonzero)
+per-tile rows=16 tiles=1 widest=804 union=2048 selected/row=64
+per-tile key lists vs per-row oracle           max_abs_err 9.826e-4 max|ref| 3.852e-1 rel 2.551e-3
+per-tile rows=32 tiles=2 widest=816 union=2048 selected/row=64
+per-tile key lists vs per-row oracle           max_abs_err 9.685e-4 max|ref| 3.290e-1 rel 2.944e-3
+per-tile rows=32 tiles=2 widest=816 union=2048 selected/row=64
+per-tile key lists vs per-row oracle           max_abs_err 9.685e-4 max|ref| 3.290e-1 rel 2.944e-3
+indexer score buffer at 4096 tokens (1024 blocks): 131072 B for one row, 33554432 B at 256 rows (old shape would be 1048576 B)
+indexer score buffer at 32768 tokens (8192 blocks): 131072 B for one row, 33554432 B at 256 rows (old shape would be 8388608 B)
+indexer score buffer at 262144 tokens (65536 blocks): 131072 B for one row, 33554432 B at 256 rows (old shape would be 67108864 B)
+indexer block scores (last 8192-block group): max_abs_diff 3.178e-3 at row 2 block 36238 (kernel 3.2009e0 oracle 3.2040e0)
+indexer operands: pooled 62/5242880 differ, queries 2/1536 differ
+indexer selection (real shapes)                entries 6153, selected 6149, set_difference 0, list_order 8
+query 0: selected 2050 tokens, first 61412, last -1
+query 1: selected 2051 tokens, first 112232, last 163838
+query 2: selected 2048 tokens, first 148748, last -1

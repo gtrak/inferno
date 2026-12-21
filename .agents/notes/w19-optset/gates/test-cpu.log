@@ -1,0 +1,66 @@
+test-cpu
++- run test stderr
+forward arena: 280088576 B at 448 tokens (the same buffers summed: 528527872 B), 401408 B/token, 100257792 B once
+safetensors: unsupported dtype F16
+safetensors: weight: 11 bytes for 6 bf16 elements
+safetensors: synthetic.safetensors: b starts at 115, expected 117
+safetensors: long.safetensors: 1 trailing bytes
+safetensors: deep: rank 6 is too deep
+nvfp4 fixture: 32 codes match, widest error 0.9519 steps
+in-place stage 1280x2560: 6400 tiles read in place reproduce the fragment image exactly
+in-place stage 2560x640: 3200 tiles read in place reproduce the fragment image exactly
+in-place stage 64x128: 16 tiles read in place reproduce the fragment image exactly
+in-place map 1280x2560: bijective over 8 tiles per window, inverse exact
+in-place map 2560x640: bijective over 8 tiles per window, inverse exact
+hc8 whitelist (down): 97 tensors, 635699200 B bf16 -> 337715200 B hc8 (297984000 B saved a token window)
+hc8 whitelist (up): 97 tensors, 635699200 B bf16 -> 337715200 B hc8 (297984000 B saved a token window)
+hc8 whitelist (both): 194 tensors, 1271398400 B bf16 -> 675430400 B hc8 (595968000 B saved a token window)
+config: cannot parse: MissingField
+dense fp8:   self_attn.q_proj x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0261 relative, bound 0.0625
+dense fp8:   self_attn.k_proj x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0261 relative, bound 0.0625
+dense fp8:   self_attn.v_proj x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0260 relative, bound 0.0625
+dense fp8:   self_attn.o_proj x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0261 relative, bound 0.0625
+dense fp8:   linear_attn.in_proj_qkv x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0260 relative, bound 0.0625
+dense fp8:   linear_attn.in_proj_z x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0261 relative, bound 0.0625
+dense fp8:   linear_attn.out_proj x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0261 relative, bound 0.0625
+dense fp8:   mlp.shared_expert.gate_proj x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0260 relative, bound 0.0625
+dense fp8:   mlp.shared_expert.up_proj x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0261 relative, bound 0.0625
+dense fp8:   mlp.shared_expert.down_proj x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0261 relative, bound 0.0625
+dense fp8:   lm_head x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0260 relative, bound 0.0625
+dense fp8 control: truncation reaches 1.3714 of the e4m3 bound
+dense fp8 matmul: worst 0.1063 of the e4m3 bound, rms 0.0267 of the product, bound 0.0625
+dense fp8: 301 tensors, 7090995200 B bf16 -> 3545497600 B e4m3 + 5220352 B scales (0.5007 of the source), peak 636692480 B, convert 16620.7 ms, hash 1822.9 ms, nothing written
+dense fp8:   self_attn.q_proj x12: 754974720 B bf16 -> 377487360 B e4m3 + 589824 B scales
+dense fp8:   self_attn.k_proj x12: 31457280 B bf16 -> 15728640 B e4m3 + 24576 B scales
+dense fp8:   self_attn.v_proj x12: 31457280 B bf16 -> 15728640 B e4m3 + 24576 B scales
+dense fp8:   self_attn.o_proj x12: 377487360 B bf16 -> 188743680 B e4m3 + 122880 B scales
+dense fp8:   linear_attn.in_proj_qkv x36: 1887436800 B bf16 -> 943718400 B e4m3 + 1474560 B scales
+dense fp8:   linear_attn.in_proj_z x36: 1132462080 B bf16 -> 566231040 B e4m3 + 884736 B scales
+dense fp8:   linear_attn.out_proj x36: 1132462080 B bf16 -> 566231040 B e4m3 + 368640 B scales
+dense fp8:   mlp.shared_expert.gate_proj x48: 157286400 B bf16 -> 78643200 B e4m3 + 122880 B scales
+dense fp8:   mlp.shared_expert.up_proj x48: 157286400 B bf16 -> 78643200 B e4m3 + 122880 B scales
+dense fp8:   mlp.shared_expert.down_proj x48: 157286400 B bf16 -> 78643200 B e4m3 + 491520 B scales
+dense fp8:   lm_head x1: 1271398400 B bf16 -> 635699200 B e4m3 + 993280 B scales
+dense fp8: hash 30a434fcbf59556fde6afba7807624f1f4c848a65130312fa68e1c1dfde9f23d
+dense fp8:   self_attn.q_proj x377487360: worst 2.8739e-2 against its bound 5.1025e-2 (1.00000040 of the bound), rms 0.0268 relative, bound 0.0625
+dense fp8:   self_attn.k_proj x15728640: worst 1.6462e-2 against its bound 1.9531e-2 (1.00000010 of the bound), rms 0.0270 relative, bound 0.0625
+dense fp8:   self_attn.v_proj x15728640: worst 3.2924e-2 against its bound 6.6895e-2 (1.00000020 of the bound), rms 0.0271 relative, bound 0.0625
+dense fp8:   self_attn.o_proj x188743680: worst 4.7433e-2 against its bound 5.8838e-2 (1.00000020 of the bound), rms 0.0268 relative, bound 0.0625
+dense fp8:   linear_attn.in_proj_qkv x943718400: worst 4.9107e-2 against its bound 7.1777e-2 (1.00000040 of the bound), rms 0.0269 relative, bound 0.0625
+dense fp8:   linear_attn.in_proj_z x566231040: worst 3.1808e-2 against its bound 4.4678e-2 (1.00000040 of the bound), rms 0.0268 relative, bound 0.0625
+dense fp8:   linear_attn.out_proj x566231040: worst 4.2969e-2 against its bound 5.9082e-2 (1.00000040 of the bound), rms 0.0272 relative, bound 0.0625
+dense fp8:   mlp.shared_expert.gate_proj x78643200: worst 2.1205e-2 against its bound 3.9307e-2 (1.00000020 of the bound), rms 0.0268 relative, bound 0.0625
+dense fp8:   mlp.shared_expert.up_proj x78643200: worst 1.5206e-2 against its bound 2.6001e-2 (1.00000010 of the bound), rms 0.0268 relative, bound 0.0625
+dense fp8:   mlp.shared_expert.down_proj x78643200: worst 2.0089e-2 against its bound 3.1250e-2 (1.00000010 of the bound), rms 0.0267 relative, bound 0.0625
+dense fp8:   lm_head x635699200: worst 8.0915e-3 against its bound 1.2756e-2 (1.00000040 of the bound), rms 0.0267 relative, bound 0.0625
+chunked vs recurrent: core_out 4.354e-7, state 3.179e-7 (scaled)
+requant grid: 7620 weight values bit-identical, 508 signed zeros
+integer dot: 4096 blocks, 0 order mismatches; off-grid control 2882/4096 blocks disagree between two orders
+real requant: 14745600 checkpoint weights, 0 non-zero mismatches, 619783 signed zeros (4.20 %)
+gate/up (N=640 K=2560): 2560 products
+  arm 1 int8 weights x f32 activation: 0 differing bits, rel rms 0.000e0
+  arm 2 int8 weights x Q8_1 activation: worst 3.314e-2 against its bound 6.509e-1 (5.1 %), rel rms 7.616e-3
+down (N=2560 K=640): 10240 products
+  arm 1 int8 weights x f32 activation: 0 differing bits, rel rms 0.000e0
+  arm 2 int8 weights x Q8_1 activation: worst 1.067e-2 against its bound 1.332e-1 (8.0 %), rel rms 6.717e-3
+block scale placement: 102342 blocks; worst relative error block 8.047e-8 element 1.653e-4; rms block 8.465e-8 element 1.592e-7 (1.9x); element nearer in 64.6 % of blocks

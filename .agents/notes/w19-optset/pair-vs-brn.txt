@@ -1,0 +1,7 @@
+rows 25500 chunks 100 control KLD mean 0.05581 median 0.012124 p99 0.6576 max 12.1328
+
+arm         KLDmean  delta      med_d     SErow    SEchunk   z     boot95%CI              trim5%    chunks>0  top1flips  |dnll|med  |dkld|med  verdict
+both        0.05622  +0.000408 -1.29e-06  0.000507 0.000567 +0.72 [-0.00069,+0.00151] +0.00023   55/100   1117     1.582e-02  3.741e-03   ACCEPT (CI includes 0)
+down        0.05522  -0.000584 +2.19e-07  0.000490 0.000510 -1.14 [-0.00163,+0.00041] -0.00010   45/100   1065     1.469e-02  3.373e-03   ACCEPT (CI includes 0)
+
+notes: delta = arm - control per row; SEchunk from the 100 chunk means; boot95%CI = deterministic 2000-resample chunk bootstrap of the mean delta; |dnll|med / |dkld|med are per-row medians of absolute changes (response size).
