@@ -2279,3 +2279,20 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
 - Progression: 95.89 (W16-SERVED2, 12-20 13:00) → 99.18 (W17-SERVED3, 03:35) → **100.35** (06:25).
   vs basalt: their prose 101.8–102.7 — we are ~1.5–2.3 t/s behind their prose; their structured 161–184.5
   vs our auto 75.33; our raw 53.10 vs their 58.7–59.6.
+
+## 12:35 (12-21) — W18-FIXED2 merged (ff to 209c52d): moe_route_resolve rows union build division-free — device −0.15 (rows 3), wall k=1 −0.177 / k=2 −0.002 (unresolved) / k=4 −0.467
+
+- Attribution (fresh, trunk 4c607b6, 4-rank bracketed): `moe_route_resolve` fixed +0.177 (36 regs/0
+  spills — NOT spills: the rows path ran a runtime-`top_k` division/modulo per `j` inside the rank loop
+  (~160 SASS instr/iter) plus two extra O(N²) scans in one warp); `gemv_q8_rows_shared_f16` fixed +0.113
+  (0 spills; prefetch hypothesis refuted — adding CCTL.E.PF2 changed nothing, kernel at 77–92 % of
+  448 GB/s); `model_cast_f32_bf16` +0.044 is instrument-dominated (13 × 2.85 µs bracket = 0.037; real
+  ~0.007 ms).
+- Landed 0ab8398: row-major index order, merged leader/count scan, dropped s_rank/s_start/s_count
+  (smem 3024→1296 B), one barrier fewer, bit-identical; 8610c6f fixture fix (overlap union < pairs).
+- Device: rows 2 0.433→0.335 (−0.098), rows 3 0.513→0.355 (−0.158); clean verify forward (tokens=3)
+  resolver 0.371→0.180 (−0.191), whole forward 28.63→28.48 (−0.150). **Walls: k=1 −0.177, k=2 −0.002
+  (null-pair control +0.048/−0.110 → unresolved, not a win), k=4 −0.467.**
+- Gates all green (test_moe_shard 35/0 incl. rows 2/3/5/9, identity k=3, digest ×2, ids, burst
+  −0.035 ms/tok noise, test-cpu, host lib 215, fmt). **Projected B 100.35 → 100.43 (wall) / ~100.9
+  (device plane)**; structured auto ~67.2. W18-BASEROOM on the lock now (base step room).
