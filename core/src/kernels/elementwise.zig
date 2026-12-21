@@ -32,6 +32,7 @@ const kernel = @import("../hw/kernel.zig");
 const generated_cubins = @import("generated_cubins");
 
 const fixtures = @import("../ref/fixtures.zig");
+const hyper_hc8 = @import("../weights/hyper_hc8.zig");
 const quant = @import("../weights/quant.zig");
 const ref_hc = @import("../ref/hc.zig");
 const ref_ops = @import("../ref/ops.zig");
@@ -72,6 +73,11 @@ const name_hyper_down_bf16_rows5 = "ew_hyper_down_bf16_rows5";
 const name_hyper_up_bf16_rows = "ew_hyper_up_bf16_rows";
 const name_hyper_up_bf16_rows_streams4 = "ew_hyper_up_bf16_rows_streams4";
 const name_hyper_up_bf16_rows3_streams4 = "ew_hyper_up_bf16_rows3_streams4";
+const name_hyper_down_hc8 = "ew_hyper_down_hc8";
+const name_hyper_up_hc8 = "ew_hyper_up_hc8";
+const name_hyper_down_hc8_rows = "ew_hyper_down_hc8_rows";
+const name_hyper_up_hc8_rows = "ew_hyper_up_hc8_rows";
+const name_hyper_hc8_dequant_bf16 = "ew_hyper_hc8_dequant_bf16";
 const name_silu_mul = "ew_silu_mul";
 const name_sigmoid_gate = "ew_sigmoid_gate";
 const name_softmax = "ew_softmax_rows";
@@ -113,6 +119,12 @@ const norm_group_max: u32 = norm_columns_max;
 
 /// Largest `hc_lowrank` the hyper-connection block is compiled for.
 const hyper_lowrank_max: u32 = 1024;
+
+/// Contracted elements sharing one fp16 scale in the `hc8` hyper-mix format,
+/// mirrored from `elementwise.cu`'s `hyper_hc8_block` and
+/// `weights/hyper_hc8.zig`'s `block_elements`: the three must agree or the
+/// scale a kernel reads is a different block's.
+const hyper_hc8_block: u32 = 32;
 
 /// The `activation` code the kernels take, from `ops.Activation`'s order.
 fn activationCode(activation: ref_ops.Activation) i32 {
@@ -290,9 +302,13 @@ pub const HyperShape = struct {
 pub const WeightDtype = enum(u8) {
     f32 = 0,
     bf16 = 1,
+    /// int8 codes with one fp16 scale per `hyper_hc8_block` contracted
+    /// elements (`weights/hyper_hc8.zig`): the two mix matrices' format, read
+    /// from `mix_down_scales` / `mix_up_scales` beside the two code pointers.
+    hc8 = 2,
 
     fn check(self: WeightDtype) void {
-        assert(@intFromEnum(self) <= @intFromEnum(WeightDtype.bf16));
+        assert(@intFromEnum(self) <= @intFromEnum(WeightDtype.hc8));
         assert(@sizeOf(WeightDtype) == 1);
     }
 };
@@ -307,8 +323,20 @@ pub const HyperTensors = struct {
     inject_weight: cuda_driver.DevicePtr,
     mixed: cuda_driver.DevicePtr,
     injection: cuda_driver.DevicePtr,
-    /// `weights` says how the four weight pointers are read.
-    weights: WeightDtype = .f32,
+    /// How each of the two mix weight pointers is read. The decode split runs
+    /// the two weight-carrying phases separately, so the matrices are
+    /// independent: `INFERNO_HYPER_HC8` converts the `down` matrices and leaves
+    /// the `up` matrices bf16 (`weights/hyper_hc8.zig`). For `.hc8` the pointer
+    /// is int8 codes and the scales pointer beside it the fp16 block scales; the
+    /// norm and injection weights stay bf16 either way (they are 20 KB a block
+    /// and are not the read). Every prefill form reads both as bf16, which is
+    /// `bothBf16`.
+    mix_down_weights: WeightDtype = .f32,
+    mix_up_weights: WeightDtype = .f32,
+    /// fp16 block scales of `mix_down` / `mix_up`, matched element for element:
+    /// `[rows][cols / hyper_hc8_block]`. Zero unless that matrix is `.hc8`.
+    mix_down_scales: cuda_driver.DevicePtr = 0,
+    mix_up_scales: cuda_driver.DevicePtr = 0,
     /// The decode split's `up` phase also writes the mean rounded to bf16 here,
     /// when the caller's next kernel reads bf16 instead of launching a cast.
     /// Zero unless `launchHyperMixDecode` is the form the launch takes; the
@@ -322,7 +350,21 @@ pub const HyperTensors = struct {
         assert(self.mix_up != 0);
         assert(self.mixed != 0);
         assert((self.inject_weight == 0) == (self.injection == 0));
-        self.weights.check();
+        self.mix_down_weights.check();
+        self.mix_up_weights.check();
+        // A scale pointer belongs to the hc8 format and to nothing else: a
+        // bf16 or f32 matrix with one set would be a caller that built the
+        // tensor record for one layout and launched another.
+        assert((self.mix_down_scales != 0) == (self.mix_down_weights == .hc8));
+        assert((self.mix_up_scales != 0) == (self.mix_up_weights == .hc8));
+    }
+
+    /// Whether both mix matrices are bf16, which is what every form other than
+    /// the decode split reads: the prefill forms keep their bf16 kernels and
+    /// `widenHyperMixHc8` has already widened a converted matrix into the exec's
+    /// mirror.
+    pub fn bothBf16(self: HyperTensors) bool {
+        return self.mix_down_weights == .bf16 and self.mix_up_weights == .bf16;
     }
 };
 
@@ -417,6 +459,14 @@ pub const Kernels = struct {
     /// depth, one single-tile body with nine blocks a SM (`__launch_bounds__
     /// (128, 9)`), 56 registers, 0 spills.
     hyper_up_bf16_rows3_streams4: kernel.Function,
+    /// The `hc8` (int8 codes + fp16 block scale) forms of the decode split's
+    /// two weight-carrying phases, one-token and row-batched, plus the widen
+    /// the prefill forms read a converted mix matrix through.
+    hyper_down_hc8: kernel.Function,
+    hyper_up_hc8: kernel.Function,
+    hyper_down_hc8_rows: kernel.Function,
+    hyper_up_hc8_rows: kernel.Function,
+    hyper_hc8_dequant_bf16: kernel.Function,
     silu_mul: kernel.Function,
     sigmoid_gate: kernel.Function,
     softmax: kernel.Function,
@@ -465,6 +515,11 @@ pub const Kernels = struct {
             .hyper_up_bf16_rows = entry.hyper_up_bf16_rows,
             .hyper_up_bf16_rows_streams4 = entry.hyper_up_bf16_rows_streams4,
             .hyper_up_bf16_rows3_streams4 = entry.hyper_up_bf16_rows3_streams4,
+            .hyper_down_hc8 = entry.hyper_down_hc8,
+            .hyper_up_hc8 = entry.hyper_up_hc8,
+            .hyper_down_hc8_rows = entry.hyper_down_hc8_rows,
+            .hyper_up_hc8_rows = entry.hyper_up_hc8_rows,
+            .hyper_hc8_dequant_bf16 = entry.hyper_hc8_dequant_bf16,
             .silu_mul = entry.silu_mul,
             .sigmoid_gate = entry.sigmoid_gate,
             .softmax = entry.softmax,
@@ -539,6 +594,11 @@ const EntryPoints = struct {
     hyper_up_bf16_rows: kernel.Function,
     hyper_up_bf16_rows_streams4: kernel.Function,
     hyper_up_bf16_rows3_streams4: kernel.Function,
+    hyper_down_hc8: kernel.Function,
+    hyper_up_hc8: kernel.Function,
+    hyper_down_hc8_rows: kernel.Function,
+    hyper_up_hc8_rows: kernel.Function,
+    hyper_hc8_dequant_bf16: kernel.Function,
     silu_mul: kernel.Function,
     sigmoid_gate: kernel.Function,
     softmax: kernel.Function,
@@ -598,6 +658,13 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         ),
         .hyper_up_bf16_rows3_streams4 = try module.function(
             name_hyper_up_bf16_rows3_streams4,
+        ),
+        .hyper_down_hc8 = try module.function(name_hyper_down_hc8),
+        .hyper_up_hc8 = try module.function(name_hyper_up_hc8),
+        .hyper_down_hc8_rows = try module.function(name_hyper_down_hc8_rows),
+        .hyper_up_hc8_rows = try module.function(name_hyper_up_hc8_rows),
+        .hyper_hc8_dequant_bf16 = try module.function(
+            name_hyper_hc8_dequant_bf16,
         ),
         .silu_mul = try module.function(name_silu_mul),
         .sigmoid_gate = try module.function(name_sigmoid_gate),
@@ -1597,7 +1664,7 @@ fn hyperParameters(
     tensors.check();
     shape.check();
     assert(epsilon > 0.0);
-    assert(tensors.weights == .bf16);
+    assert(tensors.bothBf16());
 
     return .{
         .input = tensors.input,
@@ -1632,7 +1699,7 @@ pub fn launchHyperMixBf16(
 ) kernel.KernelError!void {
     tensors.check();
     shape.check();
-    assert(tensors.weights == .bf16);
+    assert(tensors.bothBf16());
     assert(epsilon > 0.0);
     assert(tensors.mixed_bf16 == 0);
 
@@ -1656,7 +1723,7 @@ pub fn launchHyperMixFusedBf16(
 ) kernel.KernelError!void {
     tensors.check();
     shape.check();
-    assert(tensors.weights == .bf16);
+    assert(tensors.bothBf16());
     assert(epsilon > 0.0);
     assert(tensors.mixed_bf16 == 0);
 
@@ -1685,7 +1752,7 @@ pub fn launchHyperMixTiled(
 ) kernel.KernelError!void {
     tensors.check();
     shape.check();
-    assert(tensors.weights == .bf16);
+    assert(tensors.bothBf16());
     assert(hyperTiledFits(shape));
     assert(tensors.mixed_bf16 == 0);
 
@@ -1724,7 +1791,7 @@ pub fn launchHyperMixGemm(
 ) kernel.KernelError!void {
     tensors.check();
     shape.check();
-    assert(tensors.weights == .bf16);
+    assert(tensors.bothBf16());
     assert(hyperGemmFits(shape));
     assert(tensors.mixed_bf16 == 0);
 
@@ -1793,7 +1860,7 @@ pub fn launchHyperMixMmaForm(
 ) kernel.KernelError!void {
     tensors.check();
     shape.check();
-    assert(tensors.weights == .bf16);
+    assert(tensors.bothBf16());
     assert(hyperMmaFits(shape));
     assert(tensors.mixed_bf16 == 0);
 
@@ -1866,7 +1933,7 @@ fn launchHyperMixMmaSingle(
 ) kernel.KernelError!void {
     tensors.check();
     shape.check();
-    assert(tensors.weights == .bf16);
+    assert(tensors.bothBf16());
     assert(hyperMmaFits(shape));
     assert(tensors.mixed_bf16 == 0);
 
@@ -1932,7 +1999,7 @@ pub fn launchHyperMixMmaFused(
 ) kernel.KernelError!void {
     tensors.check();
     shape.check();
-    assert(tensors.weights == .bf16);
+    assert(tensors.bothBf16());
     assert(hyperMmaFits(shape));
     assert(tensors.mixed_bf16 == 0);
 
@@ -2022,8 +2089,9 @@ pub fn hyperScratchRowsBytes(
     return @as(u64, rows) * hyperScratchBytes(hidden, streams, lowrank);
 }
 
-/// Launches the three-phase decode split of `ew_hyper_mix_bf16` over one token
-/// (`launchHyperMixDecodeRows` is the same launches, one per row of a verify).
+/// Launches the three-phase decode split of the hyper-connection mix over one
+/// token (`launchHyperMixDecodeRows` is the same launches over a verify's
+/// rows).
 ///
 /// The fused kernel is one block per token; at decode that one block streams
 /// two 6.55 MB mix matrices through one SM. The split runs the same phase
@@ -2037,6 +2105,15 @@ pub fn hyperScratchRowsBytes(
 /// only what the norm produced; `up` gives each column of the mixed mean a
 /// warp with all `streams` of its dots in that warp, so the mean is a register
 /// combine rather than a fourth launch.
+///
+/// Each of the two weight-carrying phases dispatches on its own matrix's
+/// format: a checkpoint BF16 matrix is read where it lies, and an `hc8` matrix
+/// is read as int8 codes with one fp16 scale per 32 contracted elements
+/// (`weights/hyper_hc8.zig`, `INFERNO_HYPER_HC8`). The two matrices of one
+/// block may differ (the arm converts the `down` matrices and leaves the `up`
+/// matrices bf16), which is why `launchHyperDownPhase` / `launchHyperUpPhase`
+/// own the two dispatches. The norm and injection weights stay bf16 either
+/// way; the arithmetic on the operands is the same per-output dot order.
 ///
 /// The grids are the measured ones: 324 blocks of one warp for `down` lands
 /// nine blocks on each of the 36 SMs, and `up`'s 640 blocks of four warps hold
@@ -2054,123 +2131,25 @@ pub fn launchHyperMixDecode(
     tensors.check();
     shape.check();
     scratch.check();
-    assert(tensors.weights == .bf16);
-    assert(shape.tokens == 1);
     assert(epsilon > 0.0);
+    assert(shape.tokens == 1);
+    // The two weight-carrying phases are dispatched separately by
+    // `launchHyperDownPhase` / `launchHyperUpPhase`, so the two matrices may be
+    // in different formats: the arm converts the `down` matrices and leaves the
+    // `up` matrices bf16 (`weights/hyper_hc8.zig`). `f32` is the fixture's form
+    // and never reaches the decode split (`launchHyperMix` is its kernel).
+    assert(tensors.mix_down_weights != .f32);
+    assert(tensors.mix_up_weights != .f32);
 
-    const hyper = shape.hyper();
-    assert(hyper > 0);
-    // One block per `down` row of one warp: `lowrank` silu rows, then one
-    // injection row per stream when the block has an injection weight (the
-    // final mixer has none and asks for no rows).
-    const inject_rows: u32 = if (tensors.inject_weight != 0) shape.streams else 0;
-    const down_blocks = shape.lowrank + inject_rows;
-    // One warp per column of `hidden`, `hyper_up_warps` warps a block.
-    const up_blocks = std.math.divCeil(u32, shape.hidden, hyper_up_warps) catch
-        unreachable;
-    assert(down_blocks > 0);
-    assert(up_blocks > 0);
-    assert(hyper_up_warps > 0);
-
-    {
-        var input = tensors.input;
-        var norm_weight = tensors.norm_weight;
-        var normed = scratch.normed;
-        var hidden: i32 = @intCast(shape.hidden);
-        var streams: i32 = @intCast(shape.streams);
-        var variance_epsilon = epsilon;
-        var parameters = [_]?*anyopaque{
-            @ptrCast(&input),
-            @ptrCast(&norm_weight),
-            @ptrCast(&normed),
-            @ptrCast(&hidden),
-            @ptrCast(&streams),
-            @ptrCast(&variance_epsilon),
-        };
-        assert(parameters.len == 6);
-        try kernels.hyper_norm_bf16.launch(
-            .{ shape.streams, 1, 1 },
-            .{ norm_threads, 1, 1 },
-            normSharedBytes(),
-            stream,
-            parameters[0..],
-        );
-    }
-    {
-        var normed = scratch.normed;
-        var mix_down = tensors.mix_down;
-        var inject_weight = tensors.inject_weight;
-        var lowrank_values = scratch.lowrank;
-        var injection = tensors.injection;
-        var hyper_arg: i32 = @intCast(hyper);
-        var lowrank_arg: i32 = @intCast(shape.lowrank);
-        var streams: i32 = @intCast(shape.streams);
-        var parameters = [_]?*anyopaque{
-            @ptrCast(&normed),
-            @ptrCast(&mix_down),
-            @ptrCast(&inject_weight),
-            @ptrCast(&lowrank_values),
-            @ptrCast(&injection),
-            @ptrCast(&hyper_arg),
-            @ptrCast(&lowrank_arg),
-            @ptrCast(&streams),
-        };
-        assert(parameters.len == 8);
-        try kernels.hyper_down_bf16.launch(
-            .{ down_blocks, 1, 1 },
-            .{ hyper_warp, 1, 1 },
-            hyperDownSharedBytes(),
-            stream,
-            parameters[0..],
-        );
-    }
-    {
-        var lowrank_values = scratch.lowrank;
-        var mix_up = tensors.mix_up;
-        var normed = scratch.normed;
-        var mixed = tensors.mixed;
-        var mixed_bf16 = tensors.mixed_bf16;
-        var lowrank_arg: i32 = @intCast(shape.lowrank);
-        var hidden: i32 = @intCast(shape.hidden);
-        var streams: i32 = @intCast(shape.streams);
-        var parameters = [_]?*anyopaque{
-            @ptrCast(&lowrank_values),
-            @ptrCast(&mix_up),
-            @ptrCast(&normed),
-            @ptrCast(&mixed),
-            @ptrCast(&mixed_bf16),
-            @ptrCast(&lowrank_arg),
-            @ptrCast(&hidden),
-            @ptrCast(&streams),
-        };
-        assert(parameters.len == 8);
-        // The four-stream shape - the checkpoint's - takes the entry bound to
-        // it: the general one carries every stream count in one function and
-        // pays the eight-stream instantiation's register count for it (80
-        // against 54, six blocks a SM against nine).
-        if (shape.streams == hyper_up_streams) {
-            try kernels.hyper_up_bf16_streams4.launch(
-                .{ up_blocks, 1, 1 },
-                .{ hyper_up_warps * hyper_warp, 1, 1 },
-                0,
-                stream,
-                parameters[0..],
-            );
-        } else {
-            try kernels.hyper_up_bf16.launch(
-                .{ up_blocks, 1, 1 },
-                .{ hyper_up_warps * hyper_warp, 1, 1 },
-                0,
-                stream,
-                parameters[0..],
-            );
-        }
-    }
+    try launchHyperNormPhase(kernels, stream, tensors, shape, epsilon, scratch);
+    try launchHyperDownPhase(kernels, stream, tensors, shape, scratch);
+    try launchHyperUpPhase(kernels, stream, tensors, shape, scratch);
 }
 
 /// Launches the three-phase decode split over every token row of `shape`:
 /// **one launch a phase**, the row-batched form (`ew_hyper_norm_bf16_rows`,
-/// `ew_hyper_down_bf16_rows`, `ew_hyper_up_bf16_rows`).
+/// `ew_hyper_down_bf16_rows`, `ew_hyper_up_bf16_rows` over bf16, and their
+/// `hc8` spellings over the converted format).
 ///
 /// A speculative verify - `k + 1` rows of 2..5 inside the decode form - used to
 /// run the one-token split once per row: at two rows that read each 6.55 MB mix
@@ -2205,157 +2184,468 @@ pub fn launchHyperMixDecodeRows(
     tensors.check();
     shape.check();
     scratch.check();
-    assert(tensors.weights == .bf16);
     assert(epsilon > 0.0);
+    assert(tensors.mix_down_weights != .f32);
+    assert(tensors.mix_up_weights != .f32);
 
     if (shape.tokens == 1) {
         return launchHyperMixDecode(kernels, stream, tensors, shape, epsilon, scratch);
     }
+    try launchHyperNormPhaseRows(kernels, stream, tensors, shape, epsilon, scratch);
+    try launchHyperDownPhase(kernels, stream, tensors, shape, scratch);
+    try launchHyperUpPhase(kernels, stream, tensors, shape, scratch);
+}
+
+/// One `ew_hyper_norm_bf16` launch: the grouped per-stream norm every decode
+/// form of the hyper mix begins with. It reads the **f32** activation stream
+/// and the bf16 per-stream norm weight, neither of which the mix format
+/// changes, so the bf16 and hc8 splits share this one spelling.
+fn launchHyperNormPhase(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    tensors: HyperTensors,
+    shape: HyperShape,
+    epsilon: f32,
+    scratch: HyperScratch,
+) kernel.KernelError!void {
+    assert(tensors.input != 0);
+    assert(scratch.normed != 0);
+    assert(shape.streams > 0);
+    assert(epsilon > 0.0);
+    assert(shape.tokens == 1);
+
+    var input = tensors.input;
+    var norm_weight = tensors.norm_weight;
+    var normed = scratch.normed;
+    var hidden: i32 = @intCast(shape.hidden);
+    var streams: i32 = @intCast(shape.streams);
+    var variance_epsilon = epsilon;
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&input),
+        @ptrCast(&norm_weight),
+        @ptrCast(&normed),
+        @ptrCast(&hidden),
+        @ptrCast(&streams),
+        @ptrCast(&variance_epsilon),
+    };
+    assert(parameters.len == 6);
+    try kernels.hyper_norm_bf16.launch(
+        .{ shape.streams, 1, 1 },
+        .{ norm_threads, 1, 1 },
+        normSharedBytes(),
+        stream,
+        parameters[0..],
+    );
+}
+
+/// The norm phase of a verify's `rows` token rows: `ew_hyper_norm_bf16_rows`,
+/// `blockIdx.y` selecting the row. The same expressions as `launchHyperNormPhase`
+/// on the same buffers, so the two forms are word-for-word each other.
+fn launchHyperNormPhaseRows(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    tensors: HyperTensors,
+    shape: HyperShape,
+    epsilon: f32,
+    scratch: HyperScratch,
+) kernel.KernelError!void {
+    assert(tensors.input != 0);
+    assert(scratch.normed != 0);
+    assert(shape.streams > 0);
+    assert(shape.tokens > 1);
+    assert(epsilon > 0.0);
+
+    var input = tensors.input;
+    var norm_weight = tensors.norm_weight;
+    var normed = scratch.normed;
+    var hidden: i32 = @intCast(shape.hidden);
+    var streams: i32 = @intCast(shape.streams);
+    var tokens: i32 = @intCast(shape.tokens);
+    var variance_epsilon = epsilon;
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&input),
+        @ptrCast(&norm_weight),
+        @ptrCast(&normed),
+        @ptrCast(&hidden),
+        @ptrCast(&streams),
+        @ptrCast(&tokens),
+        @ptrCast(&variance_epsilon),
+    };
+    assert(parameters.len == 7);
+    try kernels.hyper_norm_bf16_rows.launch(
+        .{ shape.streams, shape.tokens, 1 },
+        .{ norm_threads, 1, 1 },
+        normSharedBytes(),
+        stream,
+        parameters[0..],
+    );
+}
+
+/// The `down` phase: one block per `down` output row of one warp — `lowrank`
+/// silu rows, then one injection row per stream when the block has an
+/// injection weight (the final mixer has none and asks for no rows).
+///
+/// Reads `mix_down` in its own format: bf16 words where they lie, or `hc8`
+/// codes with an fp16 scale per 32 contracted elements. The injection rows
+/// stay bf16 in both formats.
+fn launchHyperDownPhase(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    tensors: HyperTensors,
+    shape: HyperShape,
+    scratch: HyperScratch,
+) kernel.KernelError!void {
+    assert(tensors.mix_down != 0);
+    assert(scratch.normed != 0);
+    assert(scratch.lowrank != 0);
+    assert(shape.lowrank > 0);
+
     const hyper = shape.hyper();
-    const rows: i32 = @intCast(shape.tokens);
+    assert(hyper > 0);
     const inject_rows: u32 = if (tensors.inject_weight != 0) shape.streams else 0;
     const down_blocks = shape.lowrank + inject_rows;
-    // One warp per `hyper_down_rows_per_warp` output rows of `down`, the
-    // groups spread over the grid: the rows kernel reads the activation rows
-    // once for the group.
-    const down_groups = std.math.divCeil(
-        u32,
-        down_blocks,
-        hyper_down_rows_per_warp,
-    ) catch unreachable;
+    assert(down_blocks > 0);
+
+    var normed = scratch.normed;
+    var mix_down = tensors.mix_down;
+    var inject_weight = tensors.inject_weight;
+    var lowrank_values = scratch.lowrank;
+    var injection = tensors.injection;
+    var hyper_arg: i32 = @intCast(hyper);
+    var lowrank_arg: i32 = @intCast(shape.lowrank);
+    var streams: i32 = @intCast(shape.streams);
+
+    switch (tensors.mix_down_weights) {
+        .hc8 => {
+            assert(tensors.mix_down_scales != 0);
+            assert(hyper % hyper_hc8_block == 0);
+            var mix_down_scales = tensors.mix_down_scales;
+            if (shape.tokens == 1) {
+                var parameters = [_]?*anyopaque{
+                    @ptrCast(&normed),
+                    @ptrCast(&mix_down),
+                    @ptrCast(&mix_down_scales),
+                    @ptrCast(&inject_weight),
+                    @ptrCast(&lowrank_values),
+                    @ptrCast(&injection),
+                    @ptrCast(&hyper_arg),
+                    @ptrCast(&lowrank_arg),
+                    @ptrCast(&streams),
+                };
+                assert(parameters.len == 9);
+                try kernels.hyper_down_hc8.launch(
+                    .{ down_blocks, 1, 1 },
+                    .{ hyper_warp, 1, 1 },
+                    hyperDownSharedBytes(),
+                    stream,
+                    parameters[0..],
+                );
+            } else {
+                var tokens: i32 = @intCast(shape.tokens);
+                var parameters = [_]?*anyopaque{
+                    @ptrCast(&normed),
+                    @ptrCast(&mix_down),
+                    @ptrCast(&mix_down_scales),
+                    @ptrCast(&inject_weight),
+                    @ptrCast(&lowrank_values),
+                    @ptrCast(&injection),
+                    @ptrCast(&hyper_arg),
+                    @ptrCast(&lowrank_arg),
+                    @ptrCast(&streams),
+                    @ptrCast(&tokens),
+                };
+                assert(parameters.len == 10);
+                try kernels.hyper_down_hc8_rows.launch(
+                    .{ down_blocks, 1, 1 },
+                    .{ hyper_warp, 1, 1 },
+                    hyperDownSharedBytes(),
+                    stream,
+                    parameters[0..],
+                );
+            }
+        },
+        .bf16 => {
+            assert(tensors.mix_down_scales == 0);
+            if (shape.tokens == 1) {
+                var parameters = [_]?*anyopaque{
+                    @ptrCast(&normed),
+                    @ptrCast(&mix_down),
+                    @ptrCast(&inject_weight),
+                    @ptrCast(&lowrank_values),
+                    @ptrCast(&injection),
+                    @ptrCast(&hyper_arg),
+                    @ptrCast(&lowrank_arg),
+                    @ptrCast(&streams),
+                };
+                assert(parameters.len == 8);
+                try kernels.hyper_down_bf16.launch(
+                    .{ down_blocks, 1, 1 },
+                    .{ hyper_warp, 1, 1 },
+                    hyperDownSharedBytes(),
+                    stream,
+                    parameters[0..],
+                );
+            } else {
+                var tokens: i32 = @intCast(shape.tokens);
+                var parameters = [_]?*anyopaque{
+                    @ptrCast(&normed),
+                    @ptrCast(&mix_down),
+                    @ptrCast(&inject_weight),
+                    @ptrCast(&lowrank_values),
+                    @ptrCast(&injection),
+                    @ptrCast(&hyper_arg),
+                    @ptrCast(&lowrank_arg),
+                    @ptrCast(&streams),
+                    @ptrCast(&tokens),
+                };
+                assert(parameters.len == 9);
+                // One warp per `hyper_down_rows_per_warp` output rows of
+                // `down`, the groups spread over the grid: the grouped rows
+                // entries read the activation rows once for the group.
+                const down_groups = std.math.divCeil(
+                    u32,
+                    down_blocks,
+                    hyper_down_rows_per_warp,
+                ) catch unreachable;
+                assert(down_groups > 0);
+                if (shape.tokens == 3) {
+                    try kernels.hyper_down_bf16_rows3.launch(
+                        .{ down_groups, 1, 1 },
+                        .{ hyper_warp, 1, 1 },
+                        hyperDownRowsSharedBytes(),
+                        stream,
+                        parameters[0..],
+                    );
+                } else if (shape.tokens == 5) {
+                    try kernels.hyper_down_bf16_rows5.launch(
+                        .{ down_groups, 1, 1 },
+                        .{ hyper_warp, 1, 1 },
+                        hyperDownRowsSharedBytes(),
+                        stream,
+                        parameters[0..],
+                    );
+                } else {
+                    try kernels.hyper_down_bf16_rows.launch(
+                        .{ down_blocks, 1, 1 },
+                        .{ hyper_warp, 1, 1 },
+                        hyperDownSharedBytes(),
+                        stream,
+                        parameters[0..],
+                    );
+                }
+            }
+        },
+        .f32 => assert(false),
+    }
+}
+
+/// The `up` phase: one warp per column of the `[hidden]` mixed residual, all
+/// `streams` dots of a column in that warp, so the mean is a register combine.
+/// Reads `mix_up` in its own format: bf16 words where they lie, or `hc8` codes
+/// with an fp16 scale per 32 contracted elements.
+fn launchHyperUpPhase(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    tensors: HyperTensors,
+    shape: HyperShape,
+    scratch: HyperScratch,
+) kernel.KernelError!void {
+    assert(tensors.mix_up != 0);
+    assert(scratch.lowrank != 0);
+    assert(scratch.normed != 0);
+    assert(tensors.mixed != 0);
+    assert(shape.lowrank > 0);
+    assert(hyper_up_warps > 0);
+
     const up_blocks = std.math.divCeil(u32, shape.hidden, hyper_up_warps) catch
         unreachable;
-    assert(hyper > 0);
-    assert(down_blocks > 0);
-    assert(down_groups > 0);
     assert(up_blocks > 0);
 
-    {
-        var input = tensors.input;
-        var norm_weight = tensors.norm_weight;
-        var normed = scratch.normed;
-        var hidden: i32 = @intCast(shape.hidden);
-        var streams: i32 = @intCast(shape.streams);
-        var tokens: i32 = rows;
-        var variance_epsilon = epsilon;
-        var parameters = [_]?*anyopaque{
-            @ptrCast(&input),
-            @ptrCast(&norm_weight),
-            @ptrCast(&normed),
-            @ptrCast(&hidden),
-            @ptrCast(&streams),
-            @ptrCast(&tokens),
-            @ptrCast(&variance_epsilon),
-        };
-        assert(parameters.len == 7);
-        try kernels.hyper_norm_bf16_rows.launch(
-            .{ shape.streams, shape.tokens, 1 },
-            .{ norm_threads, 1, 1 },
-            normSharedBytes(),
-            stream,
-            parameters[0..],
-        );
+    var lowrank_values = scratch.lowrank;
+    var mix_up = tensors.mix_up;
+    var normed = scratch.normed;
+    var mixed = tensors.mixed;
+    var mixed_bf16 = tensors.mixed_bf16;
+    var lowrank_arg: i32 = @intCast(shape.lowrank);
+    var hidden: i32 = @intCast(shape.hidden);
+    var streams: i32 = @intCast(shape.streams);
+
+    switch (tensors.mix_up_weights) {
+        .hc8 => {
+            assert(tensors.mix_up_scales != 0);
+            assert(shape.lowrank % hyper_hc8_block == 0);
+            var mix_up_scales = tensors.mix_up_scales;
+            if (shape.tokens == 1) {
+                var parameters = [_]?*anyopaque{
+                    @ptrCast(&lowrank_values),
+                    @ptrCast(&mix_up),
+                    @ptrCast(&mix_up_scales),
+                    @ptrCast(&normed),
+                    @ptrCast(&mixed),
+                    @ptrCast(&mixed_bf16),
+                    @ptrCast(&lowrank_arg),
+                    @ptrCast(&hidden),
+                    @ptrCast(&streams),
+                };
+                assert(parameters.len == 9);
+                try kernels.hyper_up_hc8.launch(
+                    .{ up_blocks, 1, 1 },
+                    .{ hyper_up_warps * hyper_warp, 1, 1 },
+                    0,
+                    stream,
+                    parameters[0..],
+                );
+            } else {
+                var tokens: i32 = @intCast(shape.tokens);
+                var parameters = [_]?*anyopaque{
+                    @ptrCast(&lowrank_values),
+                    @ptrCast(&mix_up),
+                    @ptrCast(&mix_up_scales),
+                    @ptrCast(&normed),
+                    @ptrCast(&mixed),
+                    @ptrCast(&mixed_bf16),
+                    @ptrCast(&lowrank_arg),
+                    @ptrCast(&hidden),
+                    @ptrCast(&streams),
+                    @ptrCast(&tokens),
+                };
+                assert(parameters.len == 10);
+                try kernels.hyper_up_hc8_rows.launch(
+                    .{ up_blocks, 1, 1 },
+                    .{ hyper_up_warps * hyper_warp, 1, 1 },
+                    0,
+                    stream,
+                    parameters[0..],
+                );
+            }
+        },
+        .bf16 => {
+            assert(tensors.mix_up_scales == 0);
+            if (shape.tokens == 1) {
+                var parameters = [_]?*anyopaque{
+                    @ptrCast(&lowrank_values),
+                    @ptrCast(&mix_up),
+                    @ptrCast(&normed),
+                    @ptrCast(&mixed),
+                    @ptrCast(&mixed_bf16),
+                    @ptrCast(&lowrank_arg),
+                    @ptrCast(&hidden),
+                    @ptrCast(&streams),
+                };
+                assert(parameters.len == 8);
+                // The four-stream shape - the checkpoint's - takes the entry
+                // bound to it: the general one carries every stream count in
+                // one function and pays the eight-stream instantiation's
+                // register count for it (80 against 54, six blocks a SM
+                // against nine).
+                if (shape.streams == hyper_up_streams) {
+                    try kernels.hyper_up_bf16_streams4.launch(
+                        .{ up_blocks, 1, 1 },
+                        .{ hyper_up_warps * hyper_warp, 1, 1 },
+                        0,
+                        stream,
+                        parameters[0..],
+                    );
+                } else {
+                    try kernels.hyper_up_bf16.launch(
+                        .{ up_blocks, 1, 1 },
+                        .{ hyper_up_warps * hyper_warp, 1, 1 },
+                        0,
+                        stream,
+                        parameters[0..],
+                    );
+                }
+            } else {
+                var tokens: i32 = @intCast(shape.tokens);
+                var parameters = [_]?*anyopaque{
+                    @ptrCast(&lowrank_values),
+                    @ptrCast(&mix_up),
+                    @ptrCast(&normed),
+                    @ptrCast(&mixed),
+                    @ptrCast(&mixed_bf16),
+                    @ptrCast(&lowrank_arg),
+                    @ptrCast(&hidden),
+                    @ptrCast(&streams),
+                    @ptrCast(&tokens),
+                };
+                assert(parameters.len == 9);
+                // The four-stream shape - the checkpoint's - takes the entry
+                // bound to it: the general one carries every stream count in
+                // one function and pays the eight-stream instantiation's
+                // register count for it (128 against 64, four blocks a SM
+                // against eight).
+                if (shape.streams == hyper_up_streams and shape.tokens == 3) {
+                    try kernels.hyper_up_bf16_rows3_streams4.launch(
+                        .{ up_blocks, 1, 1 },
+                        .{ hyper_up_warps * hyper_warp, 1, 1 },
+                        0,
+                        stream,
+                        parameters[0..],
+                    );
+                } else if (shape.streams == hyper_up_streams) {
+                    try kernels.hyper_up_bf16_rows_streams4.launch(
+                        .{ up_blocks, 1, 1 },
+                        .{ hyper_up_warps * hyper_warp, 1, 1 },
+                        0,
+                        stream,
+                        parameters[0..],
+                    );
+                } else {
+                    try kernels.hyper_up_bf16_rows.launch(
+                        .{ up_blocks, 1, 1 },
+                        .{ hyper_up_warps * hyper_warp, 1, 1 },
+                        0,
+                        stream,
+                        parameters[0..],
+                    );
+                }
+            }
+        },
+        .f32 => assert(false),
     }
-    {
-        var normed = scratch.normed;
-        var mix_down = tensors.mix_down;
-        var inject_weight = tensors.inject_weight;
-        var lowrank_values = scratch.lowrank;
-        var injection = tensors.injection;
-        var hyper_arg: i32 = @intCast(hyper);
-        var lowrank_arg: i32 = @intCast(shape.lowrank);
-        var streams: i32 = @intCast(shape.streams);
-        var tokens: i32 = rows;
-        var parameters = [_]?*anyopaque{
-            @ptrCast(&normed),
-            @ptrCast(&mix_down),
-            @ptrCast(&inject_weight),
-            @ptrCast(&lowrank_values),
-            @ptrCast(&injection),
-            @ptrCast(&hyper_arg),
-            @ptrCast(&lowrank_arg),
-            @ptrCast(&streams),
-            @ptrCast(&tokens),
-        };
-        assert(parameters.len == 9);
-        if (shape.tokens == 3) {
-            try kernels.hyper_down_bf16_rows3.launch(
-                .{ down_groups, 1, 1 },
-                .{ hyper_warp, 1, 1 },
-                hyperDownRowsSharedBytes(),
-                stream,
-                parameters[0..],
-            );
-        } else if (shape.tokens == 5) {
-            try kernels.hyper_down_bf16_rows5.launch(
-                .{ down_groups, 1, 1 },
-                .{ hyper_warp, 1, 1 },
-                hyperDownRowsSharedBytes(),
-                stream,
-                parameters[0..],
-            );
-        } else {
-            try kernels.hyper_down_bf16_rows.launch(
-                .{ down_blocks, 1, 1 },
-                .{ hyper_warp, 1, 1 },
-                hyperDownSharedBytes(),
-                stream,
-                parameters[0..],
-            );
-        }
-    }
-    {
-        var lowrank_values = scratch.lowrank;
-        var mix_up = tensors.mix_up;
-        var normed = scratch.normed;
-        var mixed = tensors.mixed;
-        var mixed_bf16 = tensors.mixed_bf16;
-        var lowrank_arg: i32 = @intCast(shape.lowrank);
-        var hidden: i32 = @intCast(shape.hidden);
-        var streams: i32 = @intCast(shape.streams);
-        var tokens: i32 = rows;
-        var parameters = [_]?*anyopaque{
-            @ptrCast(&lowrank_values),
-            @ptrCast(&mix_up),
-            @ptrCast(&normed),
-            @ptrCast(&mixed),
-            @ptrCast(&mixed_bf16),
-            @ptrCast(&lowrank_arg),
-            @ptrCast(&hidden),
-            @ptrCast(&streams),
-            @ptrCast(&tokens),
-        };
-        assert(parameters.len == 9);
-        // The four-stream shape - the checkpoint's - takes the entry bound to
-        // it: the general one carries every stream count in one function and
-        // pays the eight-stream instantiation's register count for it (128
-        // against 64, four blocks a SM against eight).
-        if (shape.streams == hyper_up_streams and shape.tokens == 3) {
-            try kernels.hyper_up_bf16_rows3_streams4.launch(
-                .{ up_blocks, 1, 1 },
-                .{ hyper_up_warps * hyper_warp, 1, 1 },
-                0,
-                stream,
-                parameters[0..],
-            );
-        } else if (shape.streams == hyper_up_streams) {
-            try kernels.hyper_up_bf16_rows_streams4.launch(
-                .{ up_blocks, 1, 1 },
-                .{ hyper_up_warps * hyper_warp, 1, 1 },
-                0,
-                stream,
-                parameters[0..],
-            );
-        } else {
-            try kernels.hyper_up_bf16_rows.launch(
-                .{ up_blocks, 1, 1 },
-                .{ hyper_up_warps * hyper_warp, 1, 1 },
-                0,
-                stream,
-                parameters[0..],
-            );
-        }
-    }
+}
+
+/// Launches `ew_hyper_hc8_dequant_bf16`: `count` weights of one hc8 matrix
+/// (`count / hyper_hc8_block` fp16 scales) widened back to bf16 into the
+/// caller's mirror.
+///
+/// The prefill forms of the hyper mix read bf16 weights where they lie and keep
+/// their own kernels, so a converted mix matrix is widened into the exec's
+/// per-rank mirror once before a prefill launch. The widened word is
+/// `__float2bfloat16_rn(float(code) * __half2float(scale))`, i.e. the decode
+/// value rounded once more - the format's only double rounding.
+pub fn launchHyperHc8Dequant(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    codes: cuda_driver.DevicePtr,
+    scales: cuda_driver.DevicePtr,
+    out: cuda_driver.DevicePtr,
+    count: u32,
+) kernel.KernelError!void {
+    assert(codes != 0);
+    assert(scales != 0);
+    assert(out != 0);
+    assert(count > 0);
+    assert(count % hyper_hc8_block == 0);
+
+    var code_arg = codes;
+    var scale_arg = scales;
+    var out_arg = out;
+    var count_arg: i32 = @intCast(count);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&code_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&out_arg),
+        @ptrCast(&count_arg),
+    };
+    assert(parameters.len == 4);
+    try kernels.hyper_hc8_dequant_bf16.launch(
+        .{ elementwiseBlocks(count), 1, 1 },
+        .{ norm_threads, 1, 1 },
+        0,
+        stream,
+        parameters[0..],
+    );
 }
 
 /// Blocks one elementwise launch uses: one per 256 elements, at least one.
@@ -4415,7 +4705,8 @@ fn checkHyperConnectionBf16(
             try harness.reserve(f32, injection_elements)
         else
             @as(cuda_driver.DevicePtr, 0),
-        .weights = .bf16,
+        .mix_down_weights = .bf16,
+        .mix_up_weights = .bf16,
     };
     try launchBlockForm(
         &harness.kernels,
@@ -4554,7 +4845,8 @@ fn runBothBlockForms(
                 try harness.reserve(f32, @intCast(baseline[1].len))
             else
                 @as(cuda_driver.DevicePtr, 0),
-            .weights = .bf16,
+            .mix_down_weights = .bf16,
+            .mix_up_weights = .bf16,
         },
         .{
             .input = 0,
@@ -4567,7 +4859,8 @@ fn runBothBlockForms(
                 try harness.reserve(f32, @intCast(candidate[1].len))
             else
                 @as(cuda_driver.DevicePtr, 0),
-            .weights = .bf16,
+            .mix_down_weights = .bf16,
+            .mix_up_weights = .bf16,
         },
     };
     var forms = both;
@@ -5121,7 +5414,8 @@ test "the split decode block is bit-identical to the fused hyper-connection" {
         .inject_weight = try harness.upload(u16, weights.bits[3]),
         .mixed = try harness.reserve(f32, shape.hidden),
         .injection = try harness.reserve(f32, shape.streams),
-        .weights = .bf16,
+        .mix_down_weights = .bf16,
+        .mix_up_weights = .bf16,
     };
     try launchHyperMixBf16(
         &harness.kernels,
@@ -5148,7 +5442,8 @@ test "the split decode block is bit-identical to the fused hyper-connection" {
         .inject_weight = tensors.inject_weight,
         .mixed = try harness.reserve(f32, shape.hidden),
         .injection = try harness.reserve(f32, shape.streams),
-        .weights = .bf16,
+        .mix_down_weights = .bf16,
+        .mix_up_weights = .bf16,
         // The bf16 word the mixer block's activation cast reads: the decode
         // split writes it beside `mixed` so the block launches no cast
         // (`model/exec.zig`'s `mixedBf16Ready`).
@@ -5204,7 +5499,8 @@ test "the split decode block is bit-identical to the fused hyper-connection" {
         .inject_weight = 0,
         .mixed = try harness.reserve(f32, shape.hidden),
         .injection = 0,
-        .weights = .bf16,
+        .mix_down_weights = .bf16,
+        .mix_up_weights = .bf16,
     };
     try launchHyperMixBf16(
         &harness.kernels,
@@ -5222,7 +5518,8 @@ test "the split decode block is bit-identical to the fused hyper-connection" {
         .inject_weight = 0,
         .mixed = try harness.reserve(f32, shape.hidden),
         .injection = 0,
-        .weights = .bf16,
+        .mix_down_weights = .bf16,
+        .mix_up_weights = .bf16,
     };
     try launchHyperMixDecode(
         &harness.kernels,
@@ -5500,6 +5797,692 @@ fn unfilteredParams(temperature: f32, seed: u32, draw: u32, vocab: u32) SamplePa
     };
 }
 
+/// The hc8 encoding of one hyper-connection case: the int8 codes and fp16 block
+/// scales `hyper_hc8.quantise` produces for the two mix matrices, and the f32
+/// values they dequantise to.
+///
+/// The oracle for the hc8 kernels is `ref_hc.forward` over **those** values, not
+/// over the checkpoint's bf16: the arm's operands are the quantised ones, so
+/// comparing against the bf16 operands would measure the quantiser's grid
+/// instead of the kernel's arithmetic. The norm and injection weights stay bf16
+/// — 20 KB a block, in no conversion whitelist — and are the same bytes on both
+/// sides of the comparison.
+const Hc8Weights = struct {
+    /// int8 codes of `mix_down` and `mix_up`.
+    codes: [2][]i8,
+    /// fp16 block scales of the two, one per `hyper_hc8.block_elements`.
+    scales: [2][]u16,
+    /// bf16 bits of `norm` and `inject`, the two tensors the load leaves alone.
+    bits: [2][]u16,
+    /// The four tensors as the oracle reads them: bf16 `norm` and `inject`,
+    /// dequantised `mix_down` and `mix_up`.
+    values: [4][]f32,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        shape: HyperShape,
+        seed: u64,
+    ) !Hc8Weights {
+        shape.check();
+        assert(seed != 0);
+
+        var bf16 = try Bf16Weights.init(allocator, shape, seed);
+        defer bf16.deinit(allocator);
+        const hyper = shape.hyper();
+        const dims = [_]struct { rows: u32, cols: u32 }{
+            .{ .rows = shape.lowrank, .cols = hyper },
+            .{ .rows = hyper, .cols = shape.lowrank },
+        };
+        var out = Hc8Weights{
+            .codes = [_][]i8{ &.{}, &.{} },
+            .scales = [_][]u16{ &.{}, &.{} },
+            .bits = [_][]u16{ &.{}, &.{} },
+            .values = [_][]f32{ &.{}, &.{}, &.{}, &.{} },
+        };
+        errdefer {
+            for (out.codes) |slice| if (slice.len > 0) allocator.free(slice);
+            for (out.scales) |slice| if (slice.len > 0) allocator.free(slice);
+            for (out.bits) |slice| if (slice.len > 0) allocator.free(slice);
+            for (out.values) |slice| if (slice.len > 0) allocator.free(slice);
+        }
+        // The two converted matrices, quantised from the bf16 words exactly as
+        // the load quantises the checkpoint's own bytes.
+        for (dims, 0..) |shape_of, which| {
+            const blocks = hyper_hc8.blocksPerRow(shape_of.cols);
+            const source = std.mem.sliceAsBytes(bf16.bits[which + 1]);
+            assert(source.len == @as(usize, shape_of.rows) * shape_of.cols * 2);
+            out.codes[which] = try allocator.alloc(
+                i8,
+                @as(usize, shape_of.rows) * shape_of.cols,
+            );
+            out.scales[which] = try allocator.alloc(
+                u16,
+                @as(usize, shape_of.rows) * blocks,
+            );
+            try hyper_hc8.quantiseRows(
+                out.codes[which],
+                out.scales[which],
+                source,
+                shape_of.cols,
+                shape_of.rows,
+            );
+            out.values[which + 1] = try allocator.alloc(
+                f32,
+                out.codes[which].len,
+            );
+            hyper_hc8.dequantise(
+                .{
+                    .weights = out.codes[which],
+                    .scales = out.scales[which],
+                    .blocks = blocks,
+                },
+                shape_of.rows,
+                shape_of.cols,
+                out.values[which + 1],
+            );
+        }
+        for ([_]usize{ 0, 3 }, 0..) |source_index, which| {
+            out.bits[which] = try allocator.alloc(u16, bf16.bits[source_index].len);
+            @memcpy(out.bits[which], bf16.bits[source_index]);
+            out.values[source_index] = try allocator.alloc(
+                f32,
+                bf16.values[source_index].len,
+            );
+            @memcpy(out.values[source_index], bf16.values[source_index]);
+        }
+        return out;
+    }
+
+    fn deinit(self: *Hc8Weights, allocator: std.mem.Allocator) void {
+        for (self.codes) |slice| allocator.free(slice);
+        for (self.scales) |slice| allocator.free(slice);
+        for (self.bits) |slice| allocator.free(slice);
+        for (self.values) |slice| allocator.free(slice);
+        self.* = .{
+            .codes = [_][]i8{ &.{}, &.{} },
+            .scales = [_][]u16{ &.{}, &.{} },
+            .bits = [_][]u16{ &.{}, &.{} },
+            .values = [_][]f32{ &.{}, &.{}, &.{}, &.{} },
+        };
+    }
+
+    /// The oracle's view: `Bf16Weights.refWeights`' shape over the dequantised
+    /// mix matrices.
+    fn refWeights(self: *const Hc8Weights, inject: bool) ref_hc.Weights {
+        assert(self.values[0].len > 0);
+        return .{
+            .norm = self.values[0],
+            .mix_down = self.values[1],
+            .mix_up = self.values[2],
+            .inject = if (inject) self.values[3] else null,
+        };
+    }
+
+    /// The `HyperTensors` of one hc8 launch on the harness's arena.
+    fn tensors(
+        self: *const Hc8Weights,
+        harness: *Harness,
+        input: []const f32,
+        inject: bool,
+        mixed_elements: u32,
+        injection_elements: u32,
+    ) !HyperTensors {
+        assert(self.codes[0].len > 0);
+        assert(self.scales[0].len > 0);
+        return .{
+            .input = try harness.upload(f32, input),
+            .norm_weight = try harness.upload(u16, self.bits[0]),
+            .mix_down = try harness.upload(i8, self.codes[0]),
+            .mix_up = try harness.upload(i8, self.codes[1]),
+            .inject_weight = if (inject)
+                try harness.upload(u16, self.bits[1])
+            else
+                @as(cuda_driver.DevicePtr, 0),
+            .mixed = try harness.reserve(f32, mixed_elements),
+            .injection = if (inject)
+                try harness.reserve(f32, injection_elements)
+            else
+                @as(cuda_driver.DevicePtr, 0),
+            .mix_down_weights = .hc8,
+            .mix_up_weights = .hc8,
+            .mix_down_scales = try harness.upload(u16, self.scales[0]),
+            .mix_up_scales = try harness.upload(u16, self.scales[1]),
+        };
+    }
+};
+
+/// One hc8 hyper-connection case through the decode split: `ref_hc.forward`
+/// over the dequantised operands (`Hc8Weights.values`) against the hc8 kernels
+/// over the same values' codes and scales.
+///
+/// The bound is `value_tolerance`, the one every other hyper form is held to
+/// against the oracle: the kernels accumulate in f32 over the same operands the
+/// oracle widens, so the only error is summation order. The quantisation error
+/// is not part of this number — it is the *operand* difference, bounded by
+/// `hyper_hc8.elementBound` and priced by the KLD arm — and the fixture
+/// quantises from bf16 exactly as the load does.
+fn checkHyperConnectionHc8(
+    harness: *Harness,
+    allocator: std.mem.Allocator,
+    shape: HyperShape,
+    seed: u64,
+    inject: bool,
+    label: []const u8,
+) !void {
+    shape.check();
+    assert(label.len > 0);
+    assert(shape.tokens >= 1);
+
+    const mixed_elements: u32 = shape.tokens * shape.hidden;
+    const injection_elements: u32 = shape.tokens * shape.streams;
+    var config = try fixtures.load_config(allocator);
+    config.hidden_size = shape.hidden;
+    config.hc_count = shape.streams;
+    config.hc_lowrank = shape.lowrank;
+    config.max_position_embeddings = shape.tokens;
+    var weights = try Hc8Weights.init(allocator, shape, seed);
+    defer weights.deinit(allocator);
+    const input = try allocator.alloc(f32, shape.tokens * shape.hyper());
+    defer allocator.free(input);
+    fillRandom(input, seed +% 5, 1.0);
+    const expected_mixed = try allocator.alloc(f32, mixed_elements);
+    defer allocator.free(expected_mixed);
+    const expected_injection = try allocator.alloc(f32, injection_elements);
+    defer allocator.free(expected_injection);
+    const actual_mixed = try allocator.alloc(f32, mixed_elements);
+    defer allocator.free(actual_mixed);
+    const actual_injection = try allocator.alloc(f32, injection_elements);
+    defer allocator.free(actual_injection);
+    var scratch = try ref_hc.Scratch.init(allocator, &config);
+    defer scratch.deinit(allocator);
+
+    const reference = weights.refWeights(inject);
+    ref_hc.forward(
+        input,
+        shape.tokens,
+        expected_mixed,
+        if (inject) expected_injection else null,
+        &reference,
+        &scratch,
+        &config,
+    );
+
+    const tensors = try weights.tensors(
+        harness,
+        input,
+        inject,
+        mixed_elements,
+        injection_elements,
+    );
+    const hyper = shape.hyper();
+    const device_scratch = try harness.allocate(hyperScratchBytes(
+        shape.hidden,
+        shape.streams,
+        shape.lowrank,
+    ));
+    try launchHyperMixDecodeRows(
+        &harness.kernels,
+        harness.stream.handle,
+        tensors,
+        shape,
+        config.rms_norm_eps,
+        .{
+            .normed = device_scratch,
+            .lowrank = device_scratch +
+                @as(u64, shape.tokens) * hyper * @sizeOf(f32),
+        },
+    );
+    try harness.download(f32, tensors.mixed, actual_mixed);
+    try expectWithin(label, compare(expected_mixed, actual_mixed), value_tolerance);
+    reportRms(label, actual_mixed, expected_mixed);
+    if (inject) {
+        try harness.download(f32, tensors.injection, actual_injection);
+        try expectWithin(
+            "hc hc8 inject",
+            compare(expected_injection, actual_injection),
+            value_tolerance,
+        );
+        reportRms("hc hc8 inject", actual_injection, expected_injection);
+    } else {
+        assert(tensors.injection == 0);
+    }
+    try harness.reset();
+}
+
+/// One **down-only hc8** case, which is the arm `INFERNO_HYPER_HC8` now is:
+/// `hyper_hc8.collect` claims the `down` mix matrices and leaves the `up`
+/// matrices bf16, so the decode split's down phase reads int8 codes while its up
+/// phase reads bf16 words. The oracle is `ref_hc.forward` over the same
+/// operands — the dequantised down beside the bf16 up — so this is the kernel's
+/// arithmetic, not the quantiser's grid.
+fn checkHyperConnectionHc8DownOnly(
+    harness: *Harness,
+    allocator: std.mem.Allocator,
+    shape: HyperShape,
+    seed: u64,
+    label: []const u8,
+) !void {
+    shape.check();
+    assert(label.len > 0);
+    assert(shape.tokens >= 1);
+
+    const hyper = shape.hyper();
+    assert(hyper > 0);
+    const mixed_elements: u32 = shape.tokens * shape.hidden;
+    const injection_elements: u32 = shape.tokens * shape.streams;
+    var config = try fixtures.load_config(allocator);
+    config.hidden_size = shape.hidden;
+    config.hc_count = shape.streams;
+    config.hc_lowrank = shape.lowrank;
+    config.max_position_embeddings = shape.tokens;
+
+    var bf16 = try Bf16Weights.init(allocator, shape, seed);
+    defer bf16.deinit(allocator);
+    // Only the `down` matrix is claimed: its codes and fp16 scales are the
+    // load's own, and its dequantised values are the oracle's operand.
+    const blocks = hyper_hc8.blocksPerRow(hyper);
+    const codes = try allocator.alloc(i8, @as(usize, shape.lowrank) * hyper);
+    defer allocator.free(codes);
+    const scales = try allocator.alloc(u16, @as(usize, shape.lowrank) * blocks);
+    defer allocator.free(scales);
+    const down_values = try allocator.alloc(f32, codes.len);
+    defer allocator.free(down_values);
+    const down_source = std.mem.sliceAsBytes(bf16.bits[1]);
+    assert(down_source.len == codes.len * 2);
+    try hyper_hc8.quantiseRows(codes, scales, down_source, hyper, shape.lowrank);
+    hyper_hc8.dequantise(
+        .{ .weights = codes, .scales = scales, .blocks = blocks },
+        shape.lowrank,
+        hyper,
+        down_values,
+    );
+
+    const input = try allocator.alloc(f32, shape.tokens * hyper);
+    defer allocator.free(input);
+    fillRandom(input, seed +% 7, 1.0);
+    const expected_mixed = try allocator.alloc(f32, mixed_elements);
+    defer allocator.free(expected_mixed);
+    const expected_injection = try allocator.alloc(f32, injection_elements);
+    defer allocator.free(expected_injection);
+    const actual_mixed = try allocator.alloc(f32, mixed_elements);
+    defer allocator.free(actual_mixed);
+    const actual_injection = try allocator.alloc(f32, injection_elements);
+    defer allocator.free(actual_injection);
+    var scratch = try ref_hc.Scratch.init(allocator, &config);
+    defer scratch.deinit(allocator);
+
+    const reference = ref_hc.Weights{
+        .norm = bf16.values[0],
+        .mix_down = down_values,
+        .mix_up = bf16.values[2],
+        .inject = bf16.values[3],
+    };
+    ref_hc.forward(
+        input,
+        shape.tokens,
+        expected_mixed,
+        expected_injection,
+        &reference,
+        &scratch,
+        &config,
+    );
+
+    // The `up` matrix's pointer is bf16 words (`u16`) and its scales pointer is
+    // zero; `check` refuses the other pairings.
+    const tensors = HyperTensors{
+        .input = try harness.upload(f32, input),
+        .norm_weight = try harness.upload(u16, bf16.bits[0]),
+        .mix_down = try harness.upload(i8, codes),
+        .mix_up = try harness.upload(u16, bf16.bits[2]),
+        .inject_weight = try harness.upload(u16, bf16.bits[3]),
+        .mixed = try harness.reserve(f32, mixed_elements),
+        .injection = try harness.reserve(f32, injection_elements),
+        .mix_down_weights = .hc8,
+        .mix_up_weights = .bf16,
+        .mix_down_scales = try harness.upload(u16, scales),
+        .mix_up_scales = 0,
+    };
+    tensors.check();
+    const device_scratch = try harness.allocate(hyperScratchRowsBytes(
+        shape.hidden,
+        shape.streams,
+        shape.lowrank,
+        shape.tokens,
+    ));
+    try launchHyperMixDecodeRows(
+        &harness.kernels,
+        harness.stream.handle,
+        tensors,
+        shape,
+        config.rms_norm_eps,
+        .{
+            .normed = device_scratch,
+            .lowrank = device_scratch +
+                @as(u64, shape.tokens) * hyper * @sizeOf(f32),
+        },
+    );
+    try harness.download(f32, tensors.mixed, actual_mixed);
+    try expectWithin(label, compare(expected_mixed, actual_mixed), value_tolerance);
+    reportRms(label, actual_mixed, expected_mixed);
+    try harness.download(f32, tensors.injection, actual_injection);
+    try expectWithin(
+        "hc down-only hc8 inject",
+        compare(expected_injection, actual_injection),
+        value_tolerance,
+    );
+    try harness.reset();
+}
+
+test "the down-only hc8 decode split reads the up matrix as bf16" {
+    var harness = try Harness.init();
+    defer harness.deinit();
+    const allocator = std.testing.allocator;
+
+    // The arm's shape: the `down` matrix in hc8, the `up` matrix bf16, one token
+    // then the row-batched verify (three rows is the middle register tile).
+    try checkHyperConnectionHc8DownOnly(
+        &harness,
+        allocator,
+        .{ .tokens = 1, .hidden = 128, .streams = 2, .lowrank = 32 },
+        0x4f_1,
+        "hc down-only hc8 tiny",
+    );
+    try checkHyperConnectionHc8DownOnly(
+        &harness,
+        allocator,
+        .{ .tokens = 1, .hidden = 2560, .streams = 4, .lowrank = 320 },
+        0x4f_2,
+        "hc down-only hc8 production",
+    );
+    try checkHyperConnectionHc8DownOnly(
+        &harness,
+        allocator,
+        .{ .tokens = 3, .hidden = 2560, .streams = 4, .lowrank = 320 },
+        0x4f_3,
+        "hc down-only hc8 rows",
+    );
+}
+
+test "the hc8 decode split matches the fp32 oracle over the hc8 operands" {
+    var harness = try Harness.init();
+    defer harness.deinit();
+    const allocator = std.testing.allocator;
+
+    // The one-token decode split at a tiny shape and at the production one, then
+    // the row-batched form the `k + 1`-row verify takes (2, 3 and 4 rows are three
+    // different register tiles), and the final mixer's form with no injection
+    // weight.
+    try checkHyperConnectionHc8(
+        &harness,
+        allocator,
+        .{ .tokens = 1, .hidden = 128, .streams = 2, .lowrank = 32 },
+        0x4e_1,
+        true,
+        "hc hc8 tiny",
+    );
+    try checkHyperConnectionHc8(
+        &harness,
+        allocator,
+        .{ .tokens = 1, .hidden = 2560, .streams = 4, .lowrank = 320 },
+        0x4e_2,
+        true,
+        "hc hc8 production",
+    );
+    try checkHyperConnectionHc8(
+        &harness,
+        allocator,
+        .{ .tokens = 1, .hidden = 2560, .streams = 4, .lowrank = 320 },
+        0x4e_3,
+        false,
+        "hc hc8 mixer",
+    );
+    try checkHyperConnectionHc8(
+        &harness,
+        allocator,
+        .{ .tokens = 2, .hidden = 128, .streams = 2, .lowrank = 32 },
+        0x4e_4,
+        true,
+        "hc hc8 two rows",
+    );
+    try checkHyperConnectionHc8(
+        &harness,
+        allocator,
+        .{ .tokens = 4, .hidden = 128, .streams = 2, .lowrank = 32 },
+        0x4e_5,
+        true,
+        "hc hc8 four rows",
+    );
+    try checkHyperConnectionHc8(
+        &harness,
+        allocator,
+        .{ .tokens = 4, .hidden = 2560, .streams = 4, .lowrank = 320 },
+        0x4e_6,
+        false,
+        "hc hc8 four rows mixer",
+    );
+}
+
+test "the hc8 decode split is the bf16 split's own arithmetic on the same operands" {
+    var harness = try Harness.init();
+    defer harness.deinit();
+    const allocator = std.testing.allocator;
+
+    // Operands that are **exactly** representable in both formats: an integer
+    // code in `[-127, 127]` times a power of two. `bf16` holds the product
+    // exactly (7 significand bits) and the hc8 grid produces the same product
+    // (`127 * 2^-10 / 127 = 2^-10` is an fp16 normal, so the stored scale is
+    // exact and every code round-trips), so the two kernels' operands are the
+    // same f32 words and their sums must be the same bits - everything about
+    // the hc8 path other than the operands is then provably unchanged.
+    const shape = HyperShape{
+        .tokens = 1,
+        .hidden = 128,
+        .streams = 2,
+        .lowrank = 32,
+    };
+    var config = try fixtures.load_config(allocator);
+    config.hidden_size = shape.hidden;
+    config.hc_count = shape.streams;
+    config.hc_lowrank = shape.lowrank;
+    const hyper = shape.hyper();
+    const counts = [_]u32{
+        hyper,
+        shape.lowrank * hyper,
+        hyper * shape.lowrank,
+        shape.streams * hyper,
+    };
+    const step: f32 = std.math.pow(f32, 2.0, -10.0);
+    var bits: [4][]u16 = undefined;
+    for (&bits, counts, 0..) |*slice, count, which| {
+        slice.* = try allocator.alloc(u16, count);
+        var state: u64 = 0x9e37_79b9 +% which;
+        for (slice.*, 0..) |*word, index| {
+            state = state *% 6_364_136_223_846_793_005 +% 1_442_695_040_888_963_407;
+            // Every 32-element block carries a `+-max_magnitude` element, so
+            // its widest magnitude is exactly `127 * step` and the stored scale
+            // is exactly `step`: without that the block's scale would be some
+            // other `widest / 127`, fp16 would round it, and the two formats'
+            // operands would silently differ.
+            const units: i32 = if (index % hyper_hc8_block == 0)
+                @as(i32, 127)
+            else if (index % hyper_hc8_block == 1)
+                @as(i32, -127)
+            else
+                @as(i32, @intCast((state >> 33) % 255)) - 127;
+            word.* = bf16Bits(@as(f32, @floatFromInt(units)) * step);
+        }
+    }
+    defer for (bits) |slice| allocator.free(slice);
+
+    var codes: [2][]i8 = undefined;
+    var scales: [2][]u16 = undefined;
+    const dims = [_]struct { rows: u32, cols: u32 }{
+        .{ .rows = shape.lowrank, .cols = hyper },
+        .{ .rows = hyper, .cols = shape.lowrank },
+    };
+    for (dims, 0..) |shape_of, which| {
+        const blocks = hyper_hc8.blocksPerRow(shape_of.cols);
+        codes[which] = try allocator.alloc(
+            i8,
+            @as(usize, shape_of.rows) * shape_of.cols,
+        );
+        scales[which] = try allocator.alloc(
+            u16,
+            @as(usize, shape_of.rows) * blocks,
+        );
+        try hyper_hc8.quantiseRows(
+            codes[which],
+            scales[which],
+            std.mem.sliceAsBytes(bits[which + 1]),
+            shape_of.cols,
+            shape_of.rows,
+        );
+    }
+    defer for (codes) |slice| allocator.free(slice);
+    defer for (scales) |slice| allocator.free(slice);
+    // Non-vacuity: the quantiser really produced the grid these operands sit on.
+    for (scales, 0..) |slice, which| {
+        try std.testing.expectEqual(
+            @as(usize, dims[which].rows) * hyper_hc8.blocksPerRow(dims[which].cols),
+            slice.len,
+        );
+        for (slice) |scale| {
+            try std.testing.expectEqual(quant.f32_to_fp16(step), scale);
+        }
+    }
+
+    const input = try allocator.alloc(f32, hyper);
+    defer allocator.free(input);
+    fillRandom(input, 0x4e_7, 1.0);
+    const bf16_mixed = try allocator.alloc(f32, shape.hidden);
+    defer allocator.free(bf16_mixed);
+    const hc8_mixed = try allocator.alloc(f32, shape.hidden);
+    defer allocator.free(hc8_mixed);
+    const bf16_injection = try allocator.alloc(f32, shape.streams);
+    defer allocator.free(bf16_injection);
+    const hc8_injection = try allocator.alloc(f32, shape.streams);
+    defer allocator.free(hc8_injection);
+
+    const bf16_tensors = HyperTensors{
+        .input = try harness.upload(f32, input),
+        .norm_weight = try harness.upload(u16, bits[0]),
+        .mix_down = try harness.upload(u16, bits[1]),
+        .mix_up = try harness.upload(u16, bits[2]),
+        .inject_weight = try harness.upload(u16, bits[3]),
+        .mixed = try harness.reserve(f32, shape.hidden),
+        .injection = try harness.reserve(f32, shape.streams),
+        .mix_down_weights = .bf16,
+        .mix_up_weights = .bf16,
+    };
+    const hc8_tensors = HyperTensors{
+        .input = 0,
+        .norm_weight = 0,
+        .mix_down = try harness.upload(i8, codes[0]),
+        .mix_up = try harness.upload(i8, codes[1]),
+        .inject_weight = 0,
+        .mixed = try harness.reserve(f32, shape.hidden),
+        .injection = try harness.reserve(f32, shape.streams),
+        .mix_down_weights = .hc8,
+        .mix_up_weights = .hc8,
+        .mix_down_scales = try harness.upload(u16, scales[0]),
+        .mix_up_scales = try harness.upload(u16, scales[1]),
+    };
+    var forms = [_]HyperTensors{ bf16_tensors, hc8_tensors };
+    forms[1].input = forms[0].input;
+    forms[1].norm_weight = forms[0].norm_weight;
+    forms[1].inject_weight = forms[0].inject_weight;
+    const device_scratch = try harness.allocate(hyperScratchBytes(
+        shape.hidden,
+        shape.streams,
+        shape.lowrank,
+    ));
+    for (&forms) |*tensors| {
+        try launchHyperMixDecodeRows(
+            &harness.kernels,
+            harness.stream.handle,
+            tensors.*,
+            shape,
+            config.rms_norm_eps,
+            .{ .normed = device_scratch, .lowrank = device_scratch + hyper * 4 },
+        );
+    }
+    try harness.download(f32, forms[0].mixed, bf16_mixed);
+    try harness.download(f32, forms[1].mixed, hc8_mixed);
+    try harness.download(f32, forms[0].injection, bf16_injection);
+    try harness.download(f32, forms[1].injection, hc8_injection);
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(bf16_mixed),
+        std.mem.sliceAsBytes(hc8_mixed),
+    );
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(bf16_injection),
+        std.mem.sliceAsBytes(hc8_injection),
+    );
+    try harness.reset();
+}
+
+test "the hc8 widen is the decode value rounded to bf16" {
+    var harness = try Harness.init();
+    defer harness.deinit();
+    const allocator = std.testing.allocator;
+
+    // The prefill forms' operand: `ew_hyper_hc8_dequant_bf16` over one matrix,
+    // compared word for word with the host's `f32_to_bf16(code * scale)`.
+    const rows: u32 = 8;
+    const cols: u32 = 64;
+    const blocks = hyper_hc8.blocksPerRow(cols);
+    const source = try allocator.alloc(u16, @as(usize, rows) * cols);
+    defer allocator.free(source);
+    const values = try allocator.alloc(f32, source.len);
+    defer allocator.free(values);
+    fillBf16(values, source, 0x4e_8, 0.75);
+    const codes = try allocator.alloc(i8, source.len);
+    defer allocator.free(codes);
+    const scales = try allocator.alloc(u16, @as(usize, rows) * blocks);
+    defer allocator.free(scales);
+    try hyper_hc8.quantiseRows(
+        codes,
+        scales,
+        std.mem.sliceAsBytes(source),
+        cols,
+        rows,
+    );
+
+    const widened = try harness.reserve(u16, @intCast(source.len));
+    try launchHyperHc8Dequant(
+        &harness.kernels,
+        harness.stream.handle,
+        try harness.upload(i8, codes),
+        try harness.upload(u16, scales),
+        widened,
+        @intCast(source.len),
+    );
+    const actual = try allocator.alloc(u16, source.len);
+    defer allocator.free(actual);
+    try harness.download(u16, widened, actual);
+    // Non-vacuity: the values are not already bf16-exact after the dequantise,
+    // so the rounding is exercised rather than agreeing by construction.
+    var rounded_differently: u32 = 0;
+    for (0..source.len) |index| {
+        const scale_bits = scales[index / hyper_hc8_block];
+        const value = hyper_hc8.decodeValue(codes[index], scale_bits);
+        try std.testing.expectEqual(quant.f32_to_bf16(value), actual[index]);
+        if (quant.f32_to_bf16(value) != source[index]) rounded_differently += 1;
+    }
+    try std.testing.expect(rounded_differently > 0);
+    // And the widen is the code the decode kernels read, rounded: the error
+    // against the dequantised value is at most a bf16 half-ulp.
+    for (0..source.len) |index| {
+        const value = hyper_hc8.decodeValue(codes[index], scales[index / hyper_hc8_block]);
+        const widened_value = bf16Value(actual[index]);
+        const ulp = @abs(value) * std.math.pow(f32, 2.0, -8.0);
+        try std.testing.expect(@abs(widened_value - value) <= ulp * 1.001);
+    }
+    try harness.reset();
+}
+
 test "the row-batched hyper mix is bit-identical to the one-token split, row for row" {
     var harness = try Harness.init();
     defer harness.deinit();
@@ -5553,7 +6536,8 @@ test "the row-batched hyper mix is bit-identical to the one-token split, row for
             .inject_weight = try harness.upload(u16, weights.bits[3]),
             .mixed = try harness.reserve(f32, rows * shape.hidden),
             .injection = try harness.reserve(f32, rows * shape.streams),
-            .weights = .bf16,
+            .mix_down_weights = .bf16,
+            .mix_up_weights = .bf16,
             .mixed_bf16 = try harness.reserve(u16, rows * shape.hidden),
         };
 
@@ -5610,7 +6594,8 @@ test "the row-batched hyper mix is bit-identical to the one-token split, row for
             .inject_weight = tensors.inject_weight,
             .mixed = try harness.reserve(f32, rows * shape.hidden),
             .injection = try harness.reserve(f32, rows * shape.streams),
-            .weights = .bf16,
+            .mix_down_weights = .bf16,
+            .mix_up_weights = .bf16,
             .mixed_bf16 = try harness.reserve(u16, rows * shape.hidden),
         };
         const rows_scratch = try harness.allocate(hyperScratchRowsBytes(

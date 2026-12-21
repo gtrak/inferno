@@ -648,6 +648,10 @@ pub const EXTENT_MODE_E4M3: u32 = 1;
 /// int8 codes with one FP32 scale per 32 contracted elements
 /// (`dense_int8.Resident`, `INFERNO_DENSE_INT8`).
 pub const EXTENT_MODE_Q8: u32 = 2;
+/// `hw/load_session.zig`'s `extent_mode_hc8`: int8 codes with one **fp16**
+/// scale per [`HC8_BLOCK_ELEMENTS`] contracted elements — the hyper-connection
+/// mix matrices' format (`core/src/weights/hyper_hc8.zig`).
+pub const EXTENT_MODE_HC8: u32 = 3;
 
 /// One dense-E4M3 class's share of a converted-set verification.
 ///
@@ -807,6 +811,16 @@ unsafe extern "C" {
         rows: u32,
         codes: *mut i8,
         scales: *mut f32,
+    ) -> i32;
+
+    /// `load_api.inferno_hc8_quantise_rows`: the reference producer for the
+    /// `.hc8` extents, whose scales are **fp16 bits** rather than f32.
+    fn inferno_hc8_quantise_rows(
+        source: *const u8,
+        row_bytes: u32,
+        rows: u32,
+        codes: *mut i8,
+        scales: *mut u16,
     ) -> i32;
     fn inferno_load_verify_fp8(
         plan: *const inferno_load_session,
@@ -1503,6 +1517,52 @@ pub fn quantise_rows_q8(
     })?;
     Ok((codes, scales))
 }
+
+/// The int8 codes and **fp16** block scales the hc8 quantiser produces for
+/// `rows` BF16 rows of `source`: one scale per [`HC8_BLOCK_ELEMENTS`] contracted
+/// elements, returned as raw fp16 bits.
+///
+/// The arithmetic is `hyper_hc8.quantiseRows`'s — the function the copy applies
+/// to fill an hc8 slot — so a comparison against this is a comparison against
+/// the producer, exactly as `quantise_rows_q8` is for the dense int8 layout.
+pub fn quantise_rows_hc8(
+    source: &[u8],
+    row_bytes: u32,
+    rows: u32,
+) -> Result<(Vec<u8>, Vec<u16>), LoadError> {
+    if row_bytes == 0 || rows == 0 || !row_bytes.is_multiple_of(2) {
+        return Err(LoadError::InvalidArgument);
+    }
+    let span = usize::try_from(row_bytes).map_err(|_| LoadError::OutOfRange)?;
+    let count = usize::try_from(rows).map_err(|_| LoadError::OutOfRange)?;
+    let expected = span.checked_mul(count).ok_or(LoadError::OutOfRange)?;
+    if source.len() < expected {
+        return Err(LoadError::InvalidArgument);
+    }
+    let cols = span / 2;
+    if !cols.is_multiple_of(HC8_BLOCK_ELEMENTS) {
+        return Err(LoadError::InvalidArgument);
+    }
+    let blocks = cols / HC8_BLOCK_ELEMENTS;
+    let mut codes = vec![0u8; cols * count];
+    let mut scales = vec![0u16; blocks * count];
+    // SAFETY: `source` holds `rows * row_bytes` bytes and both output buffers
+    // are sized from the same two numbers, which the core writes exactly.
+    check(unsafe {
+        inferno_hc8_quantise_rows(
+            source.as_ptr(),
+            row_bytes,
+            rows,
+            codes.as_mut_ptr().cast(),
+            scales.as_mut_ptr(),
+        )
+    })?;
+    Ok((codes, scales))
+}
+
+/// Contracted elements sharing one fp16 block scale in the hc8 layout
+/// (`hyper_hc8.block_elements`).
+pub const HC8_BLOCK_ELEMENTS: usize = 32;
 
 /// FP32 scales one output row of a q8 matrix carries **in the layout the core is
 /// running**: one per 32 contracted elements, or one for the whole row when

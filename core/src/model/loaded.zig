@@ -85,6 +85,7 @@ const cuda_context = @import("../hw/api.zig").cuda_context;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const collective = @import("collective.zig");
 const dense_int8 = @import("../weights/dense_int8.zig");
+const hyper_hc8 = @import("../weights/hyper_hc8.zig");
 const device = @import("../hw/api.zig").load_session;
 const config_bridge = @import("config_bridge.zig");
 const exec = @import("exec.zig");
@@ -2014,8 +2015,12 @@ const PleBindings = struct {
 /// three and not four.
 const FinalMixerViews = struct {
     norm: ?exec.Bf16Matrix = null,
-    mix_down: ?exec.Bf16Matrix = null,
-    mix_up: ?exec.Bf16Matrix = null,
+    /// The two mix matrices, in whichever format their slots hold: BF16 for the
+    /// draft module's mixer, BF16 or hc8 for the model's own (`hc8` is the arm
+    /// the load's `hyper_hc8` whitelist claims — 48 decoder layers' blocks and
+    /// this mixer's two matrices, never the draft's).
+    mix_down: ?exec.HcMix = null,
+    mix_up: ?exec.HcMix = null,
 
     /// Whether the three views the mixer reads are all bound.
     fn complete(self: FinalMixerViews) bool {
@@ -3880,6 +3885,30 @@ pub const Model = struct {
                 }
                 assert(codes % @sizeOf(f32) == 0);
                 break :blk .{ .q8 = .{
+                    .codes = .{
+                        .pointer = tensor.view.pointer,
+                        .bytes = codes,
+                    },
+                    .scales = .{
+                        .pointer = tensor.view.pointer + codes,
+                        .bytes = scales,
+                    },
+                    .rows = tensor.rows,
+                    .cols = tensor.cols,
+                } };
+            },
+            .hc8 => blk: {
+                const blocks = rows * hyper_hc8.blocksPerRow(tensor.cols);
+                const scales = blocks * hyper_hc8.scale_bytes;
+                if (tensor.view.bytes != codes + scales) {
+                    return BindError.WrongShape;
+                } else {
+                    assert(tensor.view.bytes == codes + scales);
+                }
+                // The scales are fp16, so their offset is two-byte aligned and
+                // a code region that is not would misalign the fp16 reads.
+                assert(codes % hyper_hc8.scale_bytes == 0);
+                break :blk .{ .hc8 = .{
                     .codes = .{
                         .pointer = tensor.view.pointer,
                         .bytes = codes,
@@ -12864,21 +12893,21 @@ const Binder = struct {
         }
         const model = self.model;
         const mixer = model.plan.loaded.manifest.final_mixer;
-        // The hyper-connection tensors are not in the conversion's whitelist, so
-        // their view is BF16 and a converted slot here is a whitelist/walk
-        // disagreement: refused by name, never read as words.
-        const view = try bf16ViewOf(
-            model.arena,
-            extent,
-            item.rows,
-            try matrixCols(item.ref),
-        );
-        view.check();
+        const cols = try matrixCols(item.ref);
         if (sameTensor(mixer.norm, item.ref)) {
+            // The norm weight is 20 KB and is in no conversion whitelist: a
+            // converted slot here is a whitelist/walk disagreement, refused by
+            // name rather than read as words.
+            const view = try bf16ViewOf(model.arena, extent, item.rows, cols);
+            view.check();
             model.mixer_views.norm = view;
         } else if (sameTensor(mixer.mix_down, item.ref)) {
+            const view = try hcMixViewOf(model.arena, extent, item.rows, cols);
+            view.check();
             model.mixer_views.mix_down = view;
         } else if (sameTensor(mixer.mix_up, item.ref)) {
+            const view = try hcMixViewOf(model.arena, extent, item.rows, cols);
+            view.check();
             model.mixer_views.mix_up = view;
         } else {
             std.debug.print(
@@ -13085,18 +13114,18 @@ const Binder = struct {
                 item.rows,
                 try matrixCols(item.ref),
             ),
-            .mixer_down => bindings.mixer.mix_down = try bf16ViewOf(
+            .mixer_down => bindings.mixer.mix_down = .{ .bf16 = try bf16ViewOf(
                 model.arena,
                 extent,
                 item.rows,
                 try matrixCols(item.ref),
-            ),
-            .mixer_up => bindings.mixer.mix_up = try bf16ViewOf(
+            ) },
+            .mixer_up => bindings.mixer.mix_up = .{ .bf16 = try bf16ViewOf(
                 model.arena,
                 extent,
                 item.rows,
                 try matrixCols(item.ref),
-            ),
+            ) },
             .layer => |kind| {
                 if (bindings.tensor_count >= draft_layer_tensor_max) {
                     return BindError.WrongShape;
@@ -14480,6 +14509,86 @@ fn q8ViewOf(
     };
 }
 
+/// The **hc8** view of one converted extent: `rows * cols` codes at the slot,
+/// then one **fp16** scale per 32 contracted elements, which is the order
+/// `copyConvertedHc8` writes and the byte count the placement sized the slot
+/// from.
+///
+/// The layout is distinguishable from q8's by its scale count alone (two bytes
+/// a block against four), and each view refuses the other's extent mode, so
+/// neither reads the other's bytes.
+fn hc8ViewOf(
+    arena: cuda_context.DeviceBuffer,
+    extent: shard.Extent,
+    rows: u64,
+    cols: u32,
+) !exec.Hc8Matrix {
+    assert(rows > 0);
+    assert(cols > 0);
+    assert(extent.rows == rows);
+
+    if (extent.mode != .hc8) {
+        std.debug.print(
+            "loaded: extent at slot {d} is not hc8; role {s} has no such " ++
+                "view\n",
+            .{ extent.slot, @tagName(extent.role) },
+        );
+        return BindError.WrongDtype;
+    } else {
+        assert(extent.mode == .hc8);
+    }
+    if (rows > std.math.maxInt(u32)) {
+        return BindError.WrongShape;
+    } else {
+        assert(rows <= std.math.maxInt(u32));
+    }
+    const blocks: u64 = hyper_hc8.blocksPerRow(cols);
+    const codes = rows * cols;
+    const scales = rows * blocks * hyper_hc8.scale_bytes;
+    if (extent.slot_bytes != codes + scales) {
+        std.debug.print(
+            "loaded: hc8 extent at slot {d} holds {d} B; role {s} is {d} codes " ++
+                "+ {d} fp16 scales = {d} B\n",
+            .{
+                extent.slot,
+                extent.slot_bytes,
+                @tagName(extent.role),
+                codes,
+                scales,
+                codes + scales,
+            },
+        );
+        return BindError.WrongShape;
+    } else {
+        assert(extent.slot_bytes == codes + scales);
+    }
+    return .{
+        .codes = viewOf(arena, extent.slot, codes),
+        .scales = viewOf(arena, extent.slot + codes, scales),
+        .rows = @intCast(rows),
+        .cols = cols,
+    };
+}
+
+/// The hyper-mix view of one extent: BF16 words for a raw slot, hc8 codes and
+/// fp16 scales for a converted one. The dense conversions (E4M3, Q8_0) name no
+/// hyper mix matrix, so a slot holding one is refused rather than read.
+fn hcMixViewOf(
+    arena: cuda_context.DeviceBuffer,
+    extent: shard.Extent,
+    rows: u64,
+    cols: u32,
+) !exec.HcMix {
+    assert(rows > 0);
+    assert(cols > 0);
+
+    return switch (extent.mode) {
+        .raw => .{ .bf16 = try bf16ViewOf(arena, extent, rows, cols) },
+        .hc8 => .{ .hc8 = try hc8ViewOf(arena, extent, rows, cols) },
+        .e4m3, .q8 => BindError.WrongDtype,
+    };
+}
+
 /// The typed view of one extent: which dtype a slot holds is the mode the
 /// loader filled it in, so the tag and the bytes cannot disagree.
 fn weightViewOf(
@@ -14495,6 +14604,7 @@ fn weightViewOf(
         .raw => .{ .bf16 = try bf16ViewOf(arena, extent, rows, cols) },
         .e4m3 => .{ .fp8 = try fp8ViewOf(arena, extent, rows, cols) },
         .q8 => .{ .q8 = try q8ViewOf(arena, extent, rows, cols) },
+        .hc8 => .{ .hc8 = try hc8ViewOf(arena, extent, rows, cols) },
     };
 }
 
@@ -14514,6 +14624,7 @@ fn headBandData(head: exec.Weight) cuda_context.DeviceBuffer {
         .bf16 => |matrix| matrix.data,
         .fp8 => |matrix| matrix.codes,
         .q8 => |matrix| matrix.codes,
+        .hc8 => |matrix| matrix.codes,
     };
 }
 
@@ -14557,6 +14668,18 @@ fn sliceHead(head: exec.Weight, first: u32, count: u32) exec.Weight {
                     matrix.scales,
                     at * matrix.blocks() * dense_int8.scaleBytes(),
                     words * matrix.blocks() * dense_int8.scaleBytes(),
+                ),
+                .rows = count,
+                .cols = matrix.cols,
+            },
+        },
+        .hc8 => |matrix| .{
+            .hc8 = .{
+                .codes = viewOf(matrix.codes, at * cols, words * cols),
+                .scales = viewOf(
+                    matrix.scales,
+                    at * matrix.blocks() * hyper_hc8.scale_bytes,
+                    words * matrix.blocks() * hyper_hc8.scale_bytes,
                 ),
                 .rows = count,
                 .cols = matrix.cols,

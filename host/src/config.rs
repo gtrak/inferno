@@ -283,7 +283,7 @@ include!(concat!(env!("OUT_DIR"), "/core_variables.rs"));
 /// The generated half above cannot take a name away from this one, so the
 /// hand-maintained list shrinks only when a name's reader stops being spelled
 /// as a bare `getenv` call in `core/src`.
-const FOREIGN_VARIABLES: [(&str, &str); 70] = [
+const FOREIGN_VARIABLES: [(&str, &str); 71] = [
     (
         "layer_gaps",
         "core/src/hw/kernel_family.zig: the W13-GAP inter-launch gap census (default off)",
@@ -323,6 +323,11 @@ const FOREIGN_VARIABLES: [(&str, &str); 70] = [
     (
         "int8_prefill",
         "core/model/exec.zig: the int8 expert prefill arm",
+    ),
+    (
+        "hyper_hc8",
+        "core/weights/hyper_hc8.zig: the hc8 hyper-mix arm (int8 codes + one \
+         fp16 scale per 32, default off)",
     ),
     (
         "hyper_single",

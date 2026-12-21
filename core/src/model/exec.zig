@@ -19,6 +19,7 @@ const cuda_context = @import("../hw/api.zig").cuda_context;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const collective = @import("collective.zig");
 const dense_int8 = @import("../weights/dense_int8.zig");
+const hyper_hc8 = @import("../weights/hyper_hc8.zig");
 const epochs = @import("../hw/epochs.zig");
 const guards = @import("../hw/buffer.zig");
 const elementwise = @import("../kernels/elementwise.zig");
@@ -905,6 +906,44 @@ pub const Q8Matrix = struct {
     }
 };
 
+/// One **hc8** weight matrix as the loader left it at its slot: `rows * cols`
+/// signed bytes, then its **fp16** scales - one per
+/// `hyper_hc8.block_elements` contracted elements, in the order
+/// `hw/load_session.zig`'s `copyConvertedHc8` writes them.
+///
+/// This is `weights/hyper_hc8.zig`'s layout (`INFERNO_HYPER_HC8`), the format
+/// basalt's served pack ships for the hyper-connection mix matrices. It is the
+/// dense `Q8Matrix`'s shape with a two-byte scale, which is why the two are
+/// separate types: a view whose scale region is `rows * blocks * 2` bytes cannot
+/// be read as `rows * blocks * 4`, and `check` refuses the mismatch by count.
+pub const Hc8Matrix = struct {
+    /// int8 codes, one per element, row-major: `rows * cols` bytes.
+    codes: cuda_context.DeviceBuffer,
+    /// fp16 scale of each 32-element block of each output row, as raw bits.
+    scales: cuda_context.DeviceBuffer,
+    rows: u32,
+    cols: u32,
+
+    /// Whether the view is exactly its matrix, in the layout the copy writes.
+    pub fn check(self: Hc8Matrix) void {
+        assert(self.rows > 0);
+        assert(self.cols > 0);
+        assert(self.cols % hyper_hc8.block_elements == 0);
+
+        const per_row: u64 = self.blocks();
+        assert(self.codes.bytes == @as(u64, self.rows) * self.cols);
+        assert(self.scales.bytes ==
+            @as(u64, self.rows) * per_row * hyper_hc8.scale_bytes);
+    }
+
+    /// fp16 scales one output row carries: `hyper_hc8.blocksPerRow`'s answer.
+    pub fn blocks(self: Hc8Matrix) u32 {
+        assert(self.cols > 0);
+
+        return hyper_hc8.blocksPerRow(self.cols);
+    }
+};
+
 /// One bound weight matrix, in the dtype the loader left at its slot.
 ///
 /// The tag is the **only** thing that decides which kernel family reads a bound
@@ -917,6 +956,7 @@ pub const Weight = union(enum) {
     bf16: Bf16Matrix,
     fp8: Fp8Matrix,
     q8: Q8Matrix,
+    hc8: Hc8Matrix,
 
     /// Output rows of the product.
     pub fn rows(self: Weight) u32 {
@@ -924,6 +964,7 @@ pub const Weight = union(enum) {
             .bf16 => |matrix| matrix.rows,
             .fp8 => |matrix| matrix.rows,
             .q8 => |matrix| matrix.rows,
+            .hc8 => |matrix| matrix.rows,
         };
     }
 
@@ -933,6 +974,7 @@ pub const Weight = union(enum) {
             .bf16 => |matrix| matrix.cols,
             .fp8 => |matrix| matrix.cols,
             .q8 => |matrix| matrix.cols,
+            .hc8 => |matrix| matrix.cols,
         };
     }
 
@@ -947,6 +989,9 @@ pub const Weight = union(enum) {
             .q8 => out_rows * width +
                 out_rows * dense_int8.blocksPerRow(@intCast(width)) *
                     dense_int8.scaleBytes(),
+            .hc8 => out_rows * width +
+                out_rows * hyper_hc8.blocksPerRow(@intCast(width)) *
+                    hyper_hc8.scale_bytes,
         };
     }
 
@@ -985,6 +1030,15 @@ pub const Weight = union(enum) {
                 .scales = matrix.scales.pointer + at * matrix.blocks() *
                     dense_int8.scaleBytes(),
                 .kind = .q8,
+            },
+            .hc8 => |matrix| .{
+                .rows = count,
+                .cols = matrix.cols,
+                .first = matrix.codes.pointer + at * width,
+                // The same per-32 row stride as `.q8`, on a two-byte scale.
+                .scales = matrix.scales.pointer + at * matrix.blocks() *
+                    hyper_hc8.scale_bytes,
+                .kind = .hc8,
             },
         };
     }
@@ -1040,6 +1094,24 @@ pub const Weight = union(enum) {
                 }
                 matrix.check();
             },
+            .hc8 => |matrix| {
+                if (matrix.codes.bytes != out_rows * width or
+                    matrix.scales.bytes != out_rows * matrix.blocks() *
+                        hyper_hc8.scale_bytes)
+                {
+                    std.debug.print(
+                        "loaded: hc8 view {d} x {d} in {d} B codes + {d} B " ++
+                            "fp16 block scales\n",
+                        .{
+                            matrix.rows,
+                            matrix.cols,
+                            matrix.codes.bytes,
+                            matrix.scales.bytes,
+                        },
+                    );
+                }
+                matrix.check();
+            },
         }
     }
 };
@@ -1070,7 +1142,7 @@ const WeightBlock = struct {
             .pointer = self.first,
             .bytes = switch (self.kind) {
                 .bf16 => words * bf16_bytes,
-                .e4m3, .q8 => words,
+                .e4m3, .q8, .hc8 => words,
             },
         };
     }
@@ -1085,37 +1157,107 @@ const WeightBlock = struct {
             .bf16 => 0,
             .e4m3 => 1,
             .q8 => dense_int8.blocksPerRow(self.cols),
+            .hc8 => hyper_hc8.blocksPerRow(self.cols),
+        };
+        const per_scale: u64 = switch (self.kind) {
+            .bf16, .e4m3 => f32_bytes,
+            .q8 => dense_int8.scaleBytes(),
+            .hc8 => hyper_hc8.scale_bytes,
         };
         return .{
             .pointer = self.scales,
-            .bytes = @as(u64, self.rows) * per_row * switch (self.kind) {
-                .bf16 => 0,
-                .e4m3 => f32_bytes,
-                .q8 => dense_int8.scaleBytes(),
-            },
+            .bytes = @as(u64, self.rows) * per_row * per_scale,
         };
     }
 };
 
-/// Which kernel family a weight block belongs to.
+/// Which kernel family a weight block belongs to. `.hc8` is the hyper mix
+/// matrices' format: no dense launch reads it (`launchBlockWeight` refuses it),
+/// which is what the tag says - the block cannot be handed to a q8 or a bf16
+/// entry point and be read as the wrong format.
 pub const BlockKind = enum {
     bf16,
     e4m3,
     q8,
+    hc8,
 };
 
-/// One hyper-connection block's three mix tensors, bf16 as the checkpoint
-/// stores them: the per-stream norm weight, the low-rank down and up
-/// projections. A decoder layer's block adds a fourth (its injection weights);
-/// the final mixer has none (`use_combine = false`).
-const HcBf16 = struct {
+/// One hyper-connection **mix matrix**, in the dtype the load left it at its
+/// slot: the checkpoint's BF16 words, or the `hc8` int8 codes and fp16 block
+/// scales the load converted them into (`weights/hyper_hc8.zig`).
+///
+/// The tag is the whole decision: the decode split's launchers read either
+/// format where it lies, and the prefill forms — which keep their bf16 kernels
+/// — read an hc8 matrix through a widened mirror instead
+/// (`launchHyperMixLoaded`). The norm and injection weights are 20 KB and stay
+/// BF16, so they are `Bf16Matrix` in `HcWeights` and not this union.
+pub const HcMix = union(enum) {
+    bf16: Bf16Matrix,
+    hc8: Hc8Matrix,
+
+    /// Output rows of the product.
+    pub fn rows(self: HcMix) u32 {
+        return switch (self) {
+            .bf16 => |matrix| matrix.rows,
+            .hc8 => |matrix| matrix.rows,
+        };
+    }
+
+    /// Contraction width.
+    pub fn cols(self: HcMix) u32 {
+        return switch (self) {
+            .bf16 => |matrix| matrix.cols,
+            .hc8 => |matrix| matrix.cols,
+        };
+    }
+
+    /// The weight pointer one launch reads: BF16 words or int8 codes.
+    pub fn data(self: HcMix) cuda_driver.DevicePtr {
+        return switch (self) {
+            .bf16 => |matrix| matrix.data.pointer,
+            .hc8 => |matrix| matrix.codes.pointer,
+        };
+    }
+
+    /// The fp16 block scales, or zero for BF16, which has none.
+    pub fn scales(self: HcMix) cuda_driver.DevicePtr {
+        return switch (self) {
+            .bf16 => 0,
+            .hc8 => |matrix| matrix.scales.pointer,
+        };
+    }
+
+    /// `elementwise.WeightDtype`'s tag for this matrix.
+    pub fn dtype(self: HcMix) elementwise.WeightDtype {
+        return switch (self) {
+            .bf16 => .bf16,
+            .hc8 => .hc8,
+        };
+    }
+
+    pub fn check(self: HcMix) void {
+        assert(self.rows() > 0);
+        assert(self.cols() > 0);
+
+        switch (self) {
+            .bf16 => |matrix| matrix.check(),
+            .hc8 => |matrix| matrix.check(),
+        }
+    }
+};
+
+/// One hyper-connection block's three mix tensors: the per-stream norm weight
+/// and the low-rank down and up projections. A decoder layer's block adds a
+/// fourth (its injection weights); the final mixer has none
+/// (`use_combine = false`).
+const HcWeights = struct {
     norm: Bf16Matrix,
-    mix_down: Bf16Matrix,
-    mix_up: Bf16Matrix,
+    mix_down: HcMix,
+    mix_up: HcMix,
 
     /// Checks the three views against the config's hyper-connection shape. A
     /// wrong view is a refusal, not a product.
-    fn check(self: HcBf16, config: fixtures.RefConfig) void {
+    fn check(self: HcWeights, config: fixtures.RefConfig) void {
         assert(config.hc_lowrank > 0);
         assert(config.hc_count > 0);
 
@@ -1124,10 +1266,18 @@ const HcBf16 = struct {
         self.mix_up.check();
         const hyper: u64 = config.hyper_size();
         assert(self.norm.rows * self.norm.cols == hyper);
-        assert(self.mix_down.rows == config.hc_lowrank);
-        assert(self.mix_down.cols == hyper);
-        assert(self.mix_up.rows == hyper);
-        assert(self.mix_up.cols == config.hc_lowrank);
+        assert(self.mix_down.rows() == config.hc_lowrank);
+        assert(self.mix_down.cols() == hyper);
+        assert(self.mix_up.rows() == hyper);
+        assert(self.mix_up.cols() == config.hc_lowrank);
+        // The two matrices are independent formats: `INFERNO_HYPER_HC8`
+        // converts the `down` matrices and leaves the `up` matrices bf16, and
+        // the decode split's two weight-carrying phases dispatch separately. A
+        // `down` in hc8 beside an `up` in bf16 is the arm, not an error;
+        // `HcMix` is a union of the two formats, so there is no third state to
+        // refuse here, and each matrix's own `check` asserts its scales.
+        self.mix_down.check();
+        self.mix_up.check();
     }
 };
 
@@ -1448,7 +1598,7 @@ pub const LoadedLayer = struct {
 /// layers' blocks and the draft module's two are `LoadedLayer`s, so this is the
 /// one lookup for either.
 pub fn layerHyperViews(layer: LoadedLayer, which: HcBlock) !struct {
-    weights: HcBf16,
+    weights: HcWeights,
     inject: Bf16Matrix,
 } {
     which.check();
@@ -1458,14 +1608,15 @@ pub fn layerHyperViews(layer: LoadedLayer, which: HcBlock) !struct {
     const mix_up = layer.findKind(kinds[2]) orelse return error.LayerNotBound;
     const inject_weight = layer.findKind(kinds[3]) orelse
         return error.LayerNotBound;
-    // The four hyper-connection tensors are not in the conversion's whitelist,
-    // so their views are BF16 bytes; a converted slot here would mean the
-    // whitelist and the walk disagree, and is refused rather than read as words.
+    // The norm and injection weights are 20 KB a block and are in no conversion
+    // whitelist, so their views are BF16 bytes; a converted slot there would
+    // mean the whitelist and the walk disagree, and is refused rather than read
+    // as words. The two mix matrices are the hc8 arm's (`IHcMix`).
     return .{
         .weights = .{
             .norm = try bf16MatrixOf(norm),
-            .mix_down = try bf16MatrixOf(mix_down),
-            .mix_up = try bf16MatrixOf(mix_up),
+            .mix_down = try hcMixOf(mix_down),
+            .mix_up = try hcMixOf(mix_up),
         },
         .inject = try bf16MatrixOf(inject_weight),
     };
@@ -1474,15 +1625,15 @@ pub fn layerHyperViews(layer: LoadedLayer, which: HcBlock) !struct {
 pub const LoadedMixer = struct {
     /// bf16 `[1, hyper]`: the per-stream norm weight, read as `1 + weight`.
     norm: Bf16Matrix,
-    /// bf16 `[hc_lowrank, hyper]`.
-    mix_down: Bf16Matrix,
-    /// bf16 `[hyper, hc_lowrank]`.
-    mix_up: Bf16Matrix,
+    /// `[hc_lowrank, hyper]`: BF16, or hc8 for the model's own final mixer.
+    mix_down: HcMix,
+    /// `[hyper, hc_lowrank]`: the same format as `mix_down`.
+    mix_up: HcMix,
 
-    /// The `HcBf16` view the launch takes.
-    pub fn block(self: LoadedMixer) HcBf16 {
+    /// The `HcWeights` view the launch takes.
+    pub fn block(self: LoadedMixer) HcWeights {
         assert(self.norm.rows > 0);
-        assert(self.mix_down.rows > 0);
+        assert(self.mix_down.rows() > 0);
 
         return .{
             .norm = self.norm,
@@ -1495,13 +1646,13 @@ pub const LoadedMixer = struct {
     /// mix reads them in.
     pub fn check(self: LoadedMixer) void {
         assert(self.norm.rows > 0);
-        assert(self.mix_down.rows > 0);
+        assert(self.mix_down.rows() > 0);
 
         self.norm.check();
         self.mix_down.check();
         self.mix_up.check();
-        assert(self.mix_up.rows == self.mix_down.cols);
-        assert(self.mix_up.cols == self.mix_down.rows);
+        assert(self.mix_up.rows() == self.mix_down.cols());
+        assert(self.mix_up.cols() == self.mix_down.rows());
     }
 };
 
@@ -2079,6 +2230,19 @@ fn launchBf16Rows(
 fn bf16MatrixOf(weight: Weight) !Bf16Matrix {
     return switch (weight) {
         .bf16 => |matrix| matrix,
+        .fp8, .q8, .hc8 => error.WeightConverted,
+    };
+}
+
+/// The hyper-connection mix view of a bound weight: BF16 words as the checkpoint
+/// stores them, or the `hc8` codes and fp16 scales the load converted them into
+/// (`weights/hyper_hc8.zig`, `INFERNO_HYPER_HC8`). The dense conversions (E4M3,
+/// Q8_0) name no hyper tensor, so a slot holding one is a whitelist/walk
+/// disagreement and is refused rather than read as codes.
+fn hcMixOf(weight: Weight) !HcMix {
+    return switch (weight) {
+        .bf16 => |matrix| .{ .bf16 = matrix },
+        .hc8 => |matrix| .{ .hc8 = matrix },
         .fp8, .q8 => error.WeightConverted,
     };
 }
@@ -2101,11 +2265,11 @@ fn bf16MatrixOf(weight: Weight) !Bf16Matrix {
 fn combineBf16Rows(first: Weight, second: Weight) ?Weight {
     const left = switch (first) {
         .bf16 => |matrix| matrix,
-        .fp8, .q8 => return null,
+        .fp8, .q8, .hc8 => return null,
     };
     const right = switch (second) {
         .bf16 => |matrix| matrix,
-        .fp8, .q8 => return null,
+        .fp8, .q8, .hc8 => return null,
     };
     if (left.cols != right.cols) return null;
     if (right.data.pointer != left.data.pointer + left.data.bytes) return null;
@@ -2981,6 +3145,12 @@ pub const Model = struct {
     /// Beside the arena like the finiteness mask, so a page-scale side buffer
     /// cannot move the prefill chunk the carve derives.
     hc_scratch: cuda_context.DeviceBuffer = .{ .pointer = 0, .bytes = 0 },
+    /// BF16 mirror of one block's two hc8 hyper mix matrices: the prefill
+    /// forms read bf16 weights where they lie, so `widenHyperMixHc8` widens a
+    /// converted pair here once per launch. Two `hyper * lowrank` bf16 matrices
+    /// = 13.1 MB at the production shape, allocated only when
+    /// `INFERNO_HYPER_HC8` is on and beside the arena like `hc_scratch`.
+    hc8_mirror: cuda_context.DeviceBuffer = .{ .pointer = 0, .bytes = 0 },
     /// u32 `[1]`: the decode router's fused-launch arrival counter
     /// (`moe_router_row_topk`). The grid's last block clears it before it
     /// returns, so a launch cannot see the one before it; it sits beside the
@@ -3254,6 +3424,7 @@ pub const Model = struct {
         try self.allocateRopeTables();
         try self.allocateFinitenessMask();
         try self.allocateHyperScratch();
+        try self.allocateHyperMirror();
         try self.allocateRouterCounter();
         if (self.loadedSource()) |source| {
             if (source.draft != null) try self.allocateDraftScratch();
@@ -3593,6 +3764,10 @@ pub const Model = struct {
             self.hc_scratch.free();
             self.hc_scratch = .{ .pointer = 0, .bytes = 0 };
         }
+        if (self.hc8_mirror.pointer != 0) {
+            self.hc8_mirror.free();
+            self.hc8_mirror = .{ .pointer = 0, .bytes = 0 };
+        }
         if (self.draft_scratch) |*scratch| {
             scratch.deinit();
             self.draft_scratch = null;
@@ -3671,6 +3846,112 @@ pub const Model = struct {
             glue.allocationBytes(bytes),
         );
         assert(self.hc_scratch.bytes >= bytes);
+    }
+
+    /// Allocates the bf16 mirror of one block's hc8 hyper mix matrices,
+    /// **only when the arm is on**: with `INFERNO_HYPER_HC8` off the matrices
+    /// are bf16 as they lie and the prefill forms read them where they are, so
+    /// the 6.55 MB is not spent. Beside the arena like `hc_scratch`, for the
+    /// same reason: it must not enter the carve's arithmetic.
+    ///
+    /// **As many matrices as the mode can convert** (`hyper_hc8.mirrorMatrices`):
+    /// one for the `down` and the `up` arms, two for `both`. A block converts at
+    /// most that many, so `widenHyperMixHc8` reuses the same words every block.
+    fn allocateHyperMirror(self: *Model) !void {
+        assert(self.hc8_mirror.pointer == 0);
+        assert(self.hc8_mirror.bytes == 0);
+
+        const matrices = hyper_hc8.mirrorMatrices(try hyper_hc8.mode());
+        if (matrices == 0) return;
+        const words: u64 = @as(u64, self.config.hyper_size()) *
+            self.config.hc_lowrank;
+        const bytes: u64 = @as(u64, matrices) * words * bf16_bytes;
+        assert(bytes > 0);
+        self.hc8_mirror = try cuda_context.DeviceBuffer.allocate(
+            glue.allocationBytes(bytes),
+        );
+        assert(self.hc8_mirror.bytes >= bytes);
+    }
+
+    /// Widens a block's hc8 mix matrices into `hc8_mirror` and points `tensors`
+    /// at the bf16 words, which is what the prefill forms read.
+    ///
+    /// One `ew_hyper_hc8_dequant_bf16` launch an hc8 matrix, on the same stream
+    /// before the prefill launch, so the mirror is live for the launch that
+    /// reads it and dead the moment the next block's widen overwrites it. A
+    /// matrix that is still bf16 is pointed at its own words and not widened:
+    /// `INFERNO_HYPER_HC8` converts the `down` matrices only, so on this arm
+    /// the mirror holds one matrix and the `up` matrix is read where it lies.
+    fn widenHyperMixHc8(
+        self: *Model,
+        weights: HcWeights,
+        tensors: *elementwise.HyperTensors,
+    ) !void {
+        assert(weights.mix_down == .hc8 or weights.mix_up == .hc8);
+        assert(tensors.mix_down_weights == .hc8 or
+            tensors.mix_up_weights == .hc8);
+
+        if (self.hc8_mirror.pointer == 0) {
+            // The mirror is sized at init from the same switch the load's
+            // whitelist read; a converted matrix with no mirror means the two
+            // disagreed, which is a refusal rather than an allocation here.
+            return error.Hc8MirrorMissing;
+        }
+        const words_down: u64 = @as(u64, weights.mix_down.rows()) *
+            weights.mix_down.cols();
+        const words_up: u64 = @as(u64, weights.mix_up.rows()) *
+            weights.mix_up.cols();
+        assert(words_down > 0 and words_up > 0);
+        assert(words_down <= std.math.maxInt(u32));
+        assert(words_up <= std.math.maxInt(u32));
+        const stream = self.ple.stream.handle;
+        // The mirror is sized from the mode (`hyper_hc8.mirrorMatrices`), so the
+        // converted matrices are placed end to end and the total must fit: a
+        // mode whose whitelist claims more than the mirror holds is a refusal
+        // here, not a write past the end of it.
+        const down_at = self.hc8_mirror.pointer;
+        const up_at = down_at +
+            (if (weights.mix_down == .hc8) words_down * bf16_bytes else 0);
+        const used: u64 = (if (weights.mix_down == .hc8) words_down * bf16_bytes else 0) +
+            (if (weights.mix_up == .hc8) words_up * bf16_bytes else 0);
+        if (used > self.hc8_mirror.bytes) {
+            return error.Hc8MirrorTooSmall;
+        } else {
+            assert(used <= self.hc8_mirror.bytes);
+        }
+        if (weights.mix_down == .hc8) {
+            const down = weights.mix_down.hc8;
+            try elementwise.launchHyperHc8Dequant(
+                &self.elementwise_kernels,
+                stream,
+                down.codes.pointer,
+                down.scales.pointer,
+                down_at,
+                @intCast(words_down),
+            );
+            tensors.mix_down = down_at;
+            tensors.mix_down_scales = 0;
+            tensors.mix_down_weights = .bf16;
+        } else {
+            assert(tensors.mix_down_scales == 0);
+        }
+        if (weights.mix_up == .hc8) {
+            const up = weights.mix_up.hc8;
+            try elementwise.launchHyperHc8Dequant(
+                &self.elementwise_kernels,
+                stream,
+                up.codes.pointer,
+                up.scales.pointer,
+                up_at,
+                @intCast(words_up),
+            );
+            tensors.mix_up = up_at;
+            tensors.mix_up_scales = 0;
+            tensors.mix_up_weights = .bf16;
+        } else {
+            assert(tensors.mix_up_scales == 0);
+        }
+        assert(tensors.bothBf16());
     }
 
     /// The draft (MTP) module's scratch, on the rank that holds the module.
@@ -5747,7 +6028,8 @@ pub const Model = struct {
                 .inject_weight = inject_weight,
                 .mixed = mixed.pointer,
                 .injection = injection,
-                .weights = .f32,
+                .mix_down_weights = .f32,
+                .mix_up_weights = .f32,
             },
             self.hyperShape(tokens),
             self.config.rms_norm_eps,
@@ -5782,7 +6064,7 @@ pub const Model = struct {
         assert(self.layerIndexOk(layer.index));
 
         const views = try layerHyperViews(layer, which);
-        try self.launchHyperMixBf16(
+        try self.launchHyperMixLoaded(
             views.weights,
             views.inject,
             tokens,
@@ -5825,15 +6107,16 @@ pub const Model = struct {
         return true;
     }
 
-    /// One bf16 hyper-connection launch over `x` into `mixed`.
+    /// One hyper-connection launch over `x` into `mixed`, on whichever mix
+    /// format the load left the block's two matrices in.
     ///
     /// `inject` is the block's injection weights, or null for the final mixer,
     /// whose `use_combine` is false: the kernel reads a null pointer as "no
     /// injection" and writes no `state.injection`, so the model's last mix is
     /// this kernel and not a second one.
-    fn launchHyperMixBf16(
+    fn launchHyperMixLoaded(
         self: *Model,
-        weights: HcBf16,
+        weights: HcWeights,
         inject_weights: ?Bf16Matrix,
         tokens: u32,
         mixed: *const cuda_context.DeviceBuffer,
@@ -5857,15 +6140,21 @@ pub const Model = struct {
             self.state.injection.pointer
         else
             0;
-        const tensors = elementwise.HyperTensors{
+        var tensors = elementwise.HyperTensors{
             .input = self.state.hyper.pointer,
             .norm_weight = weights.norm.data.pointer,
-            .mix_down = weights.mix_down.data.pointer,
-            .mix_up = weights.mix_up.data.pointer,
+            .mix_down = weights.mix_down.data(),
+            .mix_up = weights.mix_up.data(),
             .inject_weight = inject_pointer,
             .mixed = mixed.pointer,
             .injection = injection_pointer,
-            .weights = .bf16,
+            // Each matrix is read in its own format: the decode split runs the
+            // two weight-carrying phases separately, and `INFERNO_HYPER_HC8`
+            // converts the `down` matrices while the `up` matrices stay bf16.
+            .mix_down_weights = weights.mix_down.dtype(),
+            .mix_up_weights = weights.mix_up.dtype(),
+            .mix_down_scales = weights.mix_down.scales(),
+            .mix_up_scales = weights.mix_up.scales(),
             // Only the decode split writes the bf16 copy; the forms below
             // refuse a non-zero pointer, so the ask is dropped where the form
             // cannot honour it and `mixedBf16Ready` is what the caller then
@@ -5905,6 +6194,15 @@ pub const Model = struct {
                 },
             );
         } else {
+            if (weights.mix_down == .hc8 or weights.mix_up == .hc8) {
+                // The prefill forms keep their bf16 kernels and read the two
+                // matrices where they lie, so a converted mix is widened into
+                // the model's mirror once per launch: the operands are then the
+                // hc8 values (rounded once more to bf16, the format's only
+                // double rounding) and the prefill arithmetic is the shipped
+                // kernel's own.
+                try self.widenHyperMixHc8(weights, &tensors);
+            }
             // Four block forms, one set of products. The tensor-core form runs
             // `m16n8k16` with f32 accumulate on sixteen tokens per block and is
             // the only one whose arithmetic is not the fused block's own — its
@@ -6152,7 +6450,7 @@ pub const Model = struct {
         if (out.first_row != 0 or out.matrix.rows() != hidden) return null;
         switch (out.matrix) {
             .q8 => {},
-            .bf16, .fp8 => return null,
+            .bf16, .fp8, .hc8 => return null,
         }
         if (self.cluster) |cluster| {
             if (cluster.dense_rows < hidden) return null;
@@ -6209,7 +6507,7 @@ pub const Model = struct {
         self.cost_family.setPhase(.hyper_read);
 
         switch (self.weights) {
-            .loaded => |loaded| try self.launchHyperMixBf16(
+            .loaded => |loaded| try self.launchHyperMixLoaded(
                 (loaded.mixer orelse return error.NoModelTailOnStage).block(),
                 null,
                 tokens,
@@ -6548,6 +6846,9 @@ pub const Model = struct {
                     band,
                 );
             },
+            // The head is `lm_head`, which the hc8 whitelist does not name: a
+            // head in that format is a whitelist defect, not a missing arm.
+            .hc8 => return error.WeightConverted,
         }
     }
 
@@ -12120,6 +12421,9 @@ pub const Model = struct {
                 matrix.rows,
                 0,
             ),
+            // The dense MoE products (router, shared expert) are BF16 in the
+            // checkpoint and named by no hc8 whitelist.
+            .hc8 => return error.WeightConverted,
         }
     }
 
@@ -12175,6 +12479,7 @@ pub const Model = struct {
                 row_stride,
                 first,
             ),
+            .hc8 => return error.WeightConverted,
         }
     }
 
@@ -12232,6 +12537,7 @@ pub const Model = struct {
                 matrix.rows,
                 0,
             ),
+            .hc8 => return error.WeightConverted,
         }
     }
 
@@ -12311,6 +12617,9 @@ pub const Model = struct {
                     matrix.cols,
                 );
             },
+            // The hc8 format is the hyper mix matrices' alone, so no dense row
+            // product is bound to it.
+            .hc8 => return error.WeightConverted,
         }
     }
 
@@ -12366,7 +12675,7 @@ pub const Model = struct {
                         );
                         return false;
                     },
-                    .bf16, .q8 => {},
+                    .bf16, .q8, .hc8 => {},
                 },
                 .q8 => |left| switch (second) {
                     .q8 => |right| {
@@ -12388,9 +12697,9 @@ pub const Model = struct {
                         if (self.host_gap.enabled) self.host_gap.firstLaunch();
                         return second_bf16 != null;
                     },
-                    .bf16, .fp8 => {},
+                    .bf16, .fp8, .hc8 => {},
                 },
-                .bf16 => {},
+                .bf16, .hc8 => {},
             }
         }
         assert(second_bf16 == null);
@@ -13842,7 +14151,7 @@ pub const Model = struct {
         try self.uploadPositions(1, position);
         const want_bf16 = self.mixedBf16Ready(1);
         const attn = try layerHyperViews(draft.layer, .attn);
-        try self.launchHyperMixBf16(
+        try self.launchHyperMixLoaded(
             attn.weights,
             attn.inject,
             1,
@@ -13865,7 +14174,7 @@ pub const Model = struct {
             null,
         );
         const mlp = try layerHyperViews(draft.layer, .mlp);
-        try self.launchHyperMixBf16(
+        try self.launchHyperMixLoaded(
             mlp.weights,
             mlp.inject,
             1,
@@ -13902,7 +14211,7 @@ pub const Model = struct {
         // are dead work there. The advance's `draft_scratch.h` copy above is
         // what the next step consumes.
         if (sample_row) {
-            try self.launchHyperMixBf16(
+            try self.launchHyperMixLoaded(
                 draft.mixer.block(),
                 null,
                 1,
@@ -14198,7 +14507,7 @@ pub const Model = struct {
         // it is refused rather than read as BF16 words.
         const index_view = switch (index_weight) {
             .bf16 => |matrix| matrix.data,
-            .fp8, .q8 => return error.IndexerWeightConverted,
+            .fp8, .q8, .hc8 => return error.IndexerWeightConverted,
         };
         self.cost_family.setPhase(.indexer);
         try self.indexer(
@@ -14420,6 +14729,9 @@ pub const Model = struct {
                 });
                 return;
             },
+            // `q_proj` is not in the hc8 whitelist: an hc8 slot here is a
+            // whitelist defect, not a missing arm.
+            .hc8 => return error.WeightConverted,
         }
         // One launch per head and half over every token: the per-token form
         // issued 2 launches per (token, head) - 21,504 per layer at a 448-token
@@ -14543,6 +14855,11 @@ pub const Model = struct {
         if (block.kind != .q8) assert(inject_record == null);
 
         switch (block.kind) {
+            // The hc8 format is the hyper-connection mix matrices' and reads
+            // through its own launchers; no dense block is bound to it, and a
+            // block that is refuses here rather than being read as codes by a
+            // dense kernel.
+            .hc8 => return error.WeightConverted,
             .bf16 => try self.ple.projectRows(.{
                 .x = x.pointer,
                 .weight = block.first,
@@ -16503,6 +16820,9 @@ pub const Model = struct {
                     );
                 }
             },
+            // The hc8 format is the hyper mix matrices' alone: no bf16 row
+            // product (the GDN gates, the attention projections) is bound to it.
+            .hc8 => return error.WeightConverted,
         }
     }
 
@@ -16567,11 +16887,11 @@ pub const Model = struct {
 
         const qkv_matrix = switch (qkv) {
             .q8 => |matrix| matrix,
-            .bf16, .fp8 => return false,
+            .bf16, .fp8, .hc8 => return false,
         };
         const z_matrix = switch (z) {
             .q8 => |matrix| matrix,
-            .bf16, .fp8 => return false,
+            .bf16, .fp8, .hc8 => return false,
         };
         // One plane serves both only when both contract over the same `k`, which
         // is the whole premise: two different `k`s would be two quantisations.

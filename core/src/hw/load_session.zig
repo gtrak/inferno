@@ -31,6 +31,7 @@ const cuda_context = @import("cuda_context.zig");
 const cuda_driver = @import("cuda_driver.zig");
 const dense_fp8 = @import("../weights/dense_fp8.zig");
 const dense_int8 = @import("../weights/dense_int8.zig");
+const hyper_hc8 = @import("../weights/hyper_hc8.zig");
 
 const assert = std.debug.assert;
 
@@ -107,6 +108,10 @@ pub const extent_mode_e4m3: u32 = 1;
 /// int8 codes with one FP32 scale per `dense_int8.block_elements` contracted
 /// elements: `weights/dense_int8.zig`'s Q8_0 layout.
 pub const extent_mode_q8: u32 = 2;
+/// int8 codes with one **fp16** scale per `hyper_hc8.block_elements` contracted
+/// elements: `weights/hyper_hc8.zig`'s `hc8` layout, the hyper-connection mix
+/// matrices.
+pub const extent_mode_hc8: u32 = 3;
 
 /// One device with an arena, a stream and a staging buffer: the single owner of
 /// the bytes a load puts on it.
@@ -313,6 +318,15 @@ pub export fn inferno_load_extents(
                 else => return code_refused,
             },
             extent_mode_q8 => copyConvertedQ8(
+                self,
+                arena,
+                extent,
+                source,
+            ) catch |err| switch (err) {
+                error.invalid_extent => return code_invalid_argument,
+                else => return code_refused,
+            },
+            extent_mode_hc8 => copyConvertedHc8(
                 self,
                 arena,
                 extent,
@@ -575,6 +589,92 @@ fn copyConvertedQ8(
                 @intCast(scale_bytes),
             );
         }
+        done += block;
+    }
+    try self.stream.synchronize();
+    assert(done == rows);
+}
+
+/// Fills one **hc8** extent: every source row is quantised into `cols` int8
+/// codes, which land at `dst_offset`, and its fp16 block scales, which land
+/// after all the codes - `cols / 32` scales a row, in the order
+/// `weights/hyper_hc8.zig`'s `quantiseRows` writes them.
+///
+/// `copyConvertedQ8`'s shape with two differences that are the format's: the
+/// scale is two bytes rather than four, and the quantiser is `hyper_hc8`'s,
+/// whose scale is rounded to cover the block rather than to nearest.
+fn copyConvertedHc8(
+    self: *Session,
+    arena: cuda_context.DeviceBuffer,
+    extent: Extent,
+    source: [*]const u8,
+) !void {
+    assert(extent.len > 0);
+    assert(extent.dst_len > 0);
+    assert(extent.row_bytes > 0);
+
+    if (extent.row_bytes % 2 != 0) return error.invalid_extent;
+    if (extent.len % extent.row_bytes != 0) return error.invalid_extent;
+    const cols: u32 = @intCast(extent.row_bytes / 2);
+    if (cols == 0 or cols % hyper_hc8.block_elements != 0) {
+        return error.invalid_extent;
+    } else {
+        assert(cols % hyper_hc8.block_elements == 0);
+    }
+    const rows: u64 = extent.len / extent.row_bytes;
+    const blocks: u64 = hyper_hc8.blocksPerRow(cols);
+    const codes_bytes: u64 = rows * cols;
+    const scales_bytes: u64 = rows * blocks * hyper_hc8.scale_bytes;
+    if (codes_bytes + scales_bytes != extent.dst_len) {
+        return error.invalid_extent;
+    } else {
+        assert(codes_bytes + scales_bytes == extent.dst_len);
+    }
+
+    const window = self.staging.slice();
+    const scale_offset: usize = @intCast(window.len - scale_room_bytes);
+    const codes_room: usize = scale_offset;
+    const scales_room: usize = @intCast(scale_room_bytes / hyper_hc8.scale_bytes);
+    if (codes_room == 0 or scales_room == 0) return error.invalid_extent;
+    const scales: [*]u16 = @ptrCast(@alignCast(window.ptr + scale_offset));
+
+    var done: u64 = 0;
+    while (done < rows) {
+        const rows_left = rows - done;
+        const block: u64 = @min(
+            rows_left,
+            @min(codes_room / cols, scales_room / blocks),
+        );
+        if (block == 0) return error.invalid_extent;
+        const block_bytes: usize = @intCast(block * cols);
+        // The previous block's two DMAs must have read the window before this
+        // block overwrites it: the same synchronise `copyExtent` needs.
+        try self.stream.synchronize();
+        const codes: [*]i8 = @ptrCast(@alignCast(window.ptr));
+        const block_from: usize = @intCast(
+            extent.src_offset + done * extent.row_bytes,
+        );
+        hyper_hc8.quantiseRowsParallel(
+            codes[0..@intCast(block * cols)],
+            scales[0..@intCast(block * blocks)],
+            source[block_from..][0..@intCast(block * cols * 2)],
+            cols,
+            @intCast(block),
+        ) catch return error.invalid_extent;
+        const codes_at = arena.pointer + extent.dst_offset + done * cols;
+        try self.stream.copy_h_to_d(
+            &cuda_context.DeviceBuffer{ .pointer = codes_at, .bytes = block_bytes },
+            &cuda_context.PinnedHostBuffer{ .pointer = window.ptr, .bytes = block_bytes },
+            @intCast(block_bytes),
+        );
+        const scale_bytes: usize = @intCast(block * blocks * hyper_hc8.scale_bytes);
+        const scales_at = arena.pointer + extent.dst_offset + codes_bytes +
+            done * blocks * hyper_hc8.scale_bytes;
+        try self.stream.copy_h_to_d(
+            &cuda_context.DeviceBuffer{ .pointer = scales_at, .bytes = scale_bytes },
+            &cuda_context.PinnedHostBuffer{ .pointer = @ptrCast(scales), .bytes = scale_bytes },
+            @intCast(scale_bytes),
+        );
         done += block;
     }
     try self.stream.synchronize();

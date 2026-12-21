@@ -480,6 +480,7 @@ test {
     _ = @import("weights/config.zig");
     _ = @import("weights/dense_int8.zig");
     _ = @import("weights/expert_int8.zig");
+    _ = @import("weights/hyper_hc8.zig");
     _ = @import("weights/load_api.zig");
     _ = @import("weights/manifest.zig");
     _ = @import("weights/quant.zig");
