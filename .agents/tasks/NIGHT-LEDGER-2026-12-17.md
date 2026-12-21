@@ -2212,3 +2212,19 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
 - First attempt green (real perfbench --samples 6 warm-up, no barrier_timeout); 1 passed 0 failed, 744 s.
 - **The remaining gap is the draft loop (W17-DRAFTLOOP in flight): 1.50 ms/draft step vs 1.13 ms
   kernel → ~0.3 ms/step exposed × 1.875 = ~0.55 ms/round.**
+
+## 04:55 (12-21) — W17-DRAFTLOOP merged (750bfd7): 1.50 ms/step premise refuted; advance dead-mixer skip −0.048 ms/round → B 99.34
+
+- **Premise refuted**: W16-SERVED2's 2.81 ms/round draft term is **0.70 advance + 1.875 × 1.13 sampled
+  steps** (a k-round runs k+1 module passes: 2.875 passes + 1.875 bands per round); 1.50 was 2.81/1.875
+  (divided by mean depth, not pass count). No 0.27–0.37 ms/pass exposed host exists: module pass 0.681 ms
+  = sum of kernels (44 launches), host issue 75 µs total hidden, kernels at the 448 GB/s roof (qsplit
+  141.8 µs 444 GB/s, o_proj 71.5 440, grouped gate/up 79.7 412, grouped rows 38.7 424); band 0.439 =
+  lm_head 381.6 µs at 99 % roof + barrier2 36.9 + launches 18.3.
+- **Landed**: skip the final hyperMix + sample cast on `draft_advance` (out_token == null; unread
+  state.mixed/stream_bf16): 4 launches, 45.7 µs recorded, **Δdraft/round −0.048 ms** (probe pairs
+  1.8210/1.8175 → 1.7695/1.7731, non-overlapping). Indexer fusion not taken (≤0.02, mixed geometries).
+- Gates PASS: digest dc85c99fe0092e4d ×2, ids identical, mtp_verify identity k=3, walls unchanged
+  (22.75/26.19/35.65), burst flat. Merged; **B 99.18 → 99.34 (R 28.94)** — still 0.19 ms short of 28.75.
+  Realistic draft remainder <0.15 ms/round. W17-VERIFYFIXED (fixed pool) + W17-FIRSTDRAFT (first-round
+  p2) in flight. REFUTED.md row added.
