@@ -3994,6 +3994,123 @@ gemv_q8_rows_shared_f16(const int8_t *__restrict__ w,
         w, w_scale, x, y, n, k, m, y_row_stride, y_first);
 }
 
+// The hardcoded three-row spelling of `gemv_q8_rows_shared`'s body: the
+// verify's dominant depth (`k = 2`, `m = 3`), where the generic nine-slot
+// accumulator array pays a guard for every row the verify does not have. The
+// arithmetic is `gemv_q8_shared_accum`'s own - `decode_q8_16`,
+// `q8_shared_unit<__nv_bfloat16>`'s four-group order, `fmaf(partial, block_scale,
+// acc)` in ascending unit order, and `reduce_row_group` over the same eight
+// lanes - so every written word is the one-row launch's.
+//
+// Two entries bind the block shape the GDN matrices want (measured on eight
+// cold matrices, `bench_q8v`, rows = 3): the 256-thread block (32 output rows,
+// 62 registers, 4 blocks/SM) keeps the small `n` (`out_proj`) grid at its own
+// rate, qkv 65.8 / z 40.5 / out 40.0 us against 70.0 / 43.9 / 41.1; the
+// 128-thread block (16 rows, `__launch_bounds__(128, 11)`, 40 registers, 11
+// blocks/SM - 44 warps) lands the wide `qkv`/`z` grids on their waves, qkv
+// 63.8 / z 39.5 us.
+template <int RowsPerBlock, typename Scale>
+__device__ __forceinline__ void gemv_q8_rows_shared_m3_block(
+    const int8_t *__restrict__ w,
+    const Scale *__restrict__ w_scale,
+    const __nv_bfloat16 *__restrict__ x,
+    __nv_bfloat16 *__restrict__ y,
+    int n, int k, int y_row_stride, int y_first) {
+    const RowSlot slot = row_slot_at(static_cast<int>(blockIdx.y), RowsPerBlock);
+    if (slot.row >= n) {
+        return;
+    }
+    const int8_t *w_row =
+        w + static_cast<size_t>(slot.row) * static_cast<size_t>(k);
+    const Scale *s_row = w_scale + static_cast<size_t>(slot.row) *
+                                       static_cast<size_t>(k / q8_block_elems);
+    const int units = k / 16;
+    float acc[3] = {0.0f, 0.0f, 0.0f};
+    for (int unit = slot.chunk_lane; unit < units; unit += gemv_lanes_per_row) {
+        const int ahead = unit + 2 * gemv_lanes_per_row;
+        if (gridDim.y * 8 <= 36 * 24 && ahead < units) {
+            const void *weight_line = w_row + ahead * 16;
+            const void *scale_line = s_row + ahead / q8_units_per_block;
+            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(weight_line));
+            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(scale_line));
+        }
+        const uint4 packed = *reinterpret_cast<const uint4 *>(w_row + unit * 16);
+        float weight[16];
+        decode_q8_16(packed, weight);
+        const float block_scale =
+            q8_scale_value(s_row[unit / q8_units_per_block]);
+#pragma unroll
+        for (int t = 0; t < 3; ++t) {
+            const __nv_bfloat16 *column =
+                x + static_cast<size_t>(t) * static_cast<size_t>(k) +
+                unit * 16;
+            acc[t] = fmaf(q8_shared_unit<__nv_bfloat16>(weight, column),
+                          block_scale, acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 3; ++t) {
+        const float total = reduce_row_group(acc[t], slot.group_mask);
+        if (slot.chunk_lane == 0) {
+            y[static_cast<size_t>(t) * static_cast<size_t>(y_row_stride) +
+              static_cast<size_t>(y_first) + slot.row] =
+                __float2bfloat16_rn(total);
+        }
+    }
+}
+
+static constexpr int gemv_q8_rows_shared_m3_wide_rows_per_block = 16;
+
+extern "C" __global__ void __launch_bounds__(gemv_block_threads, 4)
+gemv_q8_rows_shared_m3(const int8_t *__restrict__ w,
+                       const float *__restrict__ w_scale,
+                       const __nv_bfloat16 *__restrict__ x,
+                       __nv_bfloat16 *__restrict__ y,
+                       int n, int k, int m,
+                       int y_row_stride, int y_first) {
+    (void)m;
+    gemv_q8_rows_shared_m3_block<gemv_rows_per_block, float>(
+        w, w_scale, x, y, n, k, y_row_stride, y_first);
+}
+
+extern "C" __global__ void __launch_bounds__(gemv_block_threads, 4)
+gemv_q8_rows_shared_m3_f16(const int8_t *__restrict__ w,
+                           const __half *__restrict__ w_scale,
+                           const __nv_bfloat16 *__restrict__ x,
+                           __nv_bfloat16 *__restrict__ y,
+                           int n, int k, int m,
+                           int y_row_stride, int y_first) {
+    (void)m;
+    gemv_q8_rows_shared_m3_block<gemv_rows_per_block, __half>(
+        w, w_scale, x, y, n, k, y_row_stride, y_first);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 11)
+gemv_q8_rows_shared_m3_16(const int8_t *__restrict__ w,
+                          const float *__restrict__ w_scale,
+                          const __nv_bfloat16 *__restrict__ x,
+                          __nv_bfloat16 *__restrict__ y,
+                          int n, int k, int m,
+                          int y_row_stride, int y_first) {
+    (void)m;
+    gemv_q8_rows_shared_m3_block<gemv_q8_rows_shared_m3_wide_rows_per_block,
+                                 float>(w, w_scale, x, y, n, k, y_row_stride,
+                                        y_first);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 11)
+gemv_q8_rows_shared_m3_16_f16(const int8_t *__restrict__ w,
+                              const __half *__restrict__ w_scale,
+                              const __nv_bfloat16 *__restrict__ x,
+                              __nv_bfloat16 *__restrict__ y,
+                              int n, int k, int m,
+                              int y_row_stride, int y_first) {
+    (void)m;
+    gemv_q8_rows_shared_m3_block<gemv_q8_rows_shared_m3_wide_rows_per_block,
+                                 __half>(w, w_scale, x, y, n, k, y_row_stride,
+                                         y_first);
+}
+
 // The interleaved `q_proj` with its band shared across the verify's rows: the
 // same accumulation as the shared-band forms above, and `gemv_q8_qsplit_f32x`'s
 // parity rule and two destinations (`blockIdx`-independent: this form puts the

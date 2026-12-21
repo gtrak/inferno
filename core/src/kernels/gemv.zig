@@ -553,6 +553,19 @@ pub const Kernels = struct {
     /// `gemv_q8_rows_shared_f16`: the same kernel over f16 block scales, the
     /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
     q8_rows_shared_f16: kernel.Function,
+    /// `gemv_q8_rows_shared_m3`: the exact three-row spelling of
+    /// `gemv_q8_rows_shared` over a 256-thread block (32 output rows, 62
+    /// registers) - the verify's `k = 2` depth, where the generic nine-slot
+    /// accumulator array pays a guard per absent row.
+    q8_rows_shared_m3: kernel.Function,
+    /// `gemv_q8_rows_shared_m3_f16`: the same kernel over f16 block scales.
+    q8_rows_shared_m3_f16: kernel.Function,
+    /// `gemv_q8_rows_shared_m3_16`: the same body over a 128-thread block (16
+    /// output rows, `__launch_bounds__(128, 11)`, 40 registers, 44 warps/SM),
+    /// which puts the wide `qkv`/`z` grids on their waves.
+    q8_rows_shared_m3_16: kernel.Function,
+    /// `gemv_q8_rows_shared_m3_16_f16`: the same kernel over f16 block scales.
+    q8_rows_shared_m3_16_f16: kernel.Function,
     /// `gemv_q8_qsplit_f32x_shared`: `q_proj` over the verify's rows with the
     /// band shared and the parity rule of `gemv_q8_qsplit_f32x`.
     q8_qsplit_f32x_shared: kernel.Function,
@@ -722,6 +735,10 @@ pub const Kernels = struct {
             .q8_rows_shared_f32_f16 = try module.function("gemv_q8_rows_shared_f32_f16"),
             .q8_rows_shared = try module.function("gemv_q8_rows_shared"),
             .q8_rows_shared_f16 = try module.function("gemv_q8_rows_shared_f16"),
+            .q8_rows_shared_m3 = try module.function("gemv_q8_rows_shared_m3"),
+            .q8_rows_shared_m3_f16 = try module.function("gemv_q8_rows_shared_m3_f16"),
+            .q8_rows_shared_m3_16 = try module.function("gemv_q8_rows_shared_m3_16"),
+            .q8_rows_shared_m3_16_f16 = try module.function("gemv_q8_rows_shared_m3_16_f16"),
             .q8_qsplit_f32x_shared = try module.function("gemv_q8_qsplit_f32x_shared"),
             .q8_qsplit_f32x_shared_f16 = try module.function("gemv_q8_qsplit_f32x_shared_f16"),
             .q8_qsplit_f32x_shared_rows2 = try module.function("gemv_q8_qsplit_f32x_shared_rows2"),
@@ -3173,6 +3190,13 @@ pub fn launchGemvQ8RowsSharedF32(
 /// window keep the row-batched and token-tiled launches beside it. A written
 /// row is the row-batched kernel's word (`the shared-band bf16 rows gemv is
 /// bit-identical to one launch per row`).
+/// `gemv_q8_rows_shared_m3`'s wide-shape switch: the 128-thread, 16-row block
+/// (`m3_16`) is taken above this `n`. Measured on eight cold matrices at rows
+/// 3 (`bench_q8v`): `qkv` 10240x2560 65.76 -> 63.83 us, `z` 6144x2560 40.50 ->
+/// 39.51, while `out_proj` 2560x6144 is 40.00 (256-thread) against 44.06
+/// (128-thread).
+pub const shared_m3_wide_min_n: u32 = 4096;
+
 pub fn launchGemvQ8RowsShared(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -3212,6 +3236,30 @@ pub fn launchGemvQ8RowsShared(
         @ptrCast(&first_arg),
     };
     assert(parameters.len == 9);
+
+    // The `k = 2` verify's exact depth: a three-row body with no nine-slot
+    // guards. The two block shapes are the 256-thread block for a small `n`
+    // and the 128-thread, 16-row block for a wide one (`shared_m3_wide_min_n`).
+    if (rows == 3) {
+        if (shape.n > shared_m3_wide_min_n) {
+            try q8Function(&kernels.q8_rows_shared_m3_16, &kernels.q8_rows_shared_m3_16_f16).launch(
+                .{ 1, gridRows(shape.n, 16), 1 },
+                .{ 128, 1, 1 },
+                0,
+                stream.handle,
+                parameters[0..],
+            );
+        } else {
+            try q8Function(&kernels.q8_rows_shared_m3, &kernels.q8_rows_shared_m3_f16).launch(
+                .{ 1, gridRows(shape.n, rows_per_block), 1 },
+                .{ block_threads, 1, 1 },
+                0,
+                stream.handle,
+                parameters[0..],
+            );
+        }
+        return;
+    }
 
     try q8Function(&kernels.q8_rows_shared, &kernels.q8_rows_shared_f16).launch(
         .{ 1, gridRows(shape.n, rows_per_block), 1 },
@@ -11495,6 +11543,9 @@ test "the shared-band bf16 rows gemv is bit-identical to one launch per row" {
     // compared as well.
     try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = 200, .k = 128 }, 3);
     try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = 200, .k = 128 }, 9);
+    // The wide-shape three-row entry (`shape.n > shared_m3_wide_min_n`), with
+    // a last block that is partial.
+    try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = shared_m3_wide_min_n + 17, .k = 160 }, 3);
 }
 
 /// Byte-for-byte comparison of `gemv_q8_qsplit_f32x_shared` against the
