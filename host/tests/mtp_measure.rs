@@ -273,7 +273,9 @@ impl RankThread<'_> {
             let mut tracker = AdaptiveDepth::new(k);
             while emitted < target_total {
                 let depth = if adaptive {
-                    tracker.depth(&RoundCost::MEASURED)
+                    // The production rule (`drafter.rs`): the served round cost,
+                    // not the bracketed-window fit the rule shipped with.
+                    tracker.depth(&RoundCost::SERVED)
                 } else {
                     k
                 };
@@ -484,14 +486,20 @@ fn the_mtp_driver_measures_a_burst_with_and_without_the_draft() {
                 counts[*emitted.min(&(k as usize + 1))] += 1;
             }
             let rounds = run.emitted_per_round.len();
+            let draft_total_ns: u64 = run.draft_ns.iter().chain(run.band_ns.iter()).sum();
+            let verify_total_ns: u64 = run.verify_ns.iter().sum();
             eprintln!(
                 "rank {}: {rounds} rounds, mean {:.2} ids a round; accepted ids per round {counts:?}; \
-                 refill median {:.2} ms over {} rejected round(s); round wall median {:.2} ms",
+                 refill median {:.2} ms over {} rejected round(s); round wall median {:.2} ms; \
+                 draft/rd {:.2} ms ({} passes/rd), verify/rd {:.2} ms",
                 run.rank,
                 (run.ids.len() - 1) as f64 / rounds as f64,
                 median_ns(&run.refill_ns) / 1e6,
                 run.refill_ns.len(),
                 (run.decode_ns as f64 / rounds as f64) / 1e6,
+                draft_total_ns as f64 / rounds as f64 / 1e6,
+                run.draft_ns.len() as f64 / rounds as f64,
+                verify_total_ns as f64 / rounds as f64 / 1e6,
             );
             if !run.k_per_round.is_empty() {
                 let mut by_depth = vec![0usize; k as usize + 1];

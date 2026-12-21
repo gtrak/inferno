@@ -13687,7 +13687,7 @@ pub const Model = struct {
     }
 
     /// One MTP draft step, `tokens == 1`: `(h_t, a_t)` → the module's hidden
-    /// and its sample row.
+    /// and, when the caller will read it, its sample row.
     ///
     /// `h_t` is `draft_scratch.h` — the target's pre-final-mixer multi-stream
     /// that `seedDraft` put there, or the previous chained step's own pre-mixer
@@ -13705,11 +13705,19 @@ pub const Model = struct {
     ///       KV/indexer at `draft_cursor` ...
     ///   ... the module's own mixer: the sample row [hidden] for `lm_head` ...
     ///
-    /// On return `state.stream_bf16` row 0 holds the bf16 sample row — the tail
+    /// On return `draft_scratch.h` holds the module's own pre-mixer
+    /// multi-stream, the next step's `h_t`. When `sample_row` is true,
+    /// `state.stream_bf16` row 0 also holds the bf16 sample row — the tail
     /// rank's `lm_head` band input, which the caller hands to the band
-    /// rendezvous — and `draft_scratch.h` holds the module's own pre-mixer
-    /// multi-stream, the next step's `h_t`.
-    pub fn draftStep(self: *Model, token: u32) !void {
+    /// rendezvous. A round's first step (`draft_advance`) is the chain's
+    /// advance: its id would only predict the `pending` token the round already
+    /// holds, so the caller skips the band and its sample row is never read.
+    /// The final mixer and the sample cast write only `state.mixed` and
+    /// `state.stream_bf16`, which the next chained step overwrites at its
+    /// embedding upload before reading either, so they are dead work on that
+    /// advance and are skipped (`sample_row == false`). Everything the next
+    /// step reads — the draft KV row and `draft_scratch.h` — is still written.
+    pub fn draftStep(self: *Model, token: u32, sample_row: bool) !void {
         const loaded = switch (self.weights) {
             .loaded => |source| source,
             .fixture => return error.NotLoaded,
@@ -13864,23 +13872,30 @@ pub const Model = struct {
         );
 
         // ---- 3. the module's mixer and the sample row the head reads ----
-        try self.launchHyperMixBf16(
-            draft.mixer.block(),
-            null,
-            1,
-            &self.state.mixed,
-            false,
-            false,
-        );
-        assert(self.state.mixed.bytes >= @as(u64, hidden) * @sizeOf(f32));
-        assert(self.state.stream_bf16.raw.bytes >= @as(u64, hidden) * bf16_bytes);
-        try glue.launchCastF32Bf16(
-            &self.glue_kernels,
-            self.ple.stream.handle,
-            self.state.mixed.pointer,
-            self.state.stream_bf16.raw.pointer,
-            hidden,
-        );
+        // On the chain's advance (`sample_row == false`) the band is skipped
+        // and nothing reads a sample row: the next chained step overwrites
+        // `state.stream_bf16` at its embedding upload, so the mixer and cast
+        // are dead work there. The advance's `draft_scratch.h` copy above is
+        // what the next step consumes.
+        if (sample_row) {
+            try self.launchHyperMixBf16(
+                draft.mixer.block(),
+                null,
+                1,
+                &self.state.mixed,
+                false,
+                false,
+            );
+            assert(self.state.mixed.bytes >= @as(u64, hidden) * @sizeOf(f32));
+            assert(self.state.stream_bf16.raw.bytes >= @as(u64, hidden) * bf16_bytes);
+            try glue.launchCastF32Bf16(
+                &self.glue_kernels,
+                self.ple.stream.handle,
+                self.state.mixed.pointer,
+                self.state.stream_bf16.raw.pointer,
+                hidden,
+            );
+        }
         self.draft_cursor = position + 1;
         assert(self.draft_cursor == position + 1);
     }

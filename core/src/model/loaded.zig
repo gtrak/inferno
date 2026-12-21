@@ -9136,9 +9136,12 @@ pub const Model = struct {
     /// returned **the same on every rank** — the band's reduce runs on all four
     /// — and is also written to `out_token`.
     ///
-    /// `out_token == null` is the module pass alone: the sample row is written
-    /// into `state.stream_bf16` row 0 and the band is skipped, so the next step
-    /// of the chain may consume the hidden without paying the head's 0.65 ms.
+    /// `out_token == null` is the advance pass alone: the next chained step's
+    /// hidden is written, the final mixer and sample cast are skipped (nothing
+    /// reads `state.mixed` or a sample row without the band, and the next step's
+    /// embedding upload overwrites `state.stream_bf16`), and the band is skipped,
+    /// so the next step of the chain consumes the hidden without paying the
+    /// head's 0.65 ms.
     /// The chain needs an id only where the token is not already known: draft
     /// `i + 1` takes draft `i`'s id through `fc_embedding`, so the round's
     /// **first** step (whose input is the accepted token `a_m` and whose id is
@@ -9178,7 +9181,10 @@ pub const Model = struct {
         if (self.exec_model.draft_scratch != null) {
             report.position = self.exec_model.draft_cursor;
             report.next_position = report.position + 1;
-            self.exec_model.draftStep(token) catch |err| {
+            // `out_token == null` is the round's advance (`draft_advance`):
+            // the band is skipped and its sample row is never read, so the
+            // module skips the dead final mixer and sample cast too.
+            self.exec_model.draftStep(token, out_token != null) catch |err| {
                 self.invalidateSequence(slot);
                 return switch (err) {
                     error.DraftNotBound, error.DraftNotCached => BindError.MissingTensor,
