@@ -1,0 +1,25 @@
+device NVIDIA GeForce RTX 5060 Ti, 36 SMs, L2 33554432 B; up matrix 6553600 B, 16 copies
+  identity tile2     rows 2: 0 f32 / 0 bf16 differ of 5120
+  identity tile2c    rows 2: 0 f32 / 0 bf16 differ of 5120
+  identity tile5     rows 2: 0 f32 / 0 bf16 differ of 5120
+  identity shipped   rows 2: 0 f32 / 0 bf16 differ of 5120
+  identity tile2     rows 3: 0 f32 / 0 bf16 differ of 7680
+  identity tile3     rows 3: 0 f32 / 0 bf16 differ of 7680
+  identity tile3c    rows 3: 0 f32 / 0 bf16 differ of 7680
+  identity tile5     rows 3: 0 f32 / 0 bf16 differ of 7680
+  identity tile3_7   rows 3: 0 f32 / 0 bf16 differ of 7680
+  identity shipped   rows 3: 0 f32 / 0 bf16 differ of 7680
+  identity tile5     rows 5: 0 f32 / 0 bf16 differ of 12800
+  identity shipped   rows 5: 0 f32 / 0 bf16 differ of 12800
+
+== up rows kernel (16 cold matrices, median of 6 x 60) ==
+arm         rows   plain us     brk us     net us
+shipped        2      19.64      21.93      19.08
+tile2          2      19.64      22.00      19.15
+tile2c         2      19.92      22.04      19.19
+shipped        3      22.65      24.74      21.89
+tile3          3      22.60      24.65      21.80
+tile3c         3      23.33      25.59      22.74
+tile3_7        3      22.58      24.73      21.88
+shipped        5      30.91      32.96      30.11
+tile5          5      31.49      33.65      30.80

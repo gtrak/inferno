@@ -1,0 +1,102 @@
+gpu-lock: acquired whole box (2026-12-21T12:32:25+00:00, busiest card 2 MiB)
+=== session open load=1.16 1.43 1.53 2026-12-21T12:32:25Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4549        6353           0       53992       59649
+MemTotal:       65739564 kB
+MemFree:         6505780 kB
+Buffers:            3032 kB
+Cached:         54415720 kB
+0, 2 MiB, 0 %, 43
+1, 2 MiB, 0 %, 42
+2, 2 MiB, 0 %, 43
+3, 2 MiB, 0 %, 47
+powersave
+=== arm sha256
+6168c338278399380c8f66b80a8aabd0f140192cea4ee2bda676b6611e71a63f  /tmp/w18-baseroom/arm/perfbench
+b12f9f64f54cd83741d9d20b18459cf411cc45f5b1bbcb82c56b9298c1386d51  /tmp/w18-baseroom/arm/mtp_verify
+c42a25e5bdb2d0efc234bc94575e39440088db84ded10b0efdb84c578196e1a0  /tmp/w18-baseroom/arm/mtp_measure
+5d4a3785a3f985953d00c02b5b28cf143bcdc3ad08bfb0838dede52b64d90ed7  /tmp/w18-baseroom/arm/real_determinism
+=== ctl sha256
+041f0cba13c537049018fcdc69b9514e3ff82d069b3963451dd2fbcef3688a67  /tmp/w18-baseroom/base/perfbench
+bec7f7a939cd49457c9c1de546cb498fd52c4c888cf1cc1883256ea476d89b2b  /tmp/w18-baseroom/base/mtp_verify
+fd325862e8019a50a20e8c87a5be4485b8ebadfd0b41d272e2aa0f1b1a9d7535  /tmp/w18-baseroom/base/mtp_measure
+048c36ad0d378857c89bb49eaaa4a498642f29f46ce765120268991bab910231  /tmp/w18-baseroom/base/real_determinism
+=== tests
+total 96220
+drwxrwxr-x 1 gary gary       74 Dec 21 12:22 .
+drwxrwxr-x 1 gary gary      490 Dec 21 12:32 ..
+-rwxrwxr-x 1 gary gary 48409768 Dec 21 12:21 test_elementwise_shard
+-rwxrwxr-x 1 gary gary 50115120 Dec 21 12:22 test_gemv_shard
+3be587ba497b4a391936bd9b4e3c132752678643d5789ff2d00e5d2f760704ea  /tmp/w18-baseroom/tests/test_elementwise_shard
+0605e4ec3be07551c000e444fa6933a4d57f22b6756640898d4fdac2bc838b79  /tmp/w18-baseroom/tests/test_gemv_shard
+=== git: c9478a9e066160b9dc3d98595f60ca237c7e4568 0 dirty
+=== arm audit: 1-row decode family table load=1.16 1.43 1.53 2026-12-21T12:32:26Z
+audit_arm exit=0 kernel audit total: 1083 launches recorded of 1083 issued (100.0 % coverage), 0 dropped, 0 on the null stream (un-timeable), sampled 19.6243 ms, stride 1 => 19.6243 ms estimated, in a 21.0727 ms forward (93.1 %)
+=== decode burst C1 load=1.23 1.37 1.50 2026-12-21T12:34:27Z
+decode_ctl_1 exit=0 decode: median 1208.680 ms, p10 1207.230 ms, p90 1212.836 ms over 6 samples
+=== decode burst A1 load=1.39 1.53 1.55 2026-12-21T12:36:24Z
+decode_arm_1 exit=0 decode: median 1195.268 ms, p10 1193.671 ms, p90 1198.188 ms over 6 samples
+=== decode burst C2 load=1.30 1.50 1.53 2026-12-21T12:38:20Z
+decode_ctl_2 exit=0 decode: median 1210.530 ms, p10 1208.825 ms, p90 1211.237 ms over 6 samples
+=== decode burst A2 load=1.12 1.39 1.49 2026-12-21T12:40:11Z
+decode_arm_2 exit=0 decode: median 1194.473 ms, p10 1193.522 ms, p90 1197.503 ms over 6 samples
+=== decode burst C3 load=1.39 1.52 1.53 2026-12-21T12:41:57Z
+decode_ctl_3 exit=0 decode: median 1210.365 ms, p10 1208.895 ms, p90 1212.989 ms over 6 samples
+=== decode burst A3 load=1.30 1.52 1.54 2026-12-21T12:43:44Z
+decode_arm_3 exit=0 decode: median 1193.508 ms, p10 1192.893 ms, p90 1195.507 ms over 6 samples
+=== mtp_verify wall ctl_a k=2 steps=96 load=1.38 1.53 1.54 2026-12-21T12:45:40Z
+wall_ctl_a_k2 exit=0 mtp verify gate: k=2, control 96 ids, 32 rounds an arm, 9.9 s wall
+=== mtp_verify wall arm_a k=2 steps=96 load=1.08 1.38 1.49 2026-12-21T12:47:35Z
+wall_arm_a_k2 exit=0 mtp verify gate: k=2, control 96 ids, 32 rounds an arm, 9.9 s wall
+=== mtp_verify wall arm_b k=2 steps=96 load=1.13 1.30 1.44 2026-12-21T12:49:26Z
+wall_arm_b_k2 exit=0 mtp verify gate: k=2, control 96 ids, 32 rounds an arm, 9.9 s wall
+=== mtp_verify wall ctl_b k=2 steps=96 load=1.34 1.30 1.43 2026-12-21T12:51:22Z
+wall_ctl_b_k2 exit=0 mtp verify gate: k=2, control 96 ids, 32 rounds an arm, 9.9 s wall
+=== mtp_verify wall ctl_a k=1 steps=48 load=1.27 1.35 1.43 2026-12-21T12:53:19Z
+wall_ctl_a_k1 exit=0 mtp verify gate: k=1, control 48 ids, 24 rounds an arm, 8.3 s wall
+=== mtp_verify wall arm_a k=1 steps=48 load=1.34 1.38 1.44 2026-12-21T12:55:15Z
+wall_arm_a_k1 exit=0 mtp verify gate: k=1, control 48 ids, 24 rounds an arm, 8.1 s wall
+=== mtp_verify wall arm_b k=1 steps=48 load=2.28 1.82 1.60 2026-12-21T12:57:07Z
+wall_arm_b_k1 exit=0 mtp verify gate: k=1, control 48 ids, 24 rounds an arm, 8.1 s wall
+=== mtp_verify wall ctl_b k=1 steps=48 load=1.52 1.82 1.63 2026-12-21T12:58:59Z
+wall_ctl_b_k1 exit=0 mtp verify gate: k=1, control 48 ids, 24 rounds an arm, 8.2 s wall
+=== mtp_verify wall ctl_a k=4 steps=24 load=1.17 1.59 1.57 2026-12-21T13:00:53Z
+wall_ctl_a_k4 exit=0 mtp verify gate: k=4, control 24 ids, 4 rounds an arm, 6.0 s wall
+=== mtp_verify wall arm_a k=4 steps=24 load=1.17 1.52 1.55 2026-12-21T13:02:47Z
+wall_arm_a_k4 exit=0 mtp verify gate: k=4, control 24 ids, 4 rounds an arm, 6.0 s wall
+=== gate: kernel shard elementwise (device 1) load=1.33 1.57 1.57 2026-12-21T13:04:38Z
+test_elementwise_shard exit=0 All 30 tests passed.
+22/30 kernels.elementwise.test.the split decode block is bit-identical to the fused hyper-connection...OK
+23/30 kernels.elementwise.test.the row-batched hyper mix is bit-identical to the one-token split, row for row...  hyper mix rows=1: bit-identical to 1 one-token splits
+All 30 tests passed.
+=== gate: kernel shard gemv (device 2) load=1.30 1.56 1.57 2026-12-21T13:04:43Z
+test_gemv_shard exit=1 45 passed; 4 skipped; 9 failed.
+FAIL (TestUnexpectedResult)
+FAIL (TestExpectedEqual)
+FAIL (TestExpectedEqual)
+FAIL (TestExpectedEqual)
+FAIL (TestExpectedEqual)
+FAIL (TestExpectedEqual)
+FAIL (TestExpectedEqual)
+FAIL (TestExpectedEqual)
+FAIL (TestExpectedEqual)
+33/58 kernels.gemv.test.the shared-band bf16 rows gemv is bit-identical to one launch per row...    q8 rows shared bf16 1536x640 rows=2: 0 of 3072 words differ
+34/58 kernels.gemv.test.the shared-band qsplit gemv is bit-identical to the row-batched launch...    q8 qsplit shared query heads=24 head_dim=256 k=2560 rows=2: 0 of 12288 words differ
+35/58 kernels.gemv.test.the two-row-a-lane q_proj gemv is bit-identical to the shared-band launch...    q8 qsplit shared rows2 query heads=24 head_dim=256 k=2560 rows=2: 0 of 12288 words differ
+37/58 kernels.gemv.test.the shared-band head gemv is bit-identical to one launch a row...    q8 rows shared 512x2560 rows=2: 0 of 1024 words differ (row0 first: 2.05824e5 vs 2.05824e5)
+=== gate: mtp_verify k=3 identity, guard bands on (arm) load=1.24 1.50 1.54 2026-12-21T13:05:37Z
+verify_k3_identity exit=0
+rank 0: step 62.632 ms unassisted; verify 4 rows 30.065 ms; wrong-draft verify 48.004 ms + refill 0.139 ms; digests 25 control positions, 13 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 109.38s
+=== gate: real_determinism 16384 x2 (arm) load=1.19 1.42 1.51 2026-12-21T13:07:26Z
+det exit=0
+determinism: forward 62.310 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+determinism: forward 45.875 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+determinism: runs 0/1: 0 of 248320 logits values differ, max |d| 0.000000e0, first at None
+=== session close load=1.41 1.39 1.45 2026-12-21T13:14:24Z
+git: c9478a9e066160b9dc3d98595f60ca237c7e4568 0 dirty
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4036        1845           0       59013       60162
+MemFree:         1889820 kB
+Cached:         59557608 kB
+gpu-lock: released (status 0)

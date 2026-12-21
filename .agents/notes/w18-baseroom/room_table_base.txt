@@ -1,0 +1,57 @@
+== /tmp/w18-baseroom/logs/audit_base.log
+total: recorded 19.4987 ms in 21.3026 ms forward; launches 1083 of 1083
+  clean wall = ?; bracket total = 3.087 ms (2.85 us/launch)
+family                               n   brk_ms   net_ms      MB   floor    room   GB/s  %ceil
+gemv_q8_rows_f16                   108   5.3737   5.0659  2205.9   4.651   0.415  435.4  91.8% 
+gemv_nvfp4_f32_split_grouped_gate_up  48   2.2326   2.0958   884.7   1.865   0.230  422.1  89.0% 
+ew_hyper_up_bf16                    97   2.0562   1.7797   635.7   1.340   0.439  357.2  75.3% 
+ew_hyper_down_bf16                  97   1.7937   1.5173   635.7   1.340   0.177  419.0  88.3% 
+gemv_nvfp4_f32_split_grouped        48   1.1515   1.0147   442.4   0.933   0.082  436.0  91.9% 
+gemv_q8_qsplit_f32x_f16             12   0.9623   0.9281   401.1   0.846   0.082  432.2  91.1% 
+gemv_q8_rows_f32x_f16               60   0.8989   0.7279   284.1   0.599   0.129  390.3  82.3% 
+gemv_q8_pair_f32x_f16               60   0.7659   0.5949   200.5   0.423   0.172  337.1  71.1% 
+moe_router_row_topk                 48   0.6849   0.5481   125.8   0.265   0.283  229.6  48.4% 
+gdn_decode_reg_state                36   0.5718   0.4692   226.5   0.478  -0.008  482.7 101.8% 
+gemv_q8_rows_f32_f16                 4   0.3718   0.3690   168.9   0.356   0.013  457.7  96.5% parallel head: total is one band
+gemv_bf16_rows_split                36   0.3528   0.2502    17.7   0.037   0.213   70.7  14.9% 
+model_moe_combine                   48   0.3228   0.1860     6.9   0.015   0.171   37.1   7.8% 
+ew_hyper_norm_bf16                  97   0.4535   0.1771     9.8   0.021   0.156   55.4  11.7% 
+ple_project_bf16                     2   0.1509   0.1452    65.5   0.138   0.007  451.1  95.1% 
+attn_prefill_row                    12   0.1667   0.1325     4.2   0.009   0.124   31.7   6.7% 
+indexer_project_staged              12   0.1475   0.1133    39.3   0.083   0.030  347.1  73.2% 
+indexer_group_topk                  12   0.0929   0.0587     0.0   0.000   0.059    0.3   0.1% 
+moe_silu_mul                        48   0.1749   0.0381     0.4   0.001   0.037    9.7   2.0% 
+moe_route_resolve                   48   0.1749   0.0381     2.6   0.006   0.033   68.8  14.5% 
+indexer_pool_blocks                 12   0.0684   0.0342     0.0   0.000   0.034    0.6   0.1% 
+model_gdn_decode_prologue           36   0.1308   0.0282     2.9   0.006   0.022  102.8  21.7% 
+ew_rmsnorm_grouped_pair             12   0.0526   0.0184     0.0   0.000   0.018    1.4   0.3% 
+rope_apply_rotary_pair              12   0.0504   0.0162     0.0   0.000   0.016    1.5   0.3% 
+ple_gate                             1   0.0186   0.0158     0.0   0.000   0.016    0.0   0.0% 
+model_gather_key_value_bf16         12   0.0492   0.0150     8.4   0.018  -0.003  559.2 117.9% 
+ple_norm_conv                        1   0.0172   0.0143     0.0   0.000   0.014    0.0   0.0% 
+indexer_norm_rope_q_append_key      12   0.0438   0.0096     0.0   0.000   0.010    2.1   0.4% 
+indexer_expand                      12   0.0438   0.0096     0.0   0.000   0.010    2.1   0.4% 
+indexer_block_scores_tc             12   0.0437   0.0095     0.0   0.000   0.009    2.1   0.4% 
+moe_convert_f32_rows                 4   0.0200   0.0086     0.5   0.001   0.008   58.1  12.3% 
+ple_cast_rows                        1   0.0110   0.0081     0.0   0.000   0.008    0.0   0.0% 
+ple_conv_state                       1   0.0053   0.0024     0.0   0.000   0.002    0.0   0.0% 
+ple_conv_apply                       1   0.0048   0.0019     0.0   0.000   0.002    0.0   0.0% 
+model_cast_f32_bf16                  1   0.0036   0.0007     0.0   0.000   0.001    0.0   0.0% 
+model_sigmoid_mul_bf16              12   0.0306  -0.0036     0.0   0.000  -0.004    0.0   0.0% 
+ew_argmax_partials                   4   0.0046  -0.0068     0.0   0.000  -0.007    0.0   0.0% 
+ew_argmax_pairs                      4   0.0000  -0.0114     0.0   0.000  -0.011    0.0   0.0% 
+TOTAL (head as one band)                         16.4206  6369.7  13.430   2.991  387.9
+
+-- gemv_q8_rows family by shape --
+  grid  320 x1 n= 36 brk=2.3560 net=2.2534 MB=1002.7 floor=2.114 room=0.139 rate=445.0 GB/s
+  grid   80 x1 n= 36 brk=1.5420 net=1.4394 MB=601.6 floor=1.268 room=0.171 rate=418.0 GB/s
+  grid  192 x1 n= 36 brk=1.4760 net=1.3734 MB=601.6 floor=1.268 room=0.105 rate=438.1 GB/s
+
+-- selected shapes --
+  ew_hyper_up_bf16             grid (640, 1, 1) block (128, 1, 1) n=97 total=2.0560 each=0.0212
+  ew_hyper_down_bf16           grid (324, 1, 1) block (32, 1, 1) n=96 total=1.7760 each=0.0185
+  ew_hyper_norm_bf16           grid (4, 1, 1) block (256, 1, 1) n=97 total=0.4530 each=0.0047
+  gemv_q8_rows_f32_f16         grid (1940, 1, 1) block (256, 1, 1) n=4 total=0.3720 each=0.0929
+  gemv_bf16_rows_split         grid (12, 1, 1) block (64, 1, 1) n=36 total=0.3530 each=0.0098
+  moe_route_resolve            grid (1, 1, 1) block (10, 1, 1) n=48 total=0.1750 each=0.0036
+  ew_hyper_down_bf16           grid (320, 1, 1) block (32, 1, 1) n=1 total=0.0170 each=0.0174

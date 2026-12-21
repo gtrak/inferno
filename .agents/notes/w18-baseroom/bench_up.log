@@ -1,0 +1,40 @@
+gpu-lock: acquired whole box (2026-12-21T11:16:22+00:00, busiest card 2 MiB)
+device NVIDIA GeForce RTX 5060 Ti, 36 SMs, L2 33554432 B; up matrix 6553600 B, 16 copies
+  identity general      0 of 10240 bytes differ
+  identity general      0 of 5120 bytes differ
+  identity s4           0 of 10240 bytes differ
+  identity s4           0 of 5120 bytes differ
+  identity s4_lb8       0 of 10240 bytes differ
+  identity s4_lb8       0 of 5120 bytes differ
+  identity s4_lb10      0 of 10240 bytes differ
+  identity s4_lb10      0 of 5120 bytes differ
+  identity s4_lb12      0 of 10240 bytes differ
+  identity s4_lb12      0 of 5120 bytes differ
+  identity s4_w8        0 of 10240 bytes differ
+  identity s4_w8        0 of 5120 bytes differ
+  identity s4_w2        0 of 10240 bytes differ
+  identity s4_w2        0 of 5120 bytes differ
+  identity s4_pf        0 of 10240 bytes differ
+  identity s4_pf        0 of 5120 bytes differ
+  identity s4_cs        0 of 10240 bytes differ
+  identity s4_cs        0 of 5120 bytes differ
+
+== up phase alone (16 cold matrices, median of 6 x 60) ==
+arm          blocks   plain us     brk us     net us
+general         640      16.96      18.97      16.12
+s4              640      16.35      18.05      15.20
+s4_lb8          640      16.96      18.85      16.00
+s4_lb10         640      17.36      19.27      16.42
+s4_lb12         640      17.49      19.47      16.62
+s4_w8           320      17.13      19.37      16.52
+s4_w2          1280      17.07      19.31      16.46
+s4_pf           640      16.59      18.26      15.41
+s4_cs           640      16.57      18.27      15.42
+
+== chain norm+down+up+inject, plain per launch (median of 6 x 60) ==
+  chain total/launch: 36.44 us
+  phase norm     plain     2.12 us   bracketed     3.73 us   net(brk-2.85)     0.88
+  phase down     plain    16.74 us   bracketed    18.73 us   net(brk-2.85)    15.88
+  phase up       plain    16.95 us   bracketed    19.09 us   net(brk-2.85)    16.24
+  phase inject   plain     1.97 us   bracketed     3.69 us   net(brk-2.85)     0.84
+gpu-lock: released (status 0)

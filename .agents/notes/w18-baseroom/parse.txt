@@ -1,0 +1,53 @@
+== paired decode burst (ms/64, ms/token, t/s)
+  ctl1:  1208.680 ms/64   18.8856 ms/token   52.95 t/s  p10 18.8630 p90 18.9506
+  ctl2:  1210.530 ms/64   18.9145 ms/token   52.87 t/s  p10 18.8879 p90 18.9256
+  ctl3:  1210.365 ms/64   18.9120 ms/token   52.88 t/s  p10 18.8890 p90 18.9530
+  arm1:  1195.268 ms/64   18.6761 ms/token   53.54 t/s  p10 18.6511 p90 18.7217
+  arm2:  1194.473 ms/64   18.6636 ms/token   53.58 t/s  p10 18.6488 p90 18.7110
+  arm3:  1193.508 ms/64   18.6486 ms/token   53.62 t/s  p10 18.6390 p90 18.6798
+  ctl med-of-med 1210.365  arm 1194.473
+  paired deltas ms/64 ['-13.412', '-16.057', '-16.857']  median -16.057 ms/64 = -0.2509 ms/token
+  id chains across decode logs: 1 distinct
+    279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,1
+
+== mtp_verify walls (ms, medians of 4 ranks)
+  k=1a: ctl 22.542 arm 22.505 delta -0.037  per-rank {0: -0.056, 1: -0.018, 2: -0.026, 3: -0.041}
+  k=1b: ctl 22.733 arm 22.455 delta -0.279  per-rank {0: -0.264, 1: -0.299, 2: -0.24, 3: -0.279}
+  k=1: pair deltas ['-0.037', '-0.279'] median -0.158 mean -0.158
+  k=2a: ctl 27.004 arm 27.038 delta +0.034  per-rank {0: 0.009, 1: 0.072, 2: 0.061, 3: 0.015}
+  k=2b: ctl 27.168 arm 26.956 delta -0.211  per-rank {0: -0.254, 1: -0.176, 2: -0.206, 3: -0.21}
+  k=2: pair deltas ['+0.034', '-0.211'] median -0.089 mean -0.089
+  k=4a: ctl 35.438 arm 35.124 delta -0.314  per-rank {0: -0.298, 1: -0.343, 2: -0.257, 3: -0.352}
+  k=4: pair deltas ['-0.314'] median -0.314 mean -0.314
+
+== gates
+  det: determinism: forward 62.310 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+  det: determinism: forward 45.875 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+  det: determinism: runs 0/1: 0 of 248320 logits values differ, max |d| 0.000000e0, first at None
+  identity: mtp verify gate: k=3, control 24 ids, 6 rounds an arm, 7.6 s wall
+  identity: rank 0: step 62.632 ms unassisted; verify 4 rows 30.065 ms; wrong-draft verify 48.004 ms + refill 0.139 ms; digests 25 control positions, 13 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 255
+  identity: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 109.38s
+  test_elementwise_shard.log:
+    22/30 kernels.elementwise.test.the split decode block is bit-identical to the fused hyper-connection...OK
+    23/30 kernels.elementwise.test.the row-batched hyper mix is bit-identical to the one-token split, row for row...  hyper mix rows=1: bit-identical to 1 one-token splits
+    All 30 tests passed.
+  test_gemv_shard.log:
+    FAIL (TestUnexpectedResult)
+    FAIL (TestExpectedEqual)
+    FAIL (TestExpectedEqual)
+    FAIL (TestExpectedEqual)
+    FAIL (TestExpectedEqual)
+    FAIL (TestExpectedEqual)
+    FAIL (TestExpectedEqual)
+    FAIL (TestExpectedEqual)
+    FAIL (TestExpectedEqual)
+    33/58 kernels.gemv.test.the shared-band bf16 rows gemv is bit-identical to one launch per row...    q8 rows shared bf16 1536x640 rows=2: 0 of 3072 words differ
+    34/58 kernels.gemv.test.the shared-band qsplit gemv is bit-identical to the row-batched launch...    q8 qsplit shared query heads=24 head_dim=256 k=2560 rows=2: 0 of 12288 words di
+    35/58 kernels.gemv.test.the two-row-a-lane q_proj gemv is bit-identical to the shared-band launch...    q8 qsplit shared rows2 query heads=24 head_dim=256 k=2560 rows=2: 0 of 12288
+    36/58 kernels.gemv.test.the split int8 f32x rows gemv is bit-identical to the whole-block grid...    q8 rows f32x split 640x6144 rows=1: 0 of 640 words differ
+    37/58 kernels.gemv.test.the shared-band head gemv is bit-identical to one launch a row...    q8 rows shared 512x2560 rows=2: 0 of 1024 words differ (row0 first: 2.05824e5 vs 2.0582
+    41/58 kernels.gemv.test.the split paired int8 rows gemv is bit-identical to the whole-block grid...    q8 pair rows split 640x2560 rows=2: 0 of 10272 bytes differ
+  audit_base.log: kernel audit total: 1083 launches recorded of 1083 issued (100.0 % coverage), 0 dropped, 0 on the null stream (un-timeable), sampled 19.4987 ms, stride 1 => 19.
+  audit_base.log: decode: median 1209.456 ms, p10 1208.530 ms, p90 1218.893 ms over 6 samples
+  audit_arm.log: kernel audit total: 1083 launches recorded of 1083 issued (100.0 % coverage), 0 dropped, 0 on the null stream (un-timeable), sampled 19.6243 ms, stride 1 => 19.
+  audit_arm.log: decode: median 1192.776 ms, p10 1192.002 ms, p90 1196.376 ms over 6 samples
