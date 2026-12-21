@@ -1,0 +1,120 @@
+## served table (medians of 6 after 1 warm-up) — trunk aa031cb
+
+arm                            A           B  structured
+off                        52.81       53.08       50.59
+mtp k=2 (fixed)            77.67       97.28       66.11
+mtp k=2 adaptive           84.80       99.18       65.95
+auto                       84.82       99.34       74.76
+off (bracket)              53.04       52.99       50.56
+
+## per-prompt detail
+
+arm                 prompt         TTFT   TPOT   tok/s    R ms  draft  verify      T    acc
+off                 A             520.7   18.9   52.81
+off                 B             533.3   18.8   53.08
+off                 structured    433.7   19.8   50.59
+mtp k=2 (fixed)     A             553.5   12.9   77.67   29.61   2.97   26.44  2.300  0.700
+mtp k=2 (fixed)     B             568.2   10.3   97.28   29.55   2.99   26.45  2.875  0.938
+mtp k=2 (fixed)     structured    664.1   15.1   66.11   33.49   3.21   30.06  2.214  0.607
+mtp k=2 adaptive    A             554.3   11.8   84.80   27.12   2.39   24.58  2.300  0.867
+mtp k=2 adaptive    B             568.4   10.1   99.18   28.99   2.82   26.03  2.875  1.000
+mtp k=2 adaptive    structured    665.3   15.2   65.95   31.34   2.80   28.40  2.067  0.680
+auto                A             554.9   11.8   84.82   27.12   2.39   24.57  2.300  0.867
+auto                B             569.3   10.1   99.34   28.94   2.81   25.98  2.875  1.000
+auto                structured    665.4   13.4   74.76   34.55   1.84   32.53  2.583  0.655
+off (bracket)       A             521.2   18.9   53.04
+off (bracket)       B             534.5   18.9   52.99
+off (bracket)       structured    434.1   19.8   50.56
+
+## depth histograms and positions (timed samples; steady state)
+
+mtp k=2 (fixed)     A           rounds  60  drafts 120  accepted  84  depth k2=60              refills 24  suffix  0/60  p1=48/60=0.800 p2=36/48=0.750
+mtp k=2 (fixed)     B           rounds  48  drafts  96  accepted  90  depth k2=48              refills  6  suffix  0/48  p1=48/48=1.000 p2=42/48=0.875
+mtp k=2 (fixed)     structured  rounds  84  drafts 168  accepted 102  depth k2=84              refills 48  suffix  0/84  p1=66/84=0.786 p2=36/66=0.545
+mtp k=2 adaptive    A           rounds  60  drafts  90  accepted  78  depth k1=30 k2=30        refills 12  suffix  0/60  p1=48/60=0.800 p2=30/30=1.000
+mtp k=2 adaptive    B           rounds  48  drafts  90  accepted  90  depth k1=6 k2=42         refills  0  suffix  0/48  p1=48/48=1.000 p2=42/42=1.000
+mtp k=2 adaptive    structured  rounds  90  drafts 150  accepted 102  depth k1=30 k2=60        refills 30  suffix  0/90  p1=72/90=0.800 p2=30/42=0.714
+auto                A           rounds  60  drafts  90  accepted  78  depth k1=30 k2=30        refills 12  suffix  0/60  p1=48/60=0.800 p2=30/30=1.000
+auto                B           rounds  48  drafts  90  accepted  90  depth k1=6 k2=42         refills  0  suffix  0/48  p1=48/48=1.000 p2=42/42=1.000
+auto                structured  rounds  72  drafts 174  accepted 114  depth k1=18 k2=30 k4=24  refills 30  suffix 24/72  p1=54/72=0.750 p2=30/36=0.833 p3=18/18=1.000 p4=12/18=0.667
+
+## vs W16-SERVED2 (measured on 88785bd, 12:52-13:04 UTC 2026-12-20)
+
+arm                 prompt        W16 t/s      now    delta     pct   dR ms  off-norm
+off                 A               53.13    52.81    -0.32  -0.60%             53.13
+off                 B               53.12    53.08    -0.04  -0.08%             53.12
+off                 structured      50.66    50.59    -0.07  -0.14%             50.66
+mtp k=2 (fixed)     A               74.82    77.67    +2.85  +3.81%   -1.13     78.14
+mtp k=2 (fixed)     B               93.72    97.28    +3.56  +3.80%   -1.13     97.35
+mtp k=2 (fixed)     structured      63.81    66.11    +2.30  +3.60%   -1.21     66.20
+mtp k=2 adaptive    A               82.58    84.80    +2.22  +2.69%   -0.73     85.31
+mtp k=2 adaptive    B               95.89    99.18    +3.29  +3.43%   -0.99     99.25
+mtp k=2 adaptive    structured      64.16    65.95    +1.79  +2.79%   -0.87     66.04
+auto                A               82.38    84.82    +2.44  +2.96%   -0.80     85.33
+auto                B               95.63    99.34    +3.71  +3.88%   -1.12     99.41
+auto                structured      71.99    74.76    +2.77  +3.85%   -1.34     74.86
+off (bracket)       A               53.03    53.04    +0.01  +0.02%             53.36
+off (bracket)       B               53.02    52.99    -0.03  -0.06%             53.03
+off (bracket)       structured      50.69    50.56    -0.13  -0.26%             50.63
+off ratio (now/W16-SERVED2): {'A': 0.99398, 'B': 0.99925, 'S': 0.99862}
+
+## vs projections
+
+A            mtp k=2 adaptive   ledger   83.6  measured  84.80   +1.44%  R now  27.12 ms  (R ledger  27.51)
+B            mtp k=2 adaptive   ledger   98.4  measured  99.18   +0.79%  R now  28.99 ms  (R ledger  29.22)
+structured   auto               ledger   72.8  measured  74.76   +2.69%  R now  34.55 ms  (R ledger  35.48)
+
+(b) additive sum-of-Δverify from W16-SERVED2's measured baseline
+
+prompt      arm               mix                   dR proj  R proj   R now  dR now t/s proj  t/s now   d t/s
+A           mtp k=2 adaptive  5k1+5k2                -0.712   27.14   27.12   -0.73    84.75    84.80   +0.05
+A           auto              5k1+5k2                -0.712   27.21   27.12   -0.80    84.53    84.82   +0.29
+A           mtp k=2 (fixed)   1k2                    -1.149   29.59   29.61   -1.13    77.73    77.67   -0.06
+B           mtp k=2 adaptive  1k1+7k2                -1.040   28.94   28.99   -0.99    99.34    99.18   -0.16
+B           auto              1k1+7k2                -1.040   29.02   28.94   -1.12    99.07    99.34   +0.27
+B           mtp k=2 (fixed)   1k2                    -1.149   29.53   29.55   -1.13    97.36    97.28   -0.08
+structured  auto              3k1+5k2+4k4            -1.431   34.46   34.55   -1.34    74.96    74.76   -0.20
+structured  mtp k=2 adaptive  1k1+2k2                -0.857   31.35   31.34   -0.87    65.93    65.95   +0.02
+structured  mtp k=2 (fixed)   1k2                    -1.149   33.55   33.49   -1.21    65.99    66.11   +0.12
+
+## verify walls a round (R = draft + verify + host)
+
+arm               prompt         R now  draft  verify   host   W16: R/draft/verify
+mtp k=2 (fixed)   A              29.61   2.97   26.44   0.20   30.74/2.96/27.61  (dV -1.17)
+mtp k=2 (fixed)   B              29.55   2.99   26.45   0.11   30.68/2.94/27.58  (dV -1.13)
+mtp k=2 (fixed)   structured     33.49   3.21   30.06   0.22   34.70/3.22/31.27  (dV -1.21)
+mtp k=2 adaptive  A              27.12   2.39   24.58   0.15   27.85/2.41/25.30  (dV -0.72)
+mtp k=2 adaptive  B              28.99   2.82   26.03   0.14   29.98/2.81/27.05  (dV -1.02)
+mtp k=2 adaptive  structured     31.34   2.80   28.40   0.14   32.21/2.79/29.24  (dV -0.84)
+auto              A              27.12   2.39   24.57   0.16   27.92/2.39/25.32  (dV -0.75)
+auto              B              28.94   2.81   25.98   0.15   30.06/2.80/27.11  (dV -1.13)
+auto              structured     34.55   1.84   32.53   0.18   35.89/1.85/33.83  (dV -1.30)
+
+## per-row verify walls solved from the depth mixes (V1/V2/V4)
+
+prompt         V1 now   V1 W16     dV1   V2 now   V2 W16     dV2
+A               22.72    22.99   -0.27    26.44    27.61   -1.17
+B               23.09    23.34   -0.25    26.45    27.58   -1.13
+structured      25.08    25.18   -0.10    30.06    31.27   -1.21
+
+structured auto (3 k1 + 5 k2 + 4 k4): V1 25.08 (W16 25.18, d -0.10); V2 30.06 (W16 31.27, d -1.21); V4 41.21 (W16 43.52, d -2.31; additive proj +40.87)
+
+## gap to 100 t/s (t/s = 1000*T/R, needs R <= 10*T)
+
+prompt (arm)                     T    R ms   tok/s  need R<=   dR ms    dR %  need T>=      dT    dT %
+B (auto)                     2.875   28.94   99.34     28.75   -0.19   -0.7%     2.894  +0.019   +0.7%
+B (mtp k=2 adaptive)         2.875   28.99   99.17     28.75   -0.24   -0.8%     2.899  +0.024   +0.8%
+B (mtp k=2 (fixed))          2.875   29.55   97.29     28.75   -0.80   -2.7%     2.955  +0.080   +2.8%
+A (auto)                     2.300   27.12   84.81     23.00   -4.12  -15.2%     2.712  +0.412  +17.9%
+A (mtp k=2 adaptive)         2.300   27.12   84.81     23.00   -4.12  -15.2%     2.712  +0.412  +17.9%
+A (mtp k=2 (fixed))          2.300   29.61   77.68     23.00   -6.61  -22.3%     2.961  +0.661  +28.7%
+structured (auto)            2.583   34.55   74.76     25.83   -8.72  -25.2%     3.455  +0.872  +33.8%
+structured (mtp k=2 adaptive) 2.067   31.34   65.95     20.67  -10.67  -34.0%     3.134  +1.067  +51.6%
+structured (mtp k=2 (fixed)) 2.214   33.49   66.11     22.14  -11.35  -33.9%     3.349  +1.135  +51.3%
+
+## B round budget
+
+B mtp k=2 (fixed)    R 29.55 = draft 2.99 + verify 26.45 + host 0.11; T 2.875; off step 18.8 ms; extra-token (R-off)/(T-1) = 5.73 ms
+B mtp k=2 adaptive   R 28.99 = draft 2.82 + verify 26.03 + host 0.14; T 2.875; off step 18.8 ms; extra-token (R-off)/(T-1) = 5.43 ms
+B auto               R 28.94 = draft 2.81 + verify 25.98 + host 0.15; T 2.875; off step 18.8 ms; extra-token (R-off)/(T-1) = 5.41 ms
+off B TPOT 18.8 ms (bracket 18.9 ms); W16-SERVED2 off B TPOT 18.8 ms

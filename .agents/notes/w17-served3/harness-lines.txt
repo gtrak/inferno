@@ -1,0 +1,32 @@
+30:test the_drafted_arms_serve_the_control_text_and_the_window_reports_their_walls has been running for over 60 seconds
+293:=== arm: off (load 1.47) ready at 0.0 s
+6661:  off                        A (24 tok): TTFT   520.7 ms  TPOT   18.9 ms  decode  52.81 tok/s  (load 1.40)
+13028:  off                        B (24 tok): TTFT   533.3 ms  TPOT   18.8 ms  decode  53.08 tok/s  (load 1.41)
+21496:  off               structured (32 tok): TTFT   433.7 ms  TPOT   19.8 ms  decode  50.59 tok/s  (load 1.50)
+21787:=== arm: mtp k=2 (load 1.40) ready at 0.0 s
+24777:  mtp k=2                    A (24 tok): TTFT   553.5 ms  TPOT   12.9 ms  decode  77.67 tok/s  (load 1.41)
+24778:  mtp k=2 A timed counters: rounds 60 (10.00/req), drafts 120, accepted 84, emitted 144, accept 0.700, depth 2.00, T_stream 2.300, T_count 2.400, T_model 2.400, round 29.61 ms, draft/rd 2.97 ms, verify/rd 26.44 ms, refills 24 (0.103 ms), draft prefill 179.1 ms, suffix rounds 0/60; depth rounds k2=60; positions p1=48/60=0.800 p2=36/48=0.750
+27234:  mtp k=2                    B (24 tok): TTFT   568.2 ms  TPOT   10.3 ms  decode  97.28 tok/s  (load 1.42)
+27235:  mtp k=2 B timed counters: rounds 48 (8.00/req), drafts 96, accepted 90, emitted 138, accept 0.938, depth 2.00, T_stream 2.875, T_count 2.875, T_model 2.875, round 29.55 ms, draft/rd 2.99 ms, verify/rd 26.45 ms, refills 6 (0.105 ms), draft prefill 185.9 ms, suffix rounds 0/48; depth rounds k2=48; positions p1=48/48=1.000 p2=42/48=0.875
+31293:  mtp k=2           structured (32 tok): TTFT   664.1 ms  TPOT   15.1 ms  decode  66.11 tok/s  (load 1.54)
+31294:  mtp k=2 structured timed counters: rounds 84 (14.00/req), drafts 168, accepted 102, emitted 186, accept 0.607, depth 2.00, T_stream 2.214, T_count 2.214, T_model 2.214, round 33.49 ms, draft/rd 3.21 ms, verify/rd 30.06 ms, refills 48 (0.103 ms), draft prefill 1365.8 ms, suffix rounds 0/84; depth rounds k2=84; positions p1=66/84=0.786 p2=36/66=0.545
+31585:=== arm: mtp k=2 adaptive (load 1.50) ready at 0.0 s
+34575:  mtp k=2 adaptive           A (24 tok): TTFT   554.3 ms  TPOT   11.8 ms  decode  84.80 tok/s  (load 1.57)
+34576:  mtp k=2 adaptive A timed counters: rounds 60 (10.00/req), drafts 90, accepted 78, emitted 138, accept 0.867, depth 1.50, T_stream 2.300, T_count 2.300, T_model 2.600, round 27.12 ms, draft/rd 2.39 ms, verify/rd 24.58 ms, refills 12 (0.103 ms), draft prefill 179.3 ms, suffix rounds 0/60; depth rounds k1=30 k2=30; positions p1=48/60=0.800 p2=30/30=1.000
+37032:  mtp k=2 adaptive           B (24 tok): TTFT   568.4 ms  TPOT   10.1 ms  decode  99.18 tok/s  (load 1.63)
+37033:  mtp k=2 adaptive B timed counters: rounds 48 (8.00/req), drafts 90, accepted 90, emitted 138, accept 1.000, depth 1.88, T_stream 2.875, T_count 2.875, T_model 3.000, round 28.99 ms, draft/rd 2.82 ms, verify/rd 26.03 ms, refills 0 (0.000 ms), draft prefill 188.2 ms, suffix rounds 0/48; depth rounds k1=6 k2=42; positions p1=48/48=1.000 p2=42/42=1.000
+41358:  mtp k=2 adaptive  structured (32 tok): TTFT   665.3 ms  TPOT   15.2 ms  decode  65.95 tok/s  (load 1.79)
+41359:  mtp k=2 adaptive structured timed counters: rounds 90 (15.00/req), drafts 150, accepted 102, emitted 192, accept 0.680, depth 1.67, T_stream 2.067, T_count 2.133, T_model 2.371, round 31.34 ms, draft/rd 2.80 ms, verify/rd 28.40 ms, refills 30 (0.104 ms), draft prefill 1366.5 ms, suffix rounds 0/90; depth rounds k1=30 k2=60; positions p1=72/90=0.800 p2=30/42=0.714
+41650:=== arm: auto (load 1.72) ready at 0.0 s
+44640:  auto                       A (24 tok): TTFT   554.9 ms  TPOT   11.8 ms  decode  84.82 tok/s  (load 1.84)
+44641:  auto A timed counters: rounds 60 (10.00/req), drafts 90, accepted 78, emitted 138, accept 0.867, depth 1.50, T_stream 2.300, T_count 2.300, T_model 2.600, round 27.12 ms, draft/rd 2.39 ms, verify/rd 24.57 ms, refills 12 (0.104 ms), draft prefill 179.4 ms, suffix rounds 0/60; depth rounds k1=30 k2=30; positions p1=48/60=0.800 p2=30/30=1.000
+47097:  auto                       B (24 tok): TTFT   569.3 ms  TPOT   10.1 ms  decode  99.34 tok/s  (load 1.85)
+47098:  auto B timed counters: rounds 48 (8.00/req), drafts 90, accepted 90, emitted 138, accept 1.000, depth 1.88, T_stream 2.875, T_count 2.875, T_model 3.000, round 28.94 ms, draft/rd 2.81 ms, verify/rd 25.98 ms, refills 0 (0.000 ms), draft prefill 185.8 ms, suffix rounds 0/48; depth rounds k1=6 k2=42; positions p1=48/48=1.000 p2=42/42=1.000
+50622:  auto              structured (32 tok): TTFT   665.4 ms  TPOT   13.4 ms  decode  74.76 tok/s  (load 2.21)
+50623:  auto structured timed counters: rounds 72 (12.00/req), drafts 174, accepted 114, emitted 186, accept 0.655, depth 2.42, T_stream 2.583, T_count 2.583, T_model 3.417, round 34.55 ms, draft/rd 1.84 ms, verify/rd 32.53 ms, refills 30 (0.104 ms), draft prefill 1365.0 ms, suffix rounds 24/72; depth rounds k1=18 k2=30 k4=24; positions p1=54/72=0.750 p2=30/36=0.833 p3=18/18=1.000 p4=12/18=0.667
+50914:=== arm: off (bracket) (load 2.20) ready at 0.0 s
+57282:  off (bracket)              A (24 tok): TTFT   521.2 ms  TPOT   18.9 ms  decode  53.04 tok/s  (load 2.09)
+63649:  off (bracket)              B (24 tok): TTFT   534.5 ms  TPOT   18.9 ms  decode  52.99 tok/s  (load 2.07)
+72115:  off (bracket)     structured (32 tok): TTFT   434.1 ms  TPOT   19.8 ms  decode  50.56 tok/s  (load 2.24)
+72118:test the_drafted_arms_serve_the_control_text_and_the_window_reports_their_walls ... ok
+72120:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 744.37s
