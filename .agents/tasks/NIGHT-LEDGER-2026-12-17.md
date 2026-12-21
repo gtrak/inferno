@@ -2335,3 +2335,22 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   structured auto 76.58; off 53.58. Clears basalt's prose band 101.8–102.7 on projection; served
   confirmation window (W18-SERVED5) dispatched.** Remaining pools: gdn rows serial recurrence 0.737,
   hyper down rows3 0.479, q8 pair 0.385, router rows topk 0.358.
+
+## 15:45 (12-21) — W18-SERVED5 merged (ff f0aeb86): **B 103.57 adaptive / 103.43 auto — BEATS BASALT'S PROSE BAND 101.8–102.7** on trunk df22f15
+
+| arm | A | B | structured |
+| off | 53.69 | 53.58 | 50.78 |
+| mtp k=2 fixed | 81.08 | 101.73 | 68.58 |
+| **adaptive** | **87.48** | **103.57** | 68.00 |
+| **auto** | 87.65 | **103.43** | **76.67** |
+| off bracket | 53.73 | 53.70 | 51.04 |
+
+- **B adaptive 103.57 (R 27.76 ms), auto 103.43 (R 27.80)** — both above basalt's 102.7 top (+0.87/+0.73).
+  B fixed k=2 101.73 (0.07 below the 101.8 floor, at the edge). A 87.48, structured auto 76.67.
+- Δ vs W17-SERVED4: B adaptive +3.22 t/s (R −0.89 ms), fixed k=2 B +3.25 (−0.93), A +1.62, structured
+  auto +1.34; off +0.90 % B (matches W18-BASEROOM's decode −0.251 ms/token projection). Counters match
+  W17-SERVED4 round for round. Controls ≤ 0.51 %.
+- Watchdog: first harness attempt void (barrier_timeout ×4 at the 5th arm's load, exit 101) after a
+  `--samples 6` warm-up; warm-up 2 + retry green first try (1 passed 0 failed, 728.78 s).
+- **Progression: 95.89 (12-20 13:00) → 99.18 → 100.35 → 103.57.** We lead basalt on served prose;
+  still behind on structured (76.67 vs 161–184.5) and raw (53.58 vs 58.7–59.6).
