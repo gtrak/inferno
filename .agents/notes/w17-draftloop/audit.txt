@@ -1,0 +1,109 @@
+== audit order
+kernel audit order (first 80):
+     0 moe_convert_f32                grid    10x1x1   0.0036ms
+     1 ew_rmsnorm_grouped             grid     1x1x1   0.0069ms
+     2 moe_dense_f32_gemm_row_staged  grid   320x1x1   0.0379ms
+     3 ew_rmsnorm_grouped             grid     1x1x1   0.0063ms
+     4 moe_dense_f32_gemm_row_rows    grid   320x1x1   0.0446ms
+     5 model_inject                   grid    40x1x1   0.0020ms
+     6 ew_hyper_norm_bf16             grid     4x1x1   0.0051ms
+     7 ew_hyper_down_bf16             grid   324x1x1   0.0309ms
+     8 ew_hyper_up_bf16               grid   640x1x1   0.0260ms
+     9 ple_project_bf16_qsplit        grid  1536x1x1   0.1436ms
+    10 moe_dense_f32_gemm_row_staged  grid    64x1x1   0.0100ms
+    11 moe_dense_f32_gemm_row_staged  grid    64x1x1   0.0113ms
+    12 ew_rmsnorm_grouped_pair        grid    26x1x1   0.0048ms
+    13 model_cast_f32_bf16            grid     2x1x1   0.0031ms
+    14 rope_apply_rotary_pair         grid     4x1x1   0.0041ms
+    15 indexer_project_staged         grid    80x1x1   0.0123ms
+    16 indexer_norm_rope_q_append_key grid     1x5x1   0.0036ms
+    17 indexer_pool_blocks            grid     1x1x1   0.0057ms
+    18 indexer_block_scores_tc        grid     1x1x1   0.0037ms
+    19 indexer_group_topk             grid     1x1x1   0.0077ms
+    20 indexer_expand                 grid     1x1x1   0.0036ms
+    21 model_gather_key_value_bf16    grid    88x1x1   0.0041ms
+    22 attn_prefill_row               grid     6x1x1   0.0200ms
+    23 model_sigmoid_mul_bf16         grid    24x1x1   0.0035ms
+    24 ple_project_bf16_rows          grid   320x1x1   0.0733ms
+    25 model_inject                   grid    40x1x1   0.0036ms
+    26 ew_hyper_norm_bf16             grid     4x1x1   0.0036ms
+    27 ew_hyper_down_bf16             grid   324x1x1   0.0180ms
+    28 ew_hyper_up_bf16               grid   640x1x1   0.0200ms
+    29 moe_router_row_topk            grid    64x1x1   0.0139ms
+    30 moe_dense_f32_gemm_row_staged  grid    80x1x1   0.0118ms
+    31 moe_dense_f32_gemm_row_staged  grid    80x1x1   0.0118ms
+    32 moe_silu_mul                   grid     3x1x1   0.0036ms
+    33 moe_dense_f32_gemm_row_rows    grid   320x1x1   0.0139ms
+    34 model_cast_f32_bf16            grid    10x1x1   0.0036ms
+    35 gemv_fp8_blockwise_route_resolve grid     1x1x1   0.0036ms
+    36 gemv_fp8_blockwise_grouped_gate_up_rows grid    10x10x1   0.0815ms
+    37 gemv_fp8_blockwise_grouped_rows grid    20x10x1   0.0405ms
+    38 model_moe_combine              grid     1x10x1   0.0057ms
+    39 model_inject                   grid    40x1x1   0.0036ms
+    40 ew_hyper_norm_bf16             grid     4x1x1   0.0041ms
+    41 ew_hyper_down_bf16             grid   320x1x1   0.0180ms
+    42 ew_hyper_up_bf16               grid   640x1x1   0.0200ms
+    43 model_cast_f32_bf16            grid    10x1x1   0.0036ms
+kernel audit: 44 launches recorded of 44 issued, 0 dropped
+
+== audit families
+kernel audit family: ple_project_bf16_qsplit             1 launches    0.1436 ms recorded   0.1436 ms each  18.83 %
+kernel audit family: moe_dense_f32_gemm_row_staged       5 launches    0.0828 ms recorded   0.0166 ms each  10.86 %
+kernel audit family: gemv_fp8_blockwise_grouped_gate_up_rows      1 launches    0.0815 ms recorded   0.0815 ms each  10.69 %
+kernel audit family: ple_project_bf16_rows               1 launches    0.0733 ms recorded   0.0733 ms each   9.61 %
+kernel audit family: ew_hyper_down_bf16                  3 launches    0.0668 ms recorded   0.0223 ms each   8.77 %
+kernel audit family: ew_hyper_up_bf16                    3 launches    0.0660 ms recorded   0.0220 ms each   8.66 %
+kernel audit family: moe_dense_f32_gemm_row_rows         2 launches    0.0585 ms recorded   0.0292 ms each   7.67 %
+kernel audit family: gemv_fp8_blockwise_grouped_rows      1 launches    0.0405 ms recorded   0.0405 ms each   5.31 %
+kernel audit family: attn_prefill_row                    1 launches    0.0200 ms recorded   0.0200 ms each   2.63 %
+kernel audit family: moe_router_row_topk                 1 launches    0.0139 ms recorded   0.0139 ms each   1.82 %
+kernel audit family: ew_rmsnorm_grouped                  2 launches    0.0132 ms recorded   0.0066 ms each   1.73 %
+kernel audit family: ew_hyper_norm_bf16                  3 launches    0.0129 ms recorded   0.0043 ms each   1.69 %
+kernel audit family: indexer_project_staged              1 launches    0.0123 ms recorded   0.0123 ms each   1.61 %
+kernel audit family: model_cast_f32_bf16                 3 launches    0.0104 ms recorded   0.0035 ms each   1.36 %
+kernel audit family: model_inject                        3 launches    0.0093 ms recorded   0.0031 ms each   1.23 %
+kernel audit family: indexer_group_topk                  1 launches    0.0077 ms recorded   0.0077 ms each   1.02 %
+kernel audit family: indexer_pool_blocks                 1 launches    0.0057 ms recorded   0.0057 ms each   0.75 %
+kernel audit family: model_moe_combine                   1 launches    0.0057 ms recorded   0.0057 ms each   0.75 %
+kernel audit family: ew_rmsnorm_grouped_pair             1 launches    0.0048 ms recorded   0.0048 ms each   0.63 %
+kernel audit family: rope_apply_rotary_pair              1 launches    0.0041 ms recorded   0.0041 ms each   0.54 %
+kernel audit family: model_gather_key_value_bf16         1 launches    0.0041 ms recorded   0.0041 ms each   0.54 %
+kernel audit family: indexer_block_scores_tc             1 launches    0.0037 ms recorded   0.0037 ms each   0.48 %
+kernel audit family: indexer_norm_rope_q_append_key      1 launches    0.0036 ms recorded   0.0036 ms each   0.48 %
+kernel audit family: indexer_expand                      1 launches    0.0036 ms recorded   0.0036 ms each   0.48 %
+kernel audit family: moe_silu_mul                        1 launches    0.0036 ms recorded   0.0036 ms each   0.48 %
+kernel audit family: gemv_fp8_blockwise_route_resolve      1 launches    0.0036 ms recorded   0.0036 ms each   0.48 %
+kernel audit family: moe_convert_f32                     1 launches    0.0036 ms recorded   0.0036 ms each   0.47 %
+kernel audit family: model_sigmoid_mul_bf16              1 launches    0.0035 ms recorded   0.0035 ms each   0.45 %
+
+== audit host
+kernel audit host: on; forward 71 (past INFERNO_KERNEL_AUDIT_SKIP) reports its launch tally, and those numbers are attribution only
+kernel audit host: 1-token forward, 44 launches issued, host launch time 75 us (1718 ns each), forward 1.8160 ms
+kernel audit host name: moe_dense_f32_gemm_row_staged          5 launches,          7 us
+kernel audit host name: model_inject                           3 launches,          6 us
+kernel audit host name: ew_hyper_norm_bf16                     3 launches,          4 us
+kernel audit host name: ew_hyper_down_bf16                     3 launches,          4 us
+kernel audit host name: ew_hyper_up_bf16                       3 launches,          4 us
+kernel audit host name: model_cast_f32_bf16                    3 launches,          4 us
+kernel audit host name: ew_rmsnorm_grouped                     2 launches,          3 us
+kernel audit host name: moe_dense_f32_gemm_row_rows            2 launches,          3 us
+kernel audit host name: moe_convert_f32                        1 launches,          3 us
+kernel audit host name: ple_project_bf16_qsplit                1 launches,          1 us
+kernel audit host name: ew_rmsnorm_grouped_pair                1 launches,          1 us
+kernel audit host name: rope_apply_rotary_pair                 1 launches,          1 us
+kernel audit host name: indexer_project_staged                 1 launches,          1 us
+kernel audit host name: indexer_norm_rope_q_append_key         1 launches,          1 us
+kernel audit host name: indexer_pool_blocks                    1 launches,          2 us
+kernel audit host name: indexer_block_scores_tc                1 launches,          1 us
+kernel audit host name: indexer_group_topk                     1 launches,          1 us
+kernel audit host name: indexer_expand                         1 launches,          1 us
+kernel audit host name: model_gather_key_value_bf16            1 launches,          1 us
+kernel audit host name: attn_prefill_row                       1 launches,          1 us
+kernel audit host name: model_sigmoid_mul_bf16                 1 launches,          1 us
+kernel audit host name: ple_project_bf16_rows                  1 launches,          1 us
+kernel audit host name: moe_router_row_topk                    1 launches,          1 us
+kernel audit host name: moe_silu_mul                           1 launches,          1 us
+kernel audit host name: gemv_fp8_blockwise_route_resolve         1 launches,          1 us
+kernel audit host name: gemv_fp8_blockwise_grouped_gate_up_rows         1 launches,          1 us
+kernel audit host name: gemv_fp8_blockwise_grouped_rows         1 launches,          1 us
+kernel audit host name: model_moe_combine                      1 launches,          1 us

@@ -542,9 +542,10 @@ impl Sequence<'_> {
         Ok((id, report))
     }
 
-    /// One draft step's **module pass alone**: the chain's hidden advances and
-    /// the sample row is written, but the banded head's rendezvous is skipped
-    /// and no id comes back (`report.next_token == 0`, `report.band_ns == 0`).
+    /// One draft step's **module pass alone**: the chain's hidden advances, the
+    /// final mixer and sample cast are skipped (no sample row is written), and
+    /// the banded head's rendezvous is skipped; no id comes back
+    /// (`report.next_token == 0`, `report.band_ns == 0`).
     ///
     /// A round's first step is this call. Its id would predict the `pending`
     /// token the round already holds, so the band would buy nothing — and the

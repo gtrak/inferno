@@ -1,0 +1,8 @@
+== draft_b_k2
+rank 0 prompt B: sure (margin ≥ 2) 0/0 matched; mid ties (≥ 0.5) 12, runner-up 2; coin flips (< 0.5) 4, runner-up 0; teacher-forced α̂ engine 7/16 oracle 6/16; draft step median 1.10 ms (module 0.00 ms, band 1.10 ms)
+rank 1 prompt B: sure (margin ≥ 2) 0/0 matched; mid ties (≥ 0.5) 12, runner-up 2; coin flips (< 0.5) 4, runner-up 0; teacher-forced α̂ engine 7/16 oracle 6/16; draft step median 1.11 ms (module 0.00 ms, band 1.11 ms)
+rank 2 prompt B: sure (margin ≥ 2) 0/0 matched; mid ties (≥ 0.5) 12, runner-up 2; coin flips (< 0.5) 4, runner-up 0; teacher-forced α̂ engine 7/16 oracle 6/16; draft step median 1.10 ms (module 0.00 ms, band 1.10 ms)
+rank 3 prompt B: engine draft ids [52778, 1534, 4087, 13, 198, 332, 198, 64700, 3431, 12, 63, 3431, 3778, 63, 198, 1510]
+rank 3 prompt B: target ids       [279, 1534, 1067, 13, 271, 332, 10492, 64700, 198, 12, 1510, 67752, 3778, 63, 1892, 2560]
+rank 3 prompt B: oracle top-1    [4742, 1534, 4087, 13, 271, 1596, 198, 92217, 198, 16, 25, 716, 3296, 11, 279, 5604]
+rank 3 prompt B: sure (margin ≥ 2) 0/0 matched; mid ties (≥ 0.5) 12, runner-up 2; coin flips (< 0.5) 4, runner-up 0; teacher-forced α̂ engine 7/16 oracle 6/16; draft step median 1.12 ms (module 0.18 ms, band 0.92 ms)

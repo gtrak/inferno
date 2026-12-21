@@ -1,0 +1,10 @@
+== b_k2
+rank 3 k=2 prompt=B: 64 ids in 4.08 s = 15.43 tok/s; draft step module 0.20 + band 0.95 ms; verify 3.0 rows mean, 149.20 ms; refills 13
+rank 3: 28 rounds, mean 2.25 ids a round; accepted ids per round [0, 7, 6, 15]; refill median 0.10 ms over 13 rejected round(s); round wall median 145.85 ms; draft/rd 3.16 ms (3 passes/rd), verify/rd 149.01 ms
+rank 3: draft depth per round [0, 0, 28] over 28 round(s) (depth 1..=2); first 12: [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]
+rank 3: round 0 drafts [11, 220] verified [11, 220, 17]
+rank 3: round 1 drafts [15, 17] verified [15, 17, 20]
+rank 3: round 2 drafts [8, 321] verified [8, 321, 1510]
+rank 3: α̂[draft 0] = 21/28 = 0.7500 (Wilson 95 % [0.5664, 0.8732])
+rank 3: α̂[draft 1] = 15/21 = 0.7143 (Wilson 95 % [0.5004, 0.8619])
+rank 3: draft prefill 16 steps in 0.02 s, teacher-forced hits 5/15

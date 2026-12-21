@@ -1,0 +1,53 @@
+== probe (advance+step, prompt A k=1, n=23 each)
+-- pair 1 ctl
+PROBE rank 3 advance+step wall median 1.8210 ms min 1.7966 max 1.8481 n 23
+-- pair 1 arm
+PROBE rank 3 advance+step wall median 1.7695 ms min 1.7545 max 1.7958 n 23
+-- pair 2 ctl
+PROBE rank 3 advance+step wall median 1.8175 ms min 1.8022 max 1.8328 n 23
+-- pair 2 arm
+PROBE rank 3 advance+step wall median 1.7731 ms min 1.7507 max 1.7927 n 23
+
+== verify identity k=3 guard bands on (arm)
+mtp verify gate: k=3, control 24 ids, 6 rounds an arm, 11.7 s wall
+rank 0: step 118.256 ms unassisted; verify 4 rows 30.465 ms; wrong-draft verify 70.386 ms + refill 0.137 ms; digests 25 control positions, 13 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 117.33s
+
+== verify walls ctl/arm k=1/2/4 (digests off, STEPS=24)
+ctl k=1: rank 3: step 65.034 ms unassisted; verify 2 rows 22.753 ms; wrong-draft verify 45.167 ms + refill 0.105 ms; digests 0 control positions, 35 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+arm k=1: rank 3: step 63.148 ms unassisted; verify 2 rows 22.783 ms; wrong-draft verify 32.497 ms + refill 0.105 ms; digests 0 control positions, 35 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+ctl k=2: rank 3: step 62.826 ms unassisted; verify 3 rows 26.191 ms; wrong-draft verify 42.712 ms + refill 0.103 ms; digests 0 control positions, 19 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+arm k=2: rank 3: step 63.257 ms unassisted; verify 3 rows 26.186 ms; wrong-draft verify 43.428 ms + refill 0.103 ms; digests 0 control positions, 19 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+ctl k=4: rank 3: step 63.170 ms unassisted; verify 5 rows 35.647 ms; wrong-draft verify 56.879 ms + refill 0.103 ms; digests 0 control positions, 9 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+arm k=4: rank 3: step 63.258 ms unassisted; verify 5 rows 35.456 ms; wrong-draft verify 57.107 ms + refill 0.108 ms; digests 0 control positions, 9 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+
+== determinism 16384 x2 (arm)
+determinism: forward 61.495 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+determinism: forward 47.740 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+determinism: runs 0/1: 0 of 248320 logits values differ, max |d| 0.000000e0, first at None
+
+== paired decode burst
+ctl: decode: median 1209.578 ms, p10 1207.824 ms, p90 1211.646 ms over 6 samples
+  whole-forward:   per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 3.6 ms; whole forward 18.8 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+arm: decode: median 1208.407 ms, p10 1207.658 ms, p90 1209.493 ms over 6 samples
+  whole-forward:   per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 3.6 ms; whole forward 18.8 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+decode ids unique lines identical:
+YES
+
+== mtp_measure k=2 prompt B (ids identical, 98 lines; mean draft/rd fetch-coupled)
+/tmp/w17-draftloop/logs/gateB/mtp_ctl_b_k2.log:rank 3 k=2 prompt=B: 64 ids in 6.75 s = 9.33 tok/s; draft step module 0.20 + band 0.96 ms; verify 3.0 rows mean, 182.61 ms; refills 13
+/tmp/w17-draftloop/logs/gateB/mtp_ctl_b_k2.log:rank 3: 28 rounds, mean 2.25 ids a round; accepted ids per round [0, 7, 6, 15]; refill median 0.11 ms over 13 rejected round(s); round wall median 241.14 ms; draft/rd 4.24 ms (3 passes/rd), verify/rd 241.96 ms
+/tmp/w17-draftloop/logs/gateB/mtp_arm_b_k2.log:rank 3 k=2 prompt=B: 64 ids in 2.67 s = 23.63 tok/s; draft step module 0.19 + band 0.96 ms; verify 3.0 rows mean, 91.73 ms; refills 13
+/tmp/w17-draftloop/logs/gateB/mtp_arm_b_k2.log:rank 3: 28 rounds, mean 2.25 ids a round; accepted ids per round [0, 7, 6, 15]; refill median 0.11 ms over 13 rejected round(s); round wall median 95.23 ms; draft/rd 3.10 ms (3 passes/rd), verify/rd 96.21 ms
+ids files identical (98 lines)
+
+== test-gpu-support
+arm: +- run test 152/162 passed, 1 failed, 9 skipped
+error: the following build command failed with exit code 1:
+trunk: +- run test 152/162 passed, 1 failed, 9 skipped
+error: the following build command failed with exit code 1:
+
+== host lib / test-cpu
+test result: ok. 215 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.05s
+
+test-cpu exit=0 (log /tmp/w17-testcpu.log)
