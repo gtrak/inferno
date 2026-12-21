@@ -2296,3 +2296,20 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
 - Gates all green (test_moe_shard 35/0 incl. rows 2/3/5/9, identity k=3, digest ×2, ids, burst
   −0.035 ms/tok noise, test-cpu, host lib 215, fmt). **Projected B 100.35 → 100.43 (wall) / ~100.9
   (device plane)**; structured auto ~67.2. W18-BASEROOM on the lock now (base step room).
+
+## 13:20 (12-21) — W18-BASEROOM merged (7cffde8): ew_hyper_up_bf16_streams4 (48 regs, 10 blocks/SM) + gated q8 shared prefetch — decode −0.251 ms/token, Δverify k=2 −0.089; B ~100.76
+
+- Fresh room table on trunk 4c607b6: clean burst 18.898 ms/token; net 16.421 ms vs 13.430 floor → room
+  2.991 ms, 81.8 % of 474.3 GB/s. `ew_hyper_up_bf16` 0.439 (75.3 %) largest, gemv_q8_rows_f16 0.415,
+  router 0.283, routed gate/up 0.230, gemv_bf16_rows_split 0.213, down 0.177, …
+- **Landed c9478a9**: (1) `ew_hyper_up_bf16_streams4` single-entry streams==4 one-token `up` kernel —
+  ptxas 80→48 regs, 0 spills, 6→10 blocks/SM; family net 1.7797→1.5242 ms (18.35→15.71 µs/launch,
+  421.8 GB/s = 96 % of the card's 6.55 MB read floor); paired decode burst **−0.2509 ms/token**
+  (three pairs −0.210/−0.251/−0.263), 52.88→53.58 t/s. (2) `gemv_q8_shared_accum` W7-Q8 prefetch.global.L2
+  gated to <24 warps/SM (out_proj grid 80: 43.88→41.45 µs at rows 3, −5.5 %; wide shapes regress):
+  **Δverify k=1 −0.158, k=2 −0.089, k=4 −0.314 ms**. Refuted: up rows single-tile entries (flat);
+  blanket shared prefetch; the 1-row win reaches B only through the draft module (−0.02/round).
+- Gates green: digest ×2, identity k=3, ids, elementwise 30/30, gemv shard (9 pre-existing trunk
+  failures), test-cpu 0, host lib 215. Merged; test-cpu 0, release build green.
+- **Projected B 100.35 → 100.76 adaptive (R 28.65→28.532), auto 100.62, A 86.31, structured 75.75, off
+  53.58.** Basalt 101.8–102.7 still ~0.4–0.9 ms/round away; remaining pool is in the verify rows kernels.
