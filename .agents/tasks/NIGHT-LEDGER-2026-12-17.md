@@ -2354,3 +2354,27 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   `--samples 6` warm-up; warm-up 2 + retry green first try (1 passed 0 failed, 728.78 s).
 - **Progression: 95.89 (12-20 13:00) → 99.18 → 100.35 → 103.57.** We lead basalt on served prose;
   still behind on structured (76.67 vs 161–184.5) and raw (53.58 vs 58.7–59.6).
+
+## 17:30 (12-21) — W19-KERNELSURVEY merged (f0c9a51): basalt kernel mechanisms vs our room — ranked port list, 3.5–4.5 of 8.0 ms verify room addressable
+
+- Provenance flag: the basalt binary measured on this box 12-19 is v0.2.0-14 (11-02; pp4.md is that
+  build); the source tree read is 0.5.6-era (11-23) — mechanisms (dense_tc, mid_chain, cluster GDN,
+  persistent hc_fused, TMA, PDL) labelled current-source, rates labelled by build.
+- Headline finding: our MMA/quantised kernels already exist and ship for **prefill**
+  (`gemv_q8_rows_mma32_staged` int8 dense MMA, `moe_grouped_gemm_inplace` fp4x2,
+  `ew_hyper_mma_single_bf16`), but every one is gated at tokens ≥ 16/64 — the **verify rows path
+  (tokens 2..9) does not use them**.
+- Ranked first moves (note `.agents/tasks/BASALT-KERNELS-2026-12-21.md` §8):
+  1. **small-N int8 MMA tile for dense verify rows** — pool ~2.0–2.6 ms (largest mechanism), 3–5 d +
+     KLD arm (their Q8_1 activation; our prefill arm measured +0.0005 at 0.05507 vs 0.05568 — tight).
+  2. **GDN recurrence 4-row-group/32-state-reg rewrite** — pool 0.737 ms, 1.5–3 d (+KLD arm for k-split).
+  3. **hyper bf16 multi-row tiles + fold the 97 norm launches** — pool ~1.3 ms post-W18, 2–4 d,
+     bit-identical (no KLD). Do NOT port hc8.
+  4. **W4A8 q8_1 routed rows GEMV + fuse combine** — pool 0.608+0.152 ms, 2–4 d + KLD arm.
+  5. **enable existing `attn_prefill_rows` MMA for verify + fused q/k post** — ~0.20–0.30 ms, KLD arm.
+  6. **GDN a/b unrolled multi-row** — 0.15–0.20 ms, 0.5–1 d, bit-identical.
+  7. Do NOT start the persistent-kernel architecture (mid_chain/hc_fused TMA queue/pk_moe) — engine
+     rewrite (weeks); the graph/PDL lane owns the 1,208→few-hundred launch gap.
+- Not to port: hc8 (KLD), persistent queues, qsa_select radix rewrite (no room at short ctx),
+  q80_vhead head (ours at 94.5–96.5 % of ceiling), s_gemv/s2 (GGUF S-family).
+- In flight: W19-A2WARM (slot-16), W19-OPTSET (slot-15), W19-GRAPH2 (slot-18).
