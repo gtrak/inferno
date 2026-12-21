@@ -275,7 +275,9 @@ fn decodeSplitArm() kernel.KernelError!bool {
 /// own key cache stays bf16: the arm is the KV cache's dtype and nothing else.
 ///
 /// Arithmetic changes, so this is a KLD arm and not a digest arm: the gate is
-/// the T=66 KLD against basalt's 0.05568.
+/// the T=66 KLD (our prefill-path condition) against the 0.05568 bar (basalt's
+/// figure, measured under their T=3 decode-path int8-KV condition;
+/// INDEPENDENT-COMPARE-2026-12-17 §4).
 ///
 /// The name is spelled inside the `getenv` call because `host/build.rs` scans
 /// `core/src` for that literal to build the server's list of accepted

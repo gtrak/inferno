@@ -78,9 +78,13 @@
 //! It is also the whole cost: an expert-fetch layer touches nearly all of its
 //! 512 experts to serve 66 tokens, so the wire per token falls with `T` —
 //! `T 66` is 8 forwards for a 512-token chunk and `T 512` is one. `--kld-t 0`
-//! keeps `T` at the plan's logits window, which is basalt's condition and the
-//! number the bar was set from; a whole-chunk `T` is the cheap arm and is only
-//! trusted while it agrees with `T 66` inside the margin the bar leaves
+//! keeps `T` at the plan's logits window (`PrefillLimits::chunk_tokens`, 66 on
+//! this build), which is **our** measurement condition and the number the bar
+//! was set from; basalt's printed 0.05568 bar was measured under a different
+//! condition — 100 chunks, **T=3 verify windows through the decode path, int8
+//! KV** (INDEPENDENT-COMPARE-2026-12-17 §4) — so the two are parity within
+//! ~0.001, not a like-for-like claim. A whole-chunk `T` is the cheap arm and is
+//! only trusted while it agrees with `T 66` inside the margin the bar leaves
 //! (0.0005 on the KLD mean). It is one forward because the engine bands the
 //! head over the chunk's own activations — `PrefillLimits::chunk_tokens_max` is
 //! the widest chunk it will take, not `chunk_tokens`, which is the window.
@@ -152,9 +156,12 @@ struct Cli {
     /// Chunks to score; 0 is all of them.
     #[arg(long, default_value_t = 0, value_name = "N")]
     chunks: u32,
-    /// Tokens per forward inside a chunk, i.e. basalt's `T`. **0 means the
-    /// plan's logits window** (`PrefillLimits::chunk_tokens`, 66 on this build),
-    /// which is basalt's condition and `3` reproduces their verify-window size.
+    /// Tokens per forward inside a chunk (our batching bound; basalt's `T` is
+    /// its verify-window width). **0 means the plan's logits window**
+    /// (`PrefillLimits::chunk_tokens`, 66 on this build), which is our
+    /// measurement condition against basalt's 0.05568 bar (their own gate is
+    /// T=3 verify windows through the decode path with int8 KV). `3` reproduces
+    /// their verify-window width on our prefill path, not their path or KV.
     /// A larger T is one forward over more of the chunk — the same 100 chunks
     /// and the same scored rows, in fewer forwards — and may go up to the
     /// plan's `chunk_tokens_max`.
@@ -964,7 +971,7 @@ fn score_engine(cli: &Cli, base: &Base, out: &Path) -> Result<(), String> {
         limits.vocab,
         per_forward,
         if cli.kld_t == 0 {
-            "the plan's logits window, which is basalt's condition"
+            "the plan's logits window, our condition; basalt's gate is T=3 decode-path int8-KV"
         } else {
             "--kld-t"
         }
