@@ -1,0 +1,23 @@
+# Prompt B through the checkpoint chat template (enable_thinking=false)
+content:  key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in
+rendered: <|im_start|>user\nkey assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in<|im_end|>\n<|im_start|>assistant\nthinking\n\n</think>\n\n
+ids (28): [248045, 846, 198, 767, 30800, 11, 2814, 47675, 25605, 11, 321, 60445, 55404, 11, 27224, 11, 321, 30246, 303, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271]
+
+# Completion stream (24 tokens), probe fixed k=2:
+[15771, 49942, 13, 353, 668, 24660, 46839, 310, 279, 2614, 15694, 303, 660, 14090, 25, 271, 16, 13, 2972, 1536, 2601, 367, 1255, 92217]
+text: "Understood. I will strictly adhere to the following principles in all responses:\n\n1. **Key Assumptions**:"
+
+# Key token pieces:
+15771 Under | 49942 stood | 13 . | 353 ' I' | 668 ' will' | 24660 ' strictly' | 10046 ' proceed' | 3668 ' apply' | 25 ':'
+
+# The failing pair:
+round index 1 (start position 31, pending 353 ' I', seed row 2 = target h_30, token 13 '.' at position 30):
+  step0 pos30 token 13   -> 353  (' I', == pending)
+  step1 pos31 token 353  -> 668  (' will', draft0, target agrees)
+  step2 pos32 token 668  -> 10046 (' proceed', draft1, target token at pos33 is 24660 ' strictly')
+  verify [353, 668, 10046] -> [668, 24660, 440]
+Teacher-forced MTP at position 32 with the true target hidden h_32 and token 668:
+  decode-form h32 (verify row 1): 25 ':'
+  prefill-form h32 (33-token prompt, draft_prefill last id): 3668 ' apply'
+  fp32 oracle tools/mtp/mtp_acceptance.py on the engine dump h32: 25 ':'
+All four (chain 10046, TF decode 25, TF prefill 3668, oracle 25) disagree with the target's 24660 ' strictly'.

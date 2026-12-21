@@ -1,0 +1,50 @@
+# W17-FIRSTDRAFT probe outputs: fixed k=2, prompt B chat (28-token template prompt), INFERNO_MTP_K=2
+## round trace and teacher-forced controls (probe2, 2026-12-21T06:01Z; session3)
+ROUNDS: round 0 start 28 seed(row 27 tok 271 pos 27) pending 15771 -> drafts [49942, 13] verified [49942, 13, 353] drafted 2 emitted [49942, 13, 353] pos_after 31 refill false
+ROUNDS: round 1 start 31 seed(row 2 tok 13 pos 30) pending 353 -> drafts [668, 10046] verified [668, 24660, 440] drafted 1 emitted [668, 24660] pos_after 33 refill true
+ROUNDS: round 2 start 33 seed(row 1 tok 668 pos 32) pending 24660 -> drafts [46839, 310] verified [46839, 310, 279] drafted 2 emitted [46839, 310, 279] pos_after 36 refill false
+ROUNDS: round 3 start 36 seed(row 2 tok 310 pos 35) pending 279 -> drafts [2614, 15694] verified [2614, 15694, 303] drafted 2 emitted [2614, 15694, 303] pos_after 39 refill false
+ROUNDS: round 4 start 39 seed(row 2 tok 15694 pos 38) pending 303 -> drafts [660, 14090] verified [660, 14090, 25] drafted 2 emitted [660, 14090, 25] pos_after 42 refill false
+ROUNDS: round 5 start 42 seed(row 2 tok 14090 pos 41) pending 25 -> drafts [271, 16] verified [271, 16, 13] drafted 2 emitted [271, 16, 13] pos_after 45 refill false
+ROUNDS: round 6 start 45 seed(row 2 tok 16 pos 44) pending 13 -> drafts [2972, 1536] verified [2972, 1536, 2601] drafted 2 emitted [2972, 1536, 2601] pos_after 48 refill false
+ROUNDS: round 7 start 48 seed(row 2 tok 1536 pos 47) pending 2601 -> drafts [367, 1255] verified [367, 1255, 92217] drafted 2 emitted [367, 1255, 92217] pos_after 51 refill false
+MANUAL: r0 pending 15771 drafts [49942, 13] verified [49942, 13, 353] position 31
+MANUAL: r1 step0 pred 353 (pending 353); drafts [668, 10046]
+MANUAL: r1 verify [353, 668, 10046] -> [668, 24660, 440]; position 34
+TF: pos31 (target h31, token 353) -> 668 vs verified1[0] 668
+TF: pos32 (target h32, token 668) -> 25 vs verified1[1] 24660
+TF: pos33 (target h33, token 10046) -> 440 vs verified1[2] 440
+PREFILL33: next_token 24660; draft_prefill last id 3668
+PREFILL33: pos32 (prefill h32, token 668) -> 3668 (pending33 24660)
+
+## earlier probe: B-chat and B-raw traces, decode-seeded chain, interleaved verify (probe1, 2026-12-21T05:56Z; session2)
+B-chat: open prompt_len 28 position 28 pending 15771 chunks 1
+B-chat: draft_prefill 28 ids, hits 10/27 (last id 332 vs pending 15771), 30.9 ms
+B-chat: round 0 start 28 seed(row 27 tok 271 pos 27) pending 15771 -> drafts [49942, 13] verified [49942, 13, 353] drafted 2 emitted [49942, 13, 353] pos_after 31 refill false
+B-chat: round 1 start 31 seed(row 2 tok 13 pos 30) pending 353 -> drafts [668, 10046] verified [668, 24660, 440] drafted 1 emitted [668, 24660] pos_after 33 refill true
+B-chat: round 2 start 33 seed(row 1 tok 668 pos 32) pending 24660 -> drafts [46839, 310] verified [46839, 310, 279] drafted 2 emitted [46839, 310, 279] pos_after 36 refill false
+B-chat: round 3 start 36 seed(row 2 tok 310 pos 35) pending 279 -> drafts [2614, 15694] verified [2614, 15694, 303] drafted 2 emitted [2614, 15694, 303] pos_after 39 refill false
+B-chat: round 4 start 39 seed(row 2 tok 15694 pos 38) pending 303 -> drafts [660, 14090] verified [660, 14090, 25] drafted 2 emitted [660, 14090, 25] pos_after 42 refill false
+B-chat: round 5 start 42 seed(row 2 tok 14090 pos 41) pending 25 -> drafts [271, 16] verified [271, 16, 13] drafted 2 emitted [271, 16, 13] pos_after 45 refill false
+B-chat: round 6 start 45 seed(row 2 tok 16 pos 44) pending 13 -> drafts [2972, 1536] verified [2972, 1536, 2601] drafted 2 emitted [2972, 1536, 2601] pos_after 48 refill false
+B-chat: round 7 start 48 seed(row 2 tok 1536 pos 47) pending 2601 -> drafts [367, 1255] verified [367, 1255, 92217] drafted 2 emitted [367, 1255, 92217] pos_after 51 refill false
+B-chat: stream (24): [15771, 49942, 13, 353, 668, 24660, 46839, 310, 279, 2614, 15694, 303, 660, 14090, 25, 271, 16, 13, 2972, 1536, 2601, 367, 1255, 92217]
+B-raw: open prompt_len 16 position 16 pending 279 chunks 1
+B-raw: draft_prefill 16 ids, hits 5/15 (last id 52778 vs pending 279), 17.6 ms
+B-raw: round 0 start 16 seed(row 15 tok 303 pos 15) pending 279 -> drafts [1534, 4087] verified [1534, 1067, 13] drafted 1 emitted [1534, 1067] pos_after 18 refill true
+B-raw: round 1 start 18 seed(row 1 tok 1534 pos 17) pending 1067 -> drafts [13, 198] verified [13, 271, 510] drafted 1 emitted [13, 271] pos_after 20 refill true
+B-raw: round 2 start 20 seed(row 1 tok 13 pos 19) pending 271 -> drafts [12, 12650] verified [332, 2972, 4087] drafted 0 emitted [332] pos_after 21 refill true
+B-raw: round 3 start 21 seed(row 0 tok 271 pos 20) pending 332 -> drafts [17, 13] verified [10492, 13, 6765] drafted 0 emitted [10492] pos_after 22 refill true
+B-raw: round 4 start 22 seed(row 0 tok 332 pos 21) pending 10492 -> drafts [25, 198] verified [64700, 1510, 12] drafted 0 emitted [64700] pos_after 23 refill true
+B-raw: round 5 start 23 seed(row 0 tok 10492 pos 22) pending 64700 -> drafts [198, 12] verified [198, 12, 1510] drafted 2 emitted [198, 12, 1510] pos_after 26 refill false
+B-raw: round 6 start 26 seed(row 2 tok 12 pos 25) pending 1510 -> drafts [3431, 41331] verified [67752, 14, 20633] drafted 0 emitted [67752] pos_after 27 refill true
+B-raw: round 7 start 27 seed(row 0 tok 1510 pos 26) pending 67752 -> drafts [3778, 63] verified [3778, 63, 1892] drafted 2 emitted [3778, 63, 1892] pos_after 30 refill false
+B-raw: stream (15): [279, 1534, 1067, 13, 271, 332, 10492, 64700, 198, 12, 1510, 67752, 3778, 63, 1892]
+TF: chain d0 49942 d1 13
+TF: verify [pending,d0,d1] -> [49942, 13, 353]
+TF: pos28 (target h28, token pending) -> tf28 49942 vs verified[0] 49942
+TF: pos29 (target h29, token d0) -> tf29 13 vs verified[1] 13
+DECODESEED: step prompt[27] -> pending 15771
+DECODESEED: step0 pred28 332 (pending 15771); chain d0 49942 d1 13; verified [49942, 13, 353] (d1==verified[1]: true)
+INTERLEAVE: verify [pending] -> [49942]
+INTERLEAVE: chain around a target verify d0 49942 d1 13
