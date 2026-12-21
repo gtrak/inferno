@@ -54,7 +54,7 @@ const capture_mode_thread_local: c_uint = 1;
 
 /// No instantiate flags: `CU_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH` and the
 /// upload flag change ownership or timing, and this path wants neither.
-const instantiate_flags_none: c_ulonglong = 0;
+pub const instantiate_flags_none: c_ulonglong = 0;
 
 /// `CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED`: the capture contains an operation
 /// that cannot be recorded (a host synchronise, a synchronous copy).
@@ -751,6 +751,14 @@ const TwoStream = struct {
         return try endCapture(self.primary);
     }
 };
+
+/// Closes an open capture after a failed body and discards the recorded graph,
+/// leaving the stream usable. A diagnostic caller uses this when a launch in
+/// the region failed part-way through the capture.
+pub fn abandonCapture(stream: cuda_context.Stream) void {
+    assert(@intFromPtr(stream.handle) != 0);
+    _ = abandon(stream, GraphError.unknown_failure);
+}
 
 /// Closes a capture that met an error and returns `reported`, so a refused
 /// region cannot leave the stream capturing: `endCapture` on an invalidated

@@ -27,6 +27,7 @@ const fixtures = @import("../ref/fixtures.zig");
 const forward_arena = @import("../mem/forward_arena.zig");
 const gdn = @import("../kernels/gdn.zig");
 const gemv = @import("../kernels/gemv.zig");
+const graph = @import("../hw/graph.zig");
 const int8_mma = @import("../kernels/int8_mma.zig");
 const glue = @import("glue.zig");
 const kernel = @import("../hw/kernel.zig");
@@ -2945,6 +2946,26 @@ pub const Model = struct {
     /// status parse and booking.
     route_spec_route: ?RouteProvider = null,
     route_spec_user: ?*anyopaque = null,
+    /// W19-GRAPH2 probe (`INFERNO_WALK_GRAPH=<n>`): capture the single-token
+    /// layer walk into one CUDA graph on its n-th eligible forward and replay
+    /// that graph for every later forward. Off by default; diagnostic only.
+    walk_graph_enabled: bool = false,
+    walk_graph_capture_step: u64 = 0,
+    walk_graph_steps: u64 = 0,
+    walk_graph_exec: ?graph.Exec = null,
+    walk_graph_failed: bool = false,
+    walk_graph_nodes: u32 = 0,
+    walk_graph_replays: u64 = 0,
+    /// The capture step's route booking inputs, replayed on every probe replay
+    /// so the arm pays the same end-of-step `route.resolved` / read-marker
+    /// event work the eager A2 step pays.
+    walk_graph_book_mask: u64 = 0,
+    walk_graph_book_counts: [placement.layer_count]u32 = undefined,
+    walk_graph_book_slots: [placement.layer_count * route_rows_slots_max]u32 = undefined,
+    walk_graph_capture_finished: bool = false,
+    /// A probe-captured or probe-replayed walk already staged its PLE rows;
+    /// `runPle` then only launches the block.
+    ple_probe_prepared: bool = false,
     /// The draft module's own scratch, on the rank that holds the module
     /// (`loaded.draft != null`); null everywhere else and with the switch off.
     draft_scratch: ?DraftScratch = null,
@@ -3597,6 +3618,16 @@ pub const Model = struct {
             scratch.deinit();
             self.draft_scratch = null;
         }
+        if (self.walk_graph_exec) |*exec| {
+            exec.destroy();
+            self.walk_graph_exec = null;
+        }
+        if (self.walk_graph_replays > 0) {
+            std.debug.print(
+                "walk graph rank={d}: replayed {d} times, {d} nodes\n",
+                .{ self.rank, self.walk_graph_replays, self.walk_graph_nodes },
+            );
+        }
         if (self.router_arrived.pointer != 0) {
             self.router_arrived.free();
             self.router_arrived = .{ .pointer = 0, .bytes = 0 };
@@ -4054,6 +4085,14 @@ pub const Model = struct {
         const route_spec = std.posix.getenv("INFERNO_ROUTE_SPECULATIVE");
         self.route_speculative_enabled = route_spec != null and
             !std.mem.eql(u8, route_spec.?, "0");
+        // W19-GRAPH2 probe: capture the single-token layer walk on the Nth
+        // eligible forward and replay it for the rest of the process.
+        const walk_graph = std.posix.getenv("INFERNO_WALK_GRAPH");
+        if (walk_graph) |text| {
+            const step = std.fmt.parseInt(u64, text, 10) catch 0;
+            self.walk_graph_enabled = step > 0;
+            self.walk_graph_capture_step = step;
+        }
         self.route_pairs = try self.allocator.alloc(
             u32,
             2 * tokens * self.config.num_experts_per_tok,
@@ -4452,52 +4491,141 @@ pub const Model = struct {
         // speculative verify and the single-token steps it stands in for take
         // the same arithmetic (I-058 scope item 4).
         const recurrent_form = past > 0 and self.decodeForm(tokens);
-        var owned: [placement.layer_count]u32 = undefined;
-        for (self.state.scope.layers(&owned)) |index| {
-            // The hop's next slice may have been published while the previous
-            // layer ran; issuing its copy here, between layers, is what lets
-            // it move on the copy stream beside this slice's compute.
-            try self.pumpIncomingHop();
-            // The family table's row for this layer (`INFERNO_LAYER_COST`'s
-            // per-family half): the launches below are filed under this layer
-            // and the phase each block names, and everything outside the walk is
-            // the table's `outside` row.
-            self.cost_family.beginLayer(@intCast(index));
-            // The layer's whole cost, lap-timed here so `total - moe -
-            // attention` is the hyper-connections, injection and norms rather
-            // than an unattributed remainder of the forward. The timestamp is
-            // only taken when the table is asked for (`INFERNO_LAYER_COST`).
-            const layer_start = if (self.cost.enabled)
-                std.time.nanoTimestamp()
-            else
-                0;
-            const recorded = try self.forwardLayer(
-                @intCast(index),
-                ids,
-                tokens,
-                past,
-                recurrent_form,
-                self.check_layers,
+        const walk_graph = self.walkGraphEligible(tokens);
+        if (walk_graph) self.walk_graph_steps += 1;
+        const capture_now = walk_graph and self.walk_graph_exec == null and
+            self.walk_graph_steps == self.walk_graph_capture_step;
+        const replay_now = walk_graph and self.walk_graph_exec != null;
+        var capture_timer: ?std.time.Timer = null;
+        if (capture_now) {
+            if (self.ple_open) {
+                try self.preparePleForWalk(ids, tokens);
+                self.ple_probe_prepared = true;
+            }
+            capture_timer = std.time.Timer.start() catch null;
+            graph.beginCapture(self.ple.stream) catch |err| {
+                self.ple_probe_prepared = false;
+                self.walk_graph_failed = true;
+                std.debug.print(
+                    "walk graph rank={d}: beginCapture refused: {s}\n",
+                    .{ self.rank, @errorName(err) },
+                );
+                return err;
+            };
+        } else if (replay_now) {
+            if (self.ple_open) try self.preparePleForWalk(ids, tokens);
+            self.walk_graph_exec.?.launch(self.ple.stream) catch |err| {
+                self.walk_graph_failed = true;
+                std.debug.print(
+                    "walk graph rank={d}: replay refused: {s}\n",
+                    .{ self.rank, @errorName(err) },
+                );
+                return err;
+            };
+            self.walk_graph_replays += 1;
+            // The graph holds the capture step's past-derived arguments, so a
+            // replayed walk is a timing probe, not the model's arithmetic:
+            // skip the A2 end-of-step status read (the resolver's records are
+            // stale), force no miss, and replay the capture step's booking
+            // inputs so the arm pays the same `route.resolved` read-marker
+            // event work the eager A2 step pays.
+            self.route_spec_active = false;
+            self.route_spec_attempted = true;
+            self.route_spec_miss = false;
+            self.route_spec_mask = self.walk_graph_book_mask;
+            self.route_spec_slot_counts = self.walk_graph_book_counts;
+            self.route_spec_slots = self.walk_graph_book_slots;
+        }
+        if (!replay_now) {
+            var owned: [placement.layer_count]u32 = undefined;
+            for (self.state.scope.layers(&owned)) |index| {
+                // The hop's next slice may have been published while the previous
+                // layer ran; issuing its copy here, between layers, is what lets
+                // it move on the copy stream beside this slice's compute.
+                try self.pumpIncomingHop();
+                // The family table's row for this layer (`INFERNO_LAYER_COST`'s
+                // per-family half): the launches below are filed under this layer
+                // and the phase each block names, and everything outside the walk is
+                // the table's `outside` row.
+                self.cost_family.beginLayer(@intCast(index));
+                // The layer's whole cost, lap-timed here so `total - moe -
+                // attention` is the hyper-connections, injection and norms rather
+                // than an unattributed remainder of the forward. The timestamp is
+                // only taken when the table is asked for (`INFERNO_LAYER_COST`).
+                const layer_start = if (self.cost.enabled)
+                    std.time.nanoTimestamp()
+                else
+                    0;
+                const recorded = try self.forwardLayer(
+                    @intCast(index),
+                    ids,
+                    tokens,
+                    past,
+                    recurrent_form,
+                    self.check_layers,
+                );
+                // The layer's finiteness reduction ran inside its second injection:
+                // the injection's grid covers the whole residual, so the scan the
+                // walk used to launch after every layer is that kernel's tail.
+                assert(!self.check_layers or recorded);
+                if (self.cost.enabled) {
+                    const elapsed = std.time.nanoTimestamp() - layer_start;
+                    assert(elapsed >= 0);
+                    self.cost.total_ns[index] += @intCast(elapsed);
+                } else {
+                    assert(!self.cost.enabled);
+                }
+                // Debug only (`INFERNO_GUARD_BANDS`): a kernel that wrote past an
+                // allocation tears that allocation's canary, and the first layer
+                // to do it names the buffer instead of corrupting a later one.
+                if (guards.enabled()) {
+                    try self.state.verifyGuards();
+                } else {
+                    assert(!guards.enabled());
+                }
+            }
+        }
+        if (capture_now) {
+            self.ple_probe_prepared = false;
+            const capture_ns = if (capture_timer) |*timer| timer.lap() else 0;
+            var recorded_graph = graph.endCapture(self.ple.stream) catch |err| {
+                self.walk_graph_failed = true;
+                std.debug.print(
+                    "walk graph rank={d}: endCapture refused: {s}\n",
+                    .{ self.rank, @errorName(err) },
+                );
+                return err;
+            };
+            defer recorded_graph.destroy();
+            const nodes = recorded_graph.nodeCount() catch |err| {
+                self.walk_graph_failed = true;
+                return err;
+            };
+            var instantiate_timer = std.time.Timer.start() catch null;
+            const exec = recorded_graph.instantiate(graph.instantiate_flags_none) catch |err| {
+                self.walk_graph_failed = true;
+                std.debug.print(
+                    "walk graph rank={d}: instantiate refused: {s}\n",
+                    .{ self.rank, @errorName(err) },
+                );
+                return err;
+            };
+            const instantiate_ns = if (instantiate_timer) |*timer| timer.lap() else 0;
+            self.walk_graph_exec = exec;
+            self.walk_graph_nodes = nodes;
+            std.debug.print(
+                "walk graph rank={d}: captured {d} nodes (capture {d} us, instantiate {d} us)\n",
+                .{ self.rank, nodes, capture_ns / 1000, instantiate_ns / 1000 },
             );
-            // The layer's finiteness reduction ran inside its second injection:
-            // the injection's grid covers the whole residual, so the scan the
-            // walk used to launch after every layer is that kernel's tail.
-            assert(!self.check_layers or recorded);
-            if (self.cost.enabled) {
-                const elapsed = std.time.nanoTimestamp() - layer_start;
-                assert(elapsed >= 0);
-                self.cost.total_ns[index] += @intCast(elapsed);
-            } else {
-                assert(!self.cost.enabled);
-            }
-            // Debug only (`INFERNO_GUARD_BANDS`): a kernel that wrote past an
-            // allocation tears that allocation's canary, and the first layer
-            // to do it names the buffer instead of corrupting a later one.
-            if (guards.enabled()) {
-                try self.state.verifyGuards();
-            } else {
-                assert(!guards.enabled());
-            }
+            self.walk_graph_exec.?.launch(self.ple.stream) catch |err| {
+                self.walk_graph_failed = true;
+                std.debug.print(
+                    "walk graph rank={d}: first launch refused: {s}\n",
+                    .{ self.rank, @errorName(err) },
+                );
+                return err;
+            };
+            self.walk_graph_capture_finished = true;
         }
         self.cost_family.endLayerWalk();
         self.route_stats.walk_active = false;
@@ -4514,6 +4642,51 @@ pub const Model = struct {
         } else {
             assert(!self.check_layers);
         }
+        if (self.walk_graph_capture_finished) {
+            self.walk_graph_capture_finished = false;
+            self.walk_graph_book_mask = self.route_spec_mask;
+            self.walk_graph_book_counts = self.route_spec_slot_counts;
+            self.walk_graph_book_slots = self.route_spec_slots;
+            assert(self.walk_graph_book_mask != 0);
+        }
+    }
+
+    /// Whether this single-token walk is the W19-GRAPH2 probe's subject: the
+    /// loaded A2 no-sync route path, one row, and none of the instruments or
+    /// guard bands that put host work inside the walk.
+    fn walkGraphEligible(self: *const Model, tokens: u32) bool {
+        if (!self.walk_graph_enabled) return false;
+        if (self.walk_graph_failed) return false;
+        if (tokens != 1) return false;
+        if (!self.route_spec_active) return false;
+        if (self.weights != .loaded) return false;
+        if (!self.check_layers) return false;
+        if (self.row_capture != null) return false;
+        if (self.probe != null) return false;
+        if (self.cost.enabled) return false;
+        if (self.host_gap.enabled) return false;
+        if (self.route_audit.enabled or self.route_dump.enabled or
+            self.route_stats.enabled) return false;
+        if (guards.enabled()) return false;
+        return true;
+    }
+
+    /// Computes and stages the PLE n-gram rows for a probe-captured or
+    /// probe-replayed walk. The staging commit synchronises, so it sits outside
+    /// the capture; the graph's PLE nodes read the fixed row buffer after it.
+    fn preparePleForWalk(self: *Model, ids: []const i64, tokens: u32) !void {
+        if (!self.ple_open) return;
+        assert(tokens == 1);
+        const heads: usize = self.config.ngram_heads();
+        assert(self.ngram_ids.len >= @as(usize, tokens) * heads);
+        self.id_stream.appendAll(
+            &self.head_table,
+            ids,
+            self.ngram_ids[0 .. @as(usize, tokens) * heads],
+        );
+        try self.ple_block.prepareRows(
+            self.ngram_ids[0 .. @as(usize, tokens) * heads],
+        );
     }
 
     /// Joins this model to the other stages of a layer split, or leaves them.
@@ -5617,6 +5790,20 @@ pub const Model = struct {
             } else {
                 assert(tokens == 1);
             }
+        }
+        if (self.ple_probe_prepared) {
+            assert(tokens == 1);
+            self.ple_probe_prepared = false;
+            try self.ple_block.runCapturedPrepared(
+                self.ngram_ids[0 .. @as(usize, tokens) * heads],
+                tokens,
+                self.state.hyper.pointer,
+                self.state.hyper.pointer,
+                snapshots,
+                .{},
+            );
+            assert(self.id_stream.count >= tokens);
+            return;
         }
         self.id_stream.appendAll(
             &self.head_table,

@@ -55,6 +55,51 @@ const function_attribute_max_dynamic_shared_bytes: c_int = 8;
 /// condition, so the bound is asserted rather than checked.
 pub const dynamic_shared_bytes_max: u32 = 227 * 1024;
 
+/// `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` (cuda.h: 6).
+const launch_attribute_programmatic_stream_serialization: u32 = 6;
+
+/// `CUlaunchAttributeValue`: 64 bytes, 8-byte aligned; only the PDL int member
+/// is written here.
+const LaunchAttributeValue = extern union {
+    pad: [64]u8,
+    programmatic_stream_serialization_allowed: c_int,
+    align_force: u64,
+};
+
+/// `CUlaunchAttribute`: id (4 B), pad (4 B), value (64 B) = 72 B.
+const LaunchAttribute = extern struct {
+    id: u32,
+    pad: [4]u8,
+    value: LaunchAttributeValue,
+};
+
+/// `CUlaunchConfig` (cuda.h, 56 bytes): three grid dims, three block dims, the
+/// dynamic shared bytes, a 4-byte pad, the stream, the attribute array, its
+/// count and a 4-byte tail pad.
+const LaunchConfig = extern struct {
+    grid_dim_x: u32,
+    grid_dim_y: u32,
+    grid_dim_z: u32,
+    block_dim_x: u32,
+    block_dim_y: u32,
+    block_dim_z: u32,
+    shared_mem_bytes: u32,
+    reserved: u32,
+    stream: StreamHandle,
+    attrs: ?[*]LaunchAttribute,
+    num_attrs: u32,
+    tail: u32,
+};
+
+comptime {
+    assert(@sizeOf(LaunchAttribute) == 72);
+    assert(@offsetOf(LaunchAttribute, "value") == 8);
+    assert(@sizeOf(LaunchConfig) == 56);
+    assert(@offsetOf(LaunchConfig, "stream") == 32);
+    assert(@offsetOf(LaunchConfig, "attrs") == 40);
+    assert(@offsetOf(LaunchConfig, "num_attrs") == 48);
+}
+
 /// Handle to a loaded cubin.
 pub const ModuleHandle = ?*anyopaque;
 
@@ -111,8 +156,14 @@ const Symbols = struct {
         ?[*]?*anyopaque,
         ?[*]?*anyopaque,
     ) callconv(.c) CuResult,
+    launch_ex: *const fn (
+        *const LaunchConfig,
+        FunctionHandle,
+        ?[*]?*anyopaque,
+        ?[*]?*anyopaque,
+    ) callconv(.c) CuResult,
 
-    const field_count = 5;
+    const field_count = 6;
 
     /// Resolves every symbol once. Callers cache the result; see `symbols`.
     fn resolve() KernelError!Symbols {
@@ -141,6 +192,9 @@ const Symbols = struct {
             )),
             .launch = try cast_symbol(library, "cuLaunchKernel", @TypeOf(
                 @as(Symbols, undefined).launch,
+            )),
+            .launch_ex = try cast_symbol(library, "cuLaunchKernelEx", @TypeOf(
+                @as(Symbols, undefined).launch_ex,
             )),
         };
     }
@@ -172,6 +226,64 @@ fn cast_symbol(
 /// of a data race in production.
 var symbols_cache: Symbols = undefined;
 var symbols_resolved: bool = false;
+
+/// `INFERNO_PDL_ATTR` (W19-GRAPH2 probe): 0 unread, 1 off, 2 on. Every launch
+/// goes through `cuLaunchKernelEx` with `PROGRAMMATIC_STREAM_SERIALIZATION`
+/// when on. The kernels carry no griddepcontrol instructions in this probe, so
+/// no predecessor requests an overlap; the arm measures the attribute's effect
+/// on dispatch only.
+var pdl_attr_status: u8 = 0;
+
+fn pdlAttrEnabled() bool {
+    assert(pdl_attr_status <= 2);
+    if (pdl_attr_status == 0) {
+        const text = std.posix.getenv("INFERNO_PDL_ATTR");
+        pdl_attr_status = if (text != null and !std.mem.eql(u8, text.?, "0")) 2 else 1;
+    }
+    return pdl_attr_status == 2;
+}
+
+/// Launches with the programmatic-stream-serialization attribute through the
+/// driver's extensible launch entry.
+fn launchWithPdlAttribute(
+    function: *const Function,
+    grid: [3]u32,
+    block: [3]u32,
+    shared_bytes: u32,
+    stream: StreamHandle,
+    parameters: []const ?*anyopaque,
+) KernelError!void {
+    assert(function.handle != null);
+    assert(parameters.len <= 32);
+
+    var attr: LaunchAttribute align(8) = undefined;
+    @memset(std.mem.asBytes(&attr), 0);
+    attr.id = launch_attribute_programmatic_stream_serialization;
+    attr.value.programmatic_stream_serialization_allowed = 1;
+    const config = LaunchConfig{
+        .grid_dim_x = grid[0],
+        .grid_dim_y = grid[1],
+        .grid_dim_z = grid[2],
+        .block_dim_x = block[0],
+        .block_dim_y = block[1],
+        .block_dim_z = block[2],
+        .shared_mem_bytes = shared_bytes,
+        .reserved = 0,
+        .stream = stream,
+        .attrs = @ptrCast(&attr),
+        .num_attrs = 1,
+        .tail = 0,
+    };
+    try map_result(
+        function.table.launch_ex(
+            &config,
+            function.handle,
+            @constCast(parameters.ptr),
+            null,
+        ),
+        KernelError.launch_failed,
+    );
+}
 
 fn symbols() KernelError!*const Symbols {
     assert(@intFromPtr(&symbols_cache) != 0);
@@ -338,24 +450,34 @@ pub const Function = struct {
             kernel_family.endLaunch(audit_stream);
             kernel_audit.end(audit_stream);
         }
-        const launched = map_result(
-            function.table.launch(
-                function.handle,
-                grid[0],
-                grid[1],
-                grid[2],
-                block[0],
-                block[1],
-                block[2],
+        if (pdlAttrEnabled()) {
+            try launchWithPdlAttribute(
+                function,
+                grid,
+                block,
                 shared_bytes,
                 stream,
-                @constCast(parameters.ptr),
-                null,
-            ),
-            KernelError.launch_failed,
-        );
+                parameters,
+            );
+        } else {
+            try map_result(
+                function.table.launch(
+                    function.handle,
+                    grid[0],
+                    grid[1],
+                    grid[2],
+                    block[0],
+                    block[1],
+                    block[2],
+                    shared_bytes,
+                    stream,
+                    @constCast(parameters.ptr),
+                    null,
+                ),
+                KernelError.launch_failed,
+            );
+        }
         if (host_timer) |*timer| kernel_audit.noteHostLaunch(function.name, timer.read());
-        try launched;
     }
 };
 

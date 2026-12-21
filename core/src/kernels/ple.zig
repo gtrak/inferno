@@ -2118,8 +2118,43 @@ pub const Block = struct {
         }
 
         try self.uploadRows(ids);
+        try self.runCapturedPrepared(ids, tokens, hidden, hyper, capture, shadows);
+    }
+
+    /// `runCaptured` for a caller that already staged the rows with `prepareRows`.
+    ///
+    /// The staging commit synchronises the stream, so a CUDA-graph capture (or
+    /// a replay) cannot hold it: the caller stages the rows before the capture
+    /// opens and runs this body, whose launches then read the fixed buffer.
+    pub fn runCapturedPrepared(
+        self: *Block,
+        ids: []const i64,
+        tokens: u32,
+        hidden: cuda_driver.DevicePtr,
+        hyper: cuda_driver.DevicePtr,
+        capture: ?*const Capture,
+        shadows: RowShadow,
+    ) !void {
+        if (tokens == 0 or tokens > self.capacity_tokens) {
+            return error.BadTokenCount;
+        }
+        assert(ids.len == tokens * self.shapes.ngram_heads);
+        assert(hidden != 0 and hyper != 0);
+        shadows.check();
+        if (shadows.active()) {
+            assert(tokens > 1);
+            assert(shadows.stride_bytes >= self.buffers.conv_state.bytes);
+        }
         try self.launch(ids.len, tokens, hidden, hyper, capture, shadows);
         assert(ids.len > 0);
+    }
+
+    /// Stages the gathered n-gram rows for `ids` into the block's device row
+    /// buffer, ahead of a `runCapturedPrepared` that will not copy them.
+    pub fn prepareRows(self: *Block, ids: []const i64) !void {
+        assert(ids.len > 0);
+        assert(ids.len <= self.capacity_tokens * self.shapes.ngram_heads);
+        try self.uploadRows(ids);
     }
 
     /// Copies one scratch buffer into `capture`'s own bytes, if the caller asked
