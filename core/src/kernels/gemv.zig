@@ -11794,9 +11794,10 @@ fn checkQ8RowsInjectedAgrees(
         if (@as(u32, @bitCast(expected)) != @as(u32, @bitCast(measured))) differing += 1;
         if (measured != before) moved += 1;
     }
+    const layout = if (dense_int8.scalesF16Enabled()) "f16-scales" else "f32-scales";
     std.debug.print(
-        "    q8 rows injected {s} {d}x{d} rows={d}: {d} of {d} residual words differ, {d} moved\n",
-        .{ @tagName(form), shape.n, shape.k, rows, differing, expected_hyper.len, moved },
+        "    q8 rows injected {s} {s} {d}x{d} rows={d}: {d} of {d} residual words differ, {d} moved\n",
+        .{ @tagName(form), layout, shape.n, shape.k, rows, differing, expected_hyper.len, moved },
     );
     try std.testing.expectEqual(@as(usize, 0), differing);
     // Non-vacuity: every residual element is that row's own token, so a tail
@@ -11817,6 +11818,7 @@ test "the rows out_proj gemv carries model_inject in the same launch" {
     var harness = try Harness.open();
     defer harness.close();
     defer dense_int8.setFoldfreeForTest(null);
+    defer dense_int8.setScalesF16ForTest(null);
     dense_int8.setFoldfreeForTest(false);
 
     // A whole `hidden` row at column 0 out of a 256-deep contraction: the
@@ -11825,14 +11827,20 @@ test "the rows out_proj gemv carries model_inject in the same launch" {
     // one-token launch it is compared against are the same single row.
     const forms = [_]RowInjectionForm{ .shared, .f32x, .f32x_split };
     const row_counts = [_]u32{ 1, 2, 3, 5, 9 };
-    for (forms) |form| {
-        for (row_counts) |rows| {
-            try checkQ8RowsInjectedAgrees(&harness, form, .{ .n = 256, .k = 256 }, rows);
+    // Both block-scale layouts the q8 family ships under: the default f16
+    // layout and the f32 arm (`INFERNO_Q8_SCALES_F16=0`). The launcher picks
+    // its kernel from the same switch `prepareQ8`'s scales are written under.
+    for ([_]bool{ false, true }) |scale_f16| {
+        dense_int8.setScalesF16ForTest(scale_f16);
+        for (forms) |form| {
+            for (row_counts) |rows| {
+                try checkQ8RowsInjectedAgrees(&harness, form, .{ .n = 256, .k = 256 }, rows);
+            }
+            // A width that does not fill the last grid block, so the padding
+            // path is compared as well.
+            try checkQ8RowsInjectedAgrees(&harness, form, .{ .n = 200, .k = 128 }, 3);
+            try checkQ8RowsInjectedAgrees(&harness, form, .{ .n = 200, .k = 128 }, 9);
         }
-        // A width that does not fill the last grid block, so the padding path
-        // is compared as well.
-        try checkQ8RowsInjectedAgrees(&harness, form, .{ .n = 200, .k = 128 }, 3);
-        try checkQ8RowsInjectedAgrees(&harness, form, .{ .n = 200, .k = 128 }, 9);
     }
 }
 

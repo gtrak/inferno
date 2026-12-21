@@ -3978,7 +3978,12 @@ gemv_q8_rows_shared_f32_f16(const int8_t *__restrict__ w,
 // the column `model_inject_bf16` would have read back out of the bf16
 // destination, so the hyper-connection update and the f32 widen beside it are
 // this launch's tail (`gemv_inject_tail`), and no `model_inject_bf16` follows.
-extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+//
+// `__launch_bounds__(..., 4)` pins the occupancy the 61-register tail-free body
+// had (four blocks of 256 threads a card): the tail's extra arguments in the
+// parameter list otherwise make ptxas contract the kernel to 48 registers and
+// spill 12/8 bytes inside the accumulation loop every GDN projection reads.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads, 4)
 gemv_q8_rows_shared(const int8_t *__restrict__ w,
                     const float *__restrict__ w_scale,
                     const __nv_bfloat16 *__restrict__ x,
@@ -3994,7 +3999,7 @@ gemv_q8_rows_shared(const int8_t *__restrict__ w,
         residual, block_f32, streams, hidden);
 }
 
-extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+extern "C" __global__ void __launch_bounds__(gemv_block_threads, 4)
 gemv_q8_rows_shared_f16(const int8_t *__restrict__ w,
                         const __half *__restrict__ w_scale,
                         const __nv_bfloat16 *__restrict__ x,

@@ -2722,10 +2722,16 @@ test "the decode out_proj gemv carries model_inject in the same launch" {
     const dense_int8 = @import("../weights/dense_int8.zig");
     var gemv_kernels = try gemv.Kernels.load();
     defer gemv_kernels.unload();
-    // The shipped per-32 scale layout: the fold-free arm has no row-batched
-    // FFMA form, so a test that inherited it would measure another layout.
+    // The per-32 scale layout this test's f32 scale words are written in: the
+    // fold-free arm has no row-batched FFMA form, and the default f16 block
+    // scales would read the f32 words as halves. The rows test below covers
+    // both layouts.
     dense_int8.setFoldfreeForTest(false);
-    defer dense_int8.setFoldfreeForTest(null);
+    dense_int8.setScalesF16ForTest(false);
+    defer {
+        dense_int8.setFoldfreeForTest(null);
+        dense_int8.setScalesF16ForTest(null);
+    }
     var generator = Generator{ .state = 0x51ce_9007 };
 
     // One token of the model's own `out_proj` shape class: a whole hidden row
@@ -3161,6 +3167,7 @@ test "the rows out_proj gemv carries model_inject in the same launch" {
     defer gemv_kernels.unload();
     dense_int8.setFoldfreeForTest(false);
     defer dense_int8.setFoldfreeForTest(null);
+    defer dense_int8.setScalesF16ForTest(null);
     var generator = Generator{ .state = 0x51ce_9008 };
 
     // A block's `out_proj` shape class: a whole hidden row (256 columns) out of
@@ -3180,7 +3187,11 @@ test "the rows out_proj gemv carries model_inject in the same launch" {
     defer std.testing.allocator.free(scales);
     for (scales) |*scale| scale.* = 0.001 + @abs(generator.signed()) * 0.01;
     const code_device = try gpu.upload(std.mem.sliceAsBytes(codes));
-    const scale_device = try uploadF32(&gpu, scales);
+    const scale_f32_device = try uploadF32(&gpu, scales);
+    const half_scales = try std.testing.allocator.alloc(f16, scales.len);
+    defer std.testing.allocator.free(half_scales);
+    dense_int8.narrowScales(half_scales, scales);
+    const scale_f16_device = try gpu.upload(std.mem.sliceAsBytes(half_scales));
 
     // The verify's row counts: `k + 1` for k = 0, 1, 2, 4, 8.
     const row_counts = [_]u32{ 1, 2, 3, 5, 9 };
@@ -3202,22 +3213,29 @@ test "the rows out_proj gemv carries model_inject in the same launch" {
         defer std.testing.allocator.free(hyper_before);
         for (hyper_before) |*value| value.* = generator.signed();
 
-        for (0..3) |case| {
-            try checkRowsInjectionFolded(
-                &gpu,
-                &gemv_kernels,
-                &code_device,
-                &scale_device,
-                hidden,
-                k,
-                streams,
-                rows,
-                @intCast(case),
-                activation_f32,
-                activation_bf16,
-                injection_values,
-                hyper_before,
-            );
+        for ([_]bool{ false, true }) |scale_f16| {
+            dense_int8.setScalesF16ForTest(scale_f16);
+            std.debug.print("    rows injection folded: scale layout {s}\n", .{
+                if (scale_f16) "f16" else "f32",
+            });
+            const scale_device = if (scale_f16) &scale_f16_device else &scale_f32_device;
+            for (0..3) |case| {
+                try checkRowsInjectionFolded(
+                    &gpu,
+                    &gemv_kernels,
+                    &code_device,
+                    scale_device,
+                    hidden,
+                    k,
+                    streams,
+                    rows,
+                    @intCast(case),
+                    activation_f32,
+                    activation_bf16,
+                    injection_values,
+                    hyper_before,
+                );
+            }
         }
     }
 }
