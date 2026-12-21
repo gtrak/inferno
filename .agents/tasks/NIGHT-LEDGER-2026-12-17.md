@@ -2246,3 +2246,18 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
 - **Projected served: B adaptive 99.18 → 100.16 (R 28.99 → 28.705), auto B 99.34 → 100.33**, fixed k=2
   98.24, A 85.71, structured auto 75.53. Margin thin (+0.16 t/s) — needs a served confirmation window.
   Remaining fixed items for margin: `moe_route_resolve` +0.180, `gemv_q8_rows_shared_f16` +0.129.
+
+## 06:20 (12-21) — W17-FIRSTDRAFT merged (768f3d0): the six fixed-k=2 B p2 misses are round 1, not round 0 — genuine MTP-head miss, no state defect, no code change
+
+- The 6 p2 misses of fixed k=2 prompt B are **round index 1** (second round of each request) at
+  `"Understood. I will"` → draft1 `10046 " proceed"` vs target `24660 " strictly"`; round 0 accepts
+  both drafts, rounds 2–7 accept both. A direct 4-rank probe reproduces the harness counters exactly
+  (48 drafts, 90 accepted, 138 emitted, 6 refills, p1 48/48, p2 42/48).
+- **No drafter-state mechanism**: teacher-forced MTP at the failing position fails too (engine decode
+  `h_32` → `":"`, prefill `h_32` → `" apply"`, fp32 oracle on dumped `h_32` → `":"`; target
+  `" strictly"`). Genuine MTP-head miss on a content token.
+- Also: the brief's crossing did not follow — a 24-token budget still needs 8 rounds (7 rounds emit 22
+  incl. pending), so T_stream stays 2.875 and R ≈ 29.55 even if the draft stood. Adaptive B avoids the
+  position (its k=1 round 0 shifts the boundaries); 99.18 / 99.34 unaffected. REFUTED.md row added
+  (conflict resolved with the DRAFTLOOP row; the gdn fixed row updated with VERIFYFIXED's spill fix).
+- **W17-SERVED4 (slot-16) is running the served confirmation on trunk a4aed17** — the verdict on B ≥ 100.
