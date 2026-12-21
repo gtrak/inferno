@@ -1,0 +1,4 @@
+dump: 1 records, 33 positions in chain 0
+alpha-hat = 0/1 = 0.0000 (Wilson 95% [0.0000, 0.7935])
+first ids: [24660]
+draft ids: [25]

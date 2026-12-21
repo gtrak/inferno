@@ -1,0 +1,10 @@
+# W17-FIRSTDRAFT sessions (all under tools/gpu-lock.sh, slot-20)
+# 05:29:58..05:33:32Z (session.sh): perfbench warm-up 6x64 green (median 1210.459 ms), then probe1
+#   failed with INFERNO_MTP_K unset (verify OutOfRange) — the draft row bound env was missing.
+# 05:56:18..05:57:58Z (session2.sh): probe1 INFERNO_MTP_K=2 exit 0 (see probe-outputs.txt).
+# 06:01:00..06:02:44Z (session3.sh): probe2 INFERNO_MTP_K=2 exit 0 (see probe-outputs.txt).
+# 06:03:35..06:05:13Z (session4.sh): probe2 with INFERNO_MTP_DUMP=/tmp/w17-firstdraft/dump.bin exit 0;
+#   33-token prompt prefill record extracted to dump33.bin and graded by the fp32 oracle (oracle.txt).
+# Probe binary sha256: dad1afa520753c7c9970485089c3d0a2c971c7a0e3563d7c416ca00c9ec5baee
+# dump33.bin sha256: 4c9a5d3c6d7e2c0b01bc1f68afdc88513acc3b2d5abce3285d06f56ba33e3cdc
+# Load window conditions: load 1.1-1.9, ~4.3-5.8 GB free RAM, buff/cache ~55-58 GB.
