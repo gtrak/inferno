@@ -9,7 +9,28 @@ deliberately did **not** do, why, and what would change the answer.
 what measurement or requirement would promote it. Items are removed only when done or when a
 measurement kills them (with the number recorded).
 
-## Where the campaign actually stands (measured)
+## STATUS REFRESH — 2026-12-21 (read this first; the body below is a 2026-12-14 snapshot)
+
+The campaign below records the long-context prefill position of 2026-12-14. Between then and 12-21
+cross-chunk overlap, decode, MTP/suffix drafting and the quality budget moved; the current numbers of
+record are in `NIGHT-LEDGER-2026-12-17.md` (12-21 entries), `NIGHT-PLAN-2026-12-21.md` §0 and
+`DESIGN-simple-architecture-2026-12-21.md`:
+
+| shape | ours (12-21 trunk, default env) | basalt (same box, 12-19) |
+|---|---:|---:|
+| served prose (B) | **104.85 auto / 104.83 adaptive** (W19-HC8FLIP control, hc8 off; 105.02/105.01 on W19-A2WARM) | 101.8–102.7 |
+| served structured (auto) | **77.64** | 161–184.5 |
+| served conv (A) | **88.75** adaptive | 104.5–121 |
+| raw (spec 0) | **55.02** (18.2 ms/token) | 58.7–59.6 |
+| prefill, per 16k chunk | **6,006 t/s** (2,728 ms, chunk 4 of a 65k prompt; 5,127 t/s whole-prompt avg at 65.5k) | served-log interval 4,800–6,144 t/s (IND-1) |
+| quality, T=66 100-chunk | **0.05581** on trunk default (B-RN only; bar 0.05568). Measured optimal set B-RN + hc8 `down` = **0.05522**, but the flip was **not merged**: served A conv −23 % via draft acceptance (W19-HC8FLIP; trunk keeps hc8 off) | 0.05568 measured under their T=3 decode-path int8-KV condition (not like-for-like; IND-1 §4) |
+
+Superseded below: the pre-overlap 16k/65k prefill table (2,298 / 1,906 t/s) is a 12-14 snapshot; the
+262 k long-context cliff (~646 t/s) is still open and is W20-LONGCTX in `NIGHT-PLAN-2026-12-21.md` §2
+(re-measure on today's trunk first). Items 6–8 and the MTP section are now done/closed (in-line notes
+below); the live deferred-work list is the `NIGHT-PLAN-2026-12-21.md` tables.
+
+## Where the campaign actually stands (measured) — 2026-12-14 snapshot
 
 | shape | t/s | note |
 |---|---:|---|
@@ -30,12 +51,11 @@ becomes a **random gather over a 1.5 GiB buffer** instead of a dense one over 10
 | 2 | **NOT DOING — fp8 KV** | KV stays **fp16** by operator decision. It would have freed 0.80 GiB/card ≈ 280 slabs (pool 3,958 → ~4,238, across the measured knee) for 646 → ~1,900 t/s, but attention numerics at long context are not a trade we are taking. Kept here so the option and its arithmetic are not rediscovered later. | Requires an explicit change of that decision. | — |
 | 2b | **walk 512 at 262 k context — the cheap route to the same slabs** | Walk 512 frees the arena *and* shrinks the per-slice working set, which is the quantity the knee is measured on. At 16 k it cost 11 % wall for +144 pool slabs and was not worth it; at 262 k the pool sits **below** the knee, so the same +144 slabs could be worth far more than 11 %. Never tested at long context. | **Immediate** — one arm, ~15 min, no code change. | 15 min |
 | 3 | the **1.29 GiB of state** at 262 k | Now the largest reducible consumer with KV fixed: 1.38 GB/rank against KV's 1.61 GB. Never decomposed — may be conv window + S + PLE staging in one allocation, in which case part of it is reclaimable. | If 2b does not cross the knee. Decompose before changing. | 1 night |
-| 3 | the **1.29 GiB of state** at 262 k | Second-largest VRAM consumer at long context, never decomposed. May be conv window + S + PLE staging in one allocation. | Item 1 says residency. Decompose before changing. | 1 night |
 | 4 | gather locality: KV layout / prefetch depth / block ordering | If the gather is the cause, residency work is wasted. Our selection is capped at 2,048 tokens/query (§ "context-independent" claim was count-only, not locality). | Item 1 says locality. | 1–2 nights |
 | 5 | **DRESSED — hop ring is worthless** | Measured at walk 1,024: depth 2 = **7,172.039 ms vs 7,173.136 ms (0.015 %)**, inside both p10/p90 bars, costing 41,943,040 B/rank and 15 pool slabs. **No ring.** Walk 1,024 is optimal on both sides (512 → 2,032; 2,048 → 2,128). | — (closed) | — |
-| 6 | **decode measurement** | **Never measured in this campaign.** Single-session is the stated objective and decode is basalt's strongest axis (102–192 raw, ~250–500 with `--spec 8`). | **Promote early.** Nothing about prefill tells us our decode. | 1 night |
-| 7 | TP4 at decode | Landed and bit-identical (`9ff14c5`), parked for decode; 1.65× *slower* at prefill. Divides per-layer latency 4× with a 10 KB collective at batch 1. | Item 6 exists (needs a decode baseline to compare against). | 1 night |
-| 8 | speculation (`--spec 8`-class) composed with TP4 | Basalt picked one lever; the two multiply (campaign thesis 2). Untouched. | Item 6 exists. | 2+ nights |
+| 6 | **DONE (12-21) — decode measurement** | Measured in layer-split: raw 18.2 ms/token = **55.0 t/s** on the 12-21 default (A2 on); B-RN + hc8 `down` takes −0.365…−0.447 ms/token → ~17.8 ms/token (~56.2 projected); served B **105.02 auto / 105.01 adaptive**, A 88.99, structured 77.74 (W19-A2WARM, W19-OPTSET, W18-SERVED5). | — (closed) | — |
+| 7 | **CLOSED (W12-TP4-INVEST) — TP4 at decode** | Landed and bit-identical, then measured at **≈14.5 ms/token (1.4×, not 4×)**; the ring's comm dominates and prefill was 1.65× slower. Shelved. | — (closed; see `REFUTED.md`) | — |
+| 8 | **DONE — speculation + suffix drafter** | MTP module draft (`INFERNO_MTP_K`), suffix n-gram drafter (`INFERNO_SUFFIX_DRAFT`) and adaptive depth shipped (W9-SUFFIX2, W15-STRUCTDRAFT, W17-SERVED4). Structured 77.7 auto still trails basalt's 161–184.5 (T 2.58 vs 7.74) — drafter acceptance is the live item (W20-DRAFTER). | — (speculation closed) | — |
 | 9 | per-rank hot set from a **persisted routing profile** | `INFERNO_HOT_POLICY=demand` and `INFERNO_ROUTE_PROFILE` exist and are **off by default**; nothing persists across runs. Basalt's `--expert-profile-save` does, and their `prefill_chunk` even *depends* on having a profile. | Long-context residency work (items 2–4) failing to close the gap. | 1 night |
 | 10 | **q8 rung panic** (`prepare-failed: an index was past the end`) | Built, kept only as the basalt-parity instrument; it does not run. | Any claim needing int8-parity comparison. | hours |
 | 11 | oracle harness extraction (`model/measure.zig`) | 2,445 lines + **16 of 26 C ABI probe exports** live inside the production type `loaded.Model`; the test rig is inside the thing under test. Nothing was half-moved. | When `loaded.zig` churn hurts again, or before any large refactor of it. | 1 night |
@@ -110,6 +130,9 @@ session takes. TP4 stays landed for the decode-only case and composes with specu
 our prefill, and no prefill tuning may bake a mode into shared state.
 
 ## MTP: the decode lever both engines have in their weights, and only one has built
+
+*(NOTE 2026-12-21: the analysis below is the 12-14 record. MTP and suffix drafting have since landed
+and serve B 105.0 adaptive / structured 77.7; the open gap is drafter acceptance — W20-DRAFTER.)*
 
 **Our checkpoint ships MTP heads**: 3,101 tensors, **2.70 GB = 2.03 %** of the model, one layer
 (`mtp.fc_embedding`, `mtp.fc_hidden`, `mtp.hyper_connection_mixer.*`, `mtp.layers.0.*`). No separate draft model.
