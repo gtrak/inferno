@@ -2412,3 +2412,20 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   itself was lock-blocked (probe-defect assert on cold warm-up, then stale-binary; lock to OPTSET).
 - Code (`INFERNO_WALK_GRAPH` probe, `INFERNO_PDL_ATTR` attr, default OFF) stays on lane/w19-graph2;
   notes + REFUTED.md row merged. Verdict: no 0.38 clearance; revisit only if the launch structure changes.
+
+## 21:30 (12-21) — W19-OPTSET merged (8d79e8b): the path-dependent quality budget re-measured — **B-RN + hc8 `down` = T=66 0.05522, INSIDE the 0.05568 bar**, −0.37…−0.45 ms/token
+
+- hc8 ported to trunk behind `INFERNO_HYPER_HC8` (off|down|up|both, default OFF; `a76ebec`).
+- Path dependence confirmed: **strongly sub-additive** — `B-RN + hc8 both` = 0.05622 (+0.00140 vs
+  control 0.05482), not the additive 0.05742; `B-RN + hc8 down` = **0.05522** (+0.00041; CI
+  [−0.00067, +0.00144]; vs B-RN −0.00058 CI [−0.00163, +0.00041]); hc8 alone: both 0.05643, down 0.05604.
+- **Optimal measured set: B-RN (default ON) + `INFERNO_HYPER_HC8=down`** — the only fast configuration
+  inside the strict bar (0.05522, 0.00046 inside), passes both paired-CI tests, **−519.6 MB/token**
+  (−298 hyper + −221.6 dense); paired warm decode burst **−0.365…−0.447 ms/token (−2.0…−2.4 %)**;
+  verify walls (single run): k=1 −0.638, k=2 −0.504 (B's depths), k=4 +1.134 (structured only; noisy).
+- `both`: decode −0.642…−0.724 ms/token (−3.4…−3.9 %) but 0.05622 (0.00054 outside; CI rejects vs
+  control) and slower verify walls (+0.20/+1.72/+1.76) → do not flip.
+- Gates: default-path rows byte-identical to B-RN; digest dc85c99fe0092e4d ×2; clippy/fmt/test-cpu/host
+  lib 215; gpu-support 157/162 (sole failure pre-existing model.glue).
+- Recommendation: flip `INFERNO_HYPER_HC8` default off→`down` (one-line `switchMode` fallback).
+  **W19-HC8FLIP dispatched** for the flip + gates + served window.
