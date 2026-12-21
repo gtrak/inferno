@@ -3855,9 +3855,11 @@ ew_hyper_up_bf16(const float *__restrict__ lowrank_values,
 // issued 168 launches of the three phases in a fourteen-layer stage (measured:
 // 1.92 ms of rank 0's device time against the one-row step's 1.24 ms, and the
 // same 5.4 ms of the step's read repeated a row at a time). Here a `down` or
-// `up` block streams its weight once per `ew_hyper_rows_tile` rows and carries
-// the tile's accumulators in registers; `norm` is per (stream, row), which is
-// its own grid axis and reads no weight.
+// `up` block streams its weight once per tile of rows and carries the tile's
+// accumulators in registers; the `down` kernel also groups
+// `ew_hyper_down_rows_weight` output rows into one warp so the activation
+// rows are read once for the group instead of once per output row; `norm` is
+// per (stream, row), which is its own grid axis and reads no weight.
 //
 // The arithmetic is the one-token kernels' own - the same `ew_chain_dot_bf16`
 // tile order and tail, the same per-stream `ew_warp_sum` and the same
@@ -3886,6 +3888,24 @@ static constexpr int ew_hyper_rows_tile_max = 2 * ew_hyper_rows_tile + 1;
 // per-lane accumulation order (`lane + 32 * m`, `m` ascending) is unchanged, so
 // every word is still the one-token split's.
 static constexpr int ew_hyper_up_steps = 2;
+
+// Output rows one warp of the grouped `down` rows kernels accumulate together
+// (`ew_hyper_down_bf16_rows3`, `ew_hyper_down_bf16_rows5`). The `lowrank +
+// streams` output rows (324 at the production shape) divide into groups of
+// three - 108 warps, three blocks on each of the 36 SMs - so every warp reads
+// the activation rows once for three weight rows. On the rows form the phase's
+// growth is the activation re-read: 324 warps each read `rows` x 40 KiB of
+// `normed` f32 out of L1/L2 while the 6.64 MB weight read stays flat, and with
+// every row reading activation row 0 the one-weight-row kernel is flat at
+// ~17 us. Grouping the rows cuts the activation reads threefold and the three
+// weight tiles a warp keeps in flight replace the per-warp depth the smaller
+// grid gives up (16 cycling matrices, each kernel its own entry: rows 3
+// 23.48 -> 19.04 us, rows 5 24.84 -> 21.88 us; rows 2 is at the read floor and
+// unchanged). Staging the activation rows once per block in shared memory was
+// slower (24.69 us at three warps a block), streaming weight loads (`__ldcs`)
+// bought nothing, and rolling the inner j loop cost 2.5x (the unrolled loop is
+// where the shared/global load overlap lives).
+static constexpr int ew_hyper_down_rows_weight = 3;
 
 extern "C" __global__ void __launch_bounds__(ew_threads)
 ew_hyper_norm_bf16_rows(const float *__restrict__ hyper_input,
@@ -3991,6 +4011,10 @@ __device__ __forceinline__ void ew_chain_dot_bf16_rows(
     }
 }
 
+// The one-weight-row `down` rows body: `lowrank + streams` warps, one output
+// row each. It serves the row counts that do not take a grouped entry below
+// (2, 4 and beyond 5) with the form the decode rows wall was measured on for
+// those depths.
 template <int kRows>
 __device__ __forceinline__ void ew_hyper_down_rows_body(
     const float *__restrict__ normed,
@@ -4033,6 +4057,188 @@ __device__ __forceinline__ void ew_hyper_down_rows_body(
     }
 }
 
+// The grouped `down` rows body: `ew_hyper_down_rows_weight` output rows a
+// warp over a grid of `ceil((lowrank + streams) / 3)` warps (108 at the
+// production shape, three blocks on each of the 36 SMs). All three weight
+// rows stage their own tile and keep it in flight together, the activation
+// rows are read once for the group, and the accumulation order is
+// `ew_chain_dot_bf16`'s own (`lane + 32 * j` ascending, then `ew_warp_sum`,
+// then the stream divide and activation) so every word is the one-token
+// split's.
+//
+// The epilogue writes the warp sums to shared memory and runs one rolled
+// store loop on lane 0: `kRows` x `ew_hyper_down_rows_weight` inlined
+// activation/sigmoid copies made each branch ~55-80 KB of SASS, and the engine
+// thrashes instruction caches between layers. This body is compiled as one
+// single-tile entry per depth (`ew_hyper_down_bf16_rows3`,
+// `ew_hyper_down_bf16_rows5`) rather than as branches of one dispatcher: a
+// multi-branch entry carries every instantiation in one 154 KB function and
+// measured 2.8 us a launch slower at three rows than the same body as its own
+// entry, which is what turned the warm-bench win into an engine regression
+// (`mtp_verify` k=2 +0.163 ms, k=4 +0.474 ms against the trunk dispatcher).
+template <int kRows>
+__device__ __forceinline__ void ew_hyper_down_rows_grouped(
+    const float *__restrict__ normed,
+    const __nv_bfloat16 *__restrict__ mix_down,
+    const __nv_bfloat16 *__restrict__ inject_weight,
+    float *__restrict__ lowrank_values,
+    float *__restrict__ injection, int hyper, int lowrank, int streams,
+    int rows, float *shared) {
+    assert(normed != nullptr);
+    assert(mix_down != nullptr);
+    assert(hyper > 0);
+    assert(lowrank > 0);
+    assert(streams > 0);
+    assert(rows > 0);
+
+    const int lane = static_cast<int>(threadIdx.x) % ew_warp;
+    const float divisor = static_cast<float>(streams);
+    // The injection rows are in the grid only when the block has an injection
+    // weight (the final mixer has none and asks for no rows).
+    const int total = inject_weight != nullptr ? lowrank + streams : lowrank;
+    const int groups =
+        (total + ew_hyper_down_rows_weight - 1) / ew_hyper_down_rows_weight;
+    const int group = static_cast<int>(blockIdx.x);
+    assert(group < groups);
+    const __nv_bfloat16 *weight_row[ew_hyper_down_rows_weight];
+#pragma unroll
+    for (int i = 0; i < ew_hyper_down_rows_weight; ++i) {
+        const int which = group + i * groups;
+        if (which >= total) {
+            // A tail group's inactive slot: read a valid row, store nothing.
+            weight_row[i] = mix_down;
+        } else if (which < lowrank) {
+            weight_row[i] = mix_down + static_cast<long>(which) * hyper;
+        } else {
+            assert(inject_weight != nullptr);
+            weight_row[i] =
+                inject_weight + static_cast<long>(which - lowrank) * hyper;
+        }
+    }
+    for (int base = 0; base < rows; base += kRows) {
+        float sums[ew_hyper_down_rows_weight][kRows];
+#pragma unroll
+        for (int i = 0; i < ew_hyper_down_rows_weight; ++i) {
+#pragma unroll
+            for (int t = 0; t < kRows; ++t) {
+                sums[i][t] = 0.0f;
+            }
+        }
+        int at = 0;
+        uint4 raw[ew_hyper_down_rows_weight][ew_chain_vectors];
+        uint4 ahead[ew_hyper_down_rows_weight][ew_chain_vectors];
+        if (at + ew_chain_tile <= hyper) {
+#pragma unroll
+            for (int i = 0; i < ew_hyper_down_rows_weight; ++i) {
+                ew_chain_load(weight_row[i], at, lane, raw[i]);
+            }
+        }
+        while (at + ew_chain_tile <= hyper) {
+            const int next = at + ew_chain_tile;
+            const bool more = next + ew_chain_tile <= hyper;
+            if (more) {
+#pragma unroll
+                for (int i = 0; i < ew_hyper_down_rows_weight; ++i) {
+                    ew_chain_load(weight_row[i], next, lane, ahead[i]);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < ew_hyper_down_rows_weight; ++i) {
+                ew_chain_stage(raw[i], lane,
+                               shared + i * ew_chain_tile_floats);
+            }
+            __syncwarp();
+            for (int j = 0; j < ew_chain_tile / ew_warp; ++j) {
+                const int offset = lane + ew_warp * j;
+                float weight[ew_hyper_down_rows_weight];
+#pragma unroll
+                for (int i = 0; i < ew_hyper_down_rows_weight; ++i) {
+                    weight[i] = shared[i * ew_chain_tile_floats + offset];
+                }
+                float value[kRows];
+#pragma unroll
+                for (int t = 0; t < kRows; ++t) {
+                    const int seq = base + t;
+                    const int clamped = (seq < rows) ? seq : (rows - 1);
+                    value[t] = normed[static_cast<long>(clamped) * hyper +
+                                      at + offset];
+                }
+#pragma unroll
+                for (int t = 0; t < kRows; ++t) {
+#pragma unroll
+                    for (int i = 0; i < ew_hyper_down_rows_weight; ++i) {
+                        sums[i][t] += value[t] * weight[i];
+                    }
+                }
+            }
+            __syncwarp();
+            if (more) {
+#pragma unroll
+                for (int i = 0; i < ew_hyper_down_rows_weight; ++i) {
+#pragma unroll
+                    for (int v = 0; v < ew_chain_vectors; ++v) {
+                        raw[i][v] = ahead[i][v];
+                    }
+                }
+            }
+            at = next;
+        }
+        for (int index = at + lane; index < hyper; index += ew_warp) {
+#pragma unroll
+            for (int i = 0; i < ew_hyper_down_rows_weight; ++i) {
+                const float weight = __bfloat162float(weight_row[i][index]);
+#pragma unroll
+                for (int t = 0; t < kRows; ++t) {
+                    const int seq = base + t;
+                    const int clamped = (seq < rows) ? seq : (rows - 1);
+                    sums[i][t] +=
+                        normed[static_cast<long>(clamped) * hyper + index] *
+                        weight;
+                }
+            }
+        }
+        // Lane 0 holds each `ew_warp_sum`; park the totals in the tile buffer
+        // (the tile loop is done with it) and evaluate the activations once in
+        // a rolled store loop.
+#pragma unroll
+        for (int i = 0; i < ew_hyper_down_rows_weight; ++i) {
+#pragma unroll
+            for (int t = 0; t < kRows; ++t) {
+                const float total_sum = ew_warp_sum(sums[i][t]);
+                if (lane == 0) {
+                    shared[i * kRows + t] = total_sum;
+                }
+            }
+        }
+        __syncwarp();
+        if (lane == 0) {
+#pragma unroll 1
+            for (int m = 0; m < ew_hyper_down_rows_weight * kRows; ++m) {
+                const int i = m / kRows;
+                const int t = m % kRows;
+                const int which = group + i * groups;
+                if (which >= total) {
+                    continue;
+                }
+                const int seq = base + t;
+                if (seq >= rows) {
+                    continue;
+                }
+                const float total_sum = shared[m];
+                if (which < lowrank) {
+                    lowrank_values[static_cast<long>(seq) * lowrank + which] =
+                        ew_activate(total_sum / divisor, activation_silu);
+                } else {
+                    injection[static_cast<long>(seq) * streams +
+                              (which - lowrank)] =
+                        2.0f * ew_sigmoid(total_sum / divisor);
+                }
+            }
+        }
+        __syncwarp();
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(ew_warp)
 ew_hyper_down_bf16_rows(const float *__restrict__ normed,
                         const __nv_bfloat16 *__restrict__ mix_down,
@@ -4062,6 +4268,35 @@ ew_hyper_down_bf16_rows(const float *__restrict__ normed,
             normed, mix_down, inject_weight, lowrank_values, injection, hyper,
             lowrank, streams, rows, shared);
     }
+}
+
+// The exact three-row grouped kernel: the depth of a k = 2 verify, the bulk
+// of an adaptive serve round.
+extern "C" __global__ void __launch_bounds__(ew_warp)
+ew_hyper_down_bf16_rows3(const float *__restrict__ normed,
+                         const __nv_bfloat16 *__restrict__ mix_down,
+                         const __nv_bfloat16 *__restrict__ inject_weight,
+                         float *__restrict__ lowrank_values,
+                         float *__restrict__ injection, int hyper, int lowrank,
+                         int streams, int rows) {
+    extern __shared__ float shared[];
+    ew_hyper_down_rows_grouped<3>(normed, mix_down, inject_weight,
+                                  lowrank_values, injection, hyper, lowrank,
+                                  streams, rows, shared);
+}
+
+// The exact five-row grouped kernel: the depth of a k = 4 verify.
+extern "C" __global__ void __launch_bounds__(ew_warp)
+ew_hyper_down_bf16_rows5(const float *__restrict__ normed,
+                         const __nv_bfloat16 *__restrict__ mix_down,
+                         const __nv_bfloat16 *__restrict__ inject_weight,
+                         float *__restrict__ lowrank_values,
+                         float *__restrict__ injection, int hyper, int lowrank,
+                         int streams, int rows) {
+    extern __shared__ float shared[];
+    ew_hyper_down_rows_grouped<5>(normed, mix_down, inject_weight,
+                                  lowrank_values, injection, hyper, lowrank,
+                                  streams, rows, shared);
 }
 
 template <int Streams, int kRows>

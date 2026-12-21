@@ -66,6 +66,8 @@ const name_hyper_down_bf16 = "ew_hyper_down_bf16";
 const name_hyper_up_bf16 = "ew_hyper_up_bf16";
 const name_hyper_norm_bf16_rows = "ew_hyper_norm_bf16_rows";
 const name_hyper_down_bf16_rows = "ew_hyper_down_bf16_rows";
+const name_hyper_down_bf16_rows3 = "ew_hyper_down_bf16_rows3";
+const name_hyper_down_bf16_rows5 = "ew_hyper_down_bf16_rows5";
 const name_hyper_up_bf16_rows = "ew_hyper_up_bf16_rows";
 const name_hyper_up_bf16_rows_streams4 = "ew_hyper_up_bf16_rows_streams4";
 const name_silu_mul = "ew_silu_mul";
@@ -396,6 +398,12 @@ pub const Kernels = struct {
     /// one launch each, the weight stream shared across a tile of rows.
     hyper_norm_bf16_rows: kernel.Function,
     hyper_down_bf16_rows: kernel.Function,
+    /// The grouped `down` rows entries, one per depth
+    /// (`hyper_down_rows_per_warp` output rows a warp, the activation rows
+    /// read once for the group): the k = 2 verify's three rows and the k = 4
+    /// verify's five.
+    hyper_down_bf16_rows3: kernel.Function,
+    hyper_down_bf16_rows5: kernel.Function,
     hyper_up_bf16_rows: kernel.Function,
     /// The same `up` rows launch bound to the four-stream shape, which is the
     /// checkpoint's `hc_count` (`hyper_up_streams`).
@@ -442,6 +450,8 @@ pub const Kernels = struct {
             .hyper_up_bf16 = entry.hyper_up_bf16,
             .hyper_norm_bf16_rows = entry.hyper_norm_bf16_rows,
             .hyper_down_bf16_rows = entry.hyper_down_bf16_rows,
+            .hyper_down_bf16_rows3 = entry.hyper_down_bf16_rows3,
+            .hyper_down_bf16_rows5 = entry.hyper_down_bf16_rows5,
             .hyper_up_bf16_rows = entry.hyper_up_bf16_rows,
             .hyper_up_bf16_rows_streams4 = entry.hyper_up_bf16_rows_streams4,
             .silu_mul = entry.silu_mul,
@@ -512,6 +522,8 @@ const EntryPoints = struct {
     hyper_up_bf16: kernel.Function,
     hyper_norm_bf16_rows: kernel.Function,
     hyper_down_bf16_rows: kernel.Function,
+    hyper_down_bf16_rows3: kernel.Function,
+    hyper_down_bf16_rows5: kernel.Function,
     hyper_up_bf16_rows: kernel.Function,
     hyper_up_bf16_rows_streams4: kernel.Function,
     silu_mul: kernel.Function,
@@ -558,6 +570,12 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         .hyper_up_bf16 = try module.function(name_hyper_up_bf16),
         .hyper_norm_bf16_rows = try module.function(name_hyper_norm_bf16_rows),
         .hyper_down_bf16_rows = try module.function(name_hyper_down_bf16_rows),
+        .hyper_down_bf16_rows3 = try module.function(
+            name_hyper_down_bf16_rows3,
+        ),
+        .hyper_down_bf16_rows5 = try module.function(
+            name_hyper_down_bf16_rows5,
+        ),
         .hyper_up_bf16_rows = try module.function(name_hyper_up_bf16_rows),
         .hyper_up_bf16_rows_streams4 = try module.function(
             name_hyper_up_bf16_rows_streams4,
@@ -593,6 +611,17 @@ fn cubinImage() ?[]const u8 {
 /// weights per lane it stages to keep four 16-byte loads per lane in flight.
 const hyper_chain_tile_floats: u32 = 1024;
 
+/// Output rows one warp of the grouped `down` rows kernels accumulates
+/// together: `ew_hyper_down_rows_weight` in `elementwise.cu`. At the
+/// production shape the `lowrank + streams` output rows divide into 108
+/// three-row groups, three blocks on each of the 36 SMs; each warp reads the
+/// activation rows once for the group and stages one weight tile per row in
+/// shared. The grouped body is compiled as one single-tile entry per depth
+/// (`ew_hyper_down_bf16_rows3`, `ew_hyper_down_bf16_rows5`) because a
+/// multi-branch entry carrying every depth measured 2.8 us a launch slower at
+/// three rows than the same body as its own entry.
+const hyper_down_rows_per_warp: u32 = 3;
+
 /// Bytes of dynamic shared memory one `ew_hyper_down_bf16` block needs: the
 /// block is one warp, so it stages one tile — a 10240-wide row is all tiles.
 fn hyperDownSharedBytes() u32 {
@@ -600,6 +629,18 @@ fn hyperDownSharedBytes() u32 {
     assert(@sizeOf(f32) == 4);
 
     const bytes = hyper_chain_tile_floats * @sizeOf(f32);
+    assert(bytes <= dynamic_shared_bytes_max);
+    return bytes;
+}
+
+/// Bytes of dynamic shared memory one grouped `down` rows block
+/// (`ew_hyper_down_bf16_rows3`, `ew_hyper_down_bf16_rows5`) needs: its single
+/// warp carries `hyper_down_rows_per_warp` output rows, so it stages that
+/// many weight tiles at once.
+fn hyperDownRowsSharedBytes() u32 {
+    assert(hyper_down_rows_per_warp == 3);
+
+    const bytes = hyper_down_rows_per_warp * hyperDownSharedBytes();
     assert(bytes <= dynamic_shared_bytes_max);
     return bytes;
 }
@@ -2112,6 +2153,12 @@ pub fn launchHyperMixDecode(
 /// register tile (down, up) only says which row of the batch a product belongs
 /// to.
 ///
+/// The `down` phase groups `hyper_down_rows_per_warp` output rows a warp for
+/// the heights that carry it as their own single-tile entry: the three-row
+/// k = 2 verify (`ew_hyper_down_bf16_rows3`) and the five-row k = 4 verify
+/// (`ew_hyper_down_bf16_rows5`). Other row counts keep the one-weight-row
+/// `ew_hyper_down_bf16_rows`.
+///
 /// One row keeps the one-token launch, which is the form the decode step's
 /// wall was measured on.
 pub fn launchHyperMixDecodeRows(
@@ -2135,10 +2182,19 @@ pub fn launchHyperMixDecodeRows(
     const rows: i32 = @intCast(shape.tokens);
     const inject_rows: u32 = if (tensors.inject_weight != 0) shape.streams else 0;
     const down_blocks = shape.lowrank + inject_rows;
+    // One warp per `hyper_down_rows_per_warp` output rows of `down`, the
+    // groups spread over the grid: the rows kernel reads the activation rows
+    // once for the group.
+    const down_groups = std.math.divCeil(
+        u32,
+        down_blocks,
+        hyper_down_rows_per_warp,
+    ) catch unreachable;
     const up_blocks = std.math.divCeil(u32, shape.hidden, hyper_up_warps) catch
         unreachable;
     assert(hyper > 0);
     assert(down_blocks > 0);
+    assert(down_groups > 0);
     assert(up_blocks > 0);
 
     {
@@ -2189,13 +2245,31 @@ pub fn launchHyperMixDecodeRows(
             @ptrCast(&tokens),
         };
         assert(parameters.len == 9);
-        try kernels.hyper_down_bf16_rows.launch(
-            .{ down_blocks, 1, 1 },
-            .{ hyper_warp, 1, 1 },
-            hyperDownSharedBytes(),
-            stream,
-            parameters[0..],
-        );
+        if (shape.tokens == 3) {
+            try kernels.hyper_down_bf16_rows3.launch(
+                .{ down_groups, 1, 1 },
+                .{ hyper_warp, 1, 1 },
+                hyperDownRowsSharedBytes(),
+                stream,
+                parameters[0..],
+            );
+        } else if (shape.tokens == 5) {
+            try kernels.hyper_down_bf16_rows5.launch(
+                .{ down_groups, 1, 1 },
+                .{ hyper_warp, 1, 1 },
+                hyperDownRowsSharedBytes(),
+                stream,
+                parameters[0..],
+            );
+        } else {
+            try kernels.hyper_down_bf16_rows.launch(
+                .{ down_blocks, 1, 1 },
+                .{ hyper_warp, 1, 1 },
+                hyperDownSharedBytes(),
+                stream,
+                parameters[0..],
+            );
+        }
     }
     {
         var lowrank_values = scratch.lowrank;
@@ -5390,9 +5464,11 @@ test "the row-batched hyper mix is bit-identical to the one-token split, row for
     defer harness.deinit();
     const allocator = std.testing.allocator;
 
-    // The verify's own row counts: 2 (k = 1), 3 (the tile plus one) and 5
-    // (k = 4, past the four-row tile), at the production shape.
-    for ([_]u32{ 2, 3, 5 }) |rows| {
+    // The verify's own row counts: 1 (the decode step's fallback), 2 (k = 1),
+    // 3 (the exact three-row tile), 5 (k = 4, the five-row tile) and 9
+    // (`INFERNO_MTP_K` = 8, two passes of the four-row loop), at the production
+    // shape.
+    for ([_]u32{ 1, 2, 3, 5, 9 }) |rows| {
         const shape = HyperShape{
             .tokens = rows,
             .hidden = 2560,
@@ -5595,6 +5671,9 @@ test "the row-batched hyper mix is bit-identical to the one-token split, row for
             "  hyper mix rows={d}: bit-identical to {d} one-token splits\n",
             .{ rows, rows },
         );
+        // Both arenas are bump allocators and every row count allocates its
+        // own tensors, so each case rewinds before the next one.
+        try harness.reset();
     }
 }
 
