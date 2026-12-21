@@ -1,0 +1,31 @@
+# logs/harness-retry.log: 15 decode lines, 9 counter lines
+
+== served decodes (medians of 6 samples) ==
+arm                    prompt          TTFT    TPOT    tok/s   load
+off                    A              520.6    18.6    53.69   1.48
+off                    B              533.3    18.7    53.58   1.56
+off                    structured     433.1    19.7    50.78   1.40
+mtp k=2                A              553.4    12.3    81.08   1.57
+mtp k=2                B              567.3     9.8   101.73   1.48
+mtp k=2                structured     664.2    14.6    68.58   1.87
+mtp k=2 adaptive       A              553.9    11.4    87.48   1.45
+mtp k=2 adaptive       B              570.6     9.7   103.57   1.38
+mtp k=2 adaptive       structured     662.0    14.7    68.00   1.40
+auto                   A              554.8    11.4    87.65   1.59
+auto                   B              569.0     9.7   103.43   1.65
+auto                   structured     664.4    13.0    76.67   1.83
+off (bracket)          A              521.4    18.6    53.73   1.16
+off (bracket)          B              534.8    18.6    53.70   1.21
+off (bracket)          structured     434.5    19.6    51.04   1.35
+
+== timed counters ==
+arm                    prompt        round  draft  verify  T_str  accept depth/rnds
+mtp k=2                A             28.37   2.91   25.27  2.300   0.700 k2=60 | 60 (10.00/req) | p1=48/60=0.800 p2=36/48=0.750
+mtp k=2                B             28.26   2.89   25.38  2.875   0.938 k2=48 | 48 (8.00/req) | p1=48/48=1.000 p2=42/48=0.875
+mtp k=2                structured    32.29   3.16   28.88  2.214   0.607 k2=84 | 84 (14.00/req) | p1=66/84=0.786 p2=36/66=0.545
+mtp k=2 adaptive       A             26.29   2.34   23.84  2.300   0.867 k1=30 k2=30 | 60 (10.00/req) | p1=48/60=0.800 p2=30/30=1.000
+mtp k=2 adaptive       B             27.76   2.75   24.89  2.875   1.000 k1=6 k2=42 | 48 (8.00/req) | p1=48/48=1.000 p2=42/42=1.000
+mtp k=2 adaptive       structured    30.39   2.74   27.46  2.067   0.680 k1=30 k2=60 | 90 (15.00/req) | p1=72/90=0.800 p2=30/42=0.714
+auto                   A             26.24   2.33   23.74  2.300   0.867 k1=30 k2=30 | 60 (10.00/req) | p1=48/60=0.800 p2=30/30=1.000
+auto                   B             27.80   2.75   24.91  2.875   1.000 k1=6 k2=42 | 48 (8.00/req) | p1=48/48=1.000 p2=42/42=1.000
+auto                   structured    33.69   1.80   31.70  2.583   0.655 k1=18 k2=30 k4=24 | 72 (12.00/req) | p1=54/72=0.750 p2=30/36=0.833 p3=18/18=1.000 p4=12/18=0.667
