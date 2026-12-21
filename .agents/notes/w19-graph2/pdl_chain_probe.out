@@ -1,0 +1,78 @@
+gpu-lock: acquired whole box (2026-12-21T17:31:43+00:00, busiest card 2 MiB)
+device: NVIDIA GeForce RTX 5060 Ti sm_120
+
+== population mixed (real 1083-launch parent): 1083 launches, profile sum 16.435 ms ==
+arm                     median ms     p10 ms     p90 ms host issue us      nodes
+eager                     25.7954    25.7926    25.7980       1961.6          0
+graph                     25.6533    25.6506    25.6542          7.5       1083
+eager+pdl                 26.1707    26.1334    26.2149       1862.6          0
+graph+pdl                 26.0279    25.9924    26.0873          7.9       1083
+eager+attr(plainK)        25.5904    25.5880    25.5962       1885.4          0
+graph+attr(plainK)        25.5246    25.5235    25.5287          7.3       1083
+  graph - eager                 -0.1420 ms  ( -131.3 ns/transition over 1082)
+  eager+pdl - eager              0.3753 ms  (  346.9 ns/transition over 1082)
+  graph+pdl - graph              0.3746 ms  (  346.2 ns/transition over 1082)
+  graph+pdl - eager              0.2326 ms  (  215.0 ns/transition over 1082)
+  eager+attr(plainK) - eager    -0.2049 ms  ( -189.4 ns/transition over 1082)
+  graph+attr(plainK) - graph    -0.1288 ms  ( -119.0 ns/transition over 1082)
+
+== population mixed shuffled: 1083 launches, profile sum 16.435 ms ==
+arm                     median ms     p10 ms     p90 ms host issue us      nodes
+eager                     25.7948    25.7930    25.7971       1962.2          0
+graph                     25.6532    25.6516    25.6564          7.8       1083
+eager+pdl                 26.1684    26.1163    26.2005       1878.5          0
+graph+pdl                 26.0273    25.9786    26.0762          8.0       1083
+eager+attr(plainK)        25.5889    25.5878    25.5929       1879.0          0
+graph+attr(plainK)        25.5239    25.5226    25.5258          7.7       1083
+  graph - eager                 -0.1416 ms  ( -130.9 ns/transition over 1082)
+  eager+pdl - eager              0.3735 ms  (  345.2 ns/transition over 1082)
+  graph+pdl - graph              0.3740 ms  (  345.7 ns/transition over 1082)
+  graph+pdl - eager              0.2324 ms  (  214.8 ns/transition over 1082)
+  eager+attr(plainK) - eager    -0.2060 ms  ( -190.3 ns/transition over 1082)
+  graph+attr(plainK) - graph    -0.1293 ms  ( -119.5 ns/transition over 1082)
+
+== population uniform 1us grid4x256: 1024 launches, profile sum 1.024 ms ==
+arm                     median ms     p10 ms     p90 ms host issue us      nodes
+eager                      1.8052     1.8041     1.8060       1654.8          0
+graph                      1.6742     1.6740     1.6755          2.7       1024
+eager+pdl                  1.6049     1.6024     1.6127       1592.4          0
+graph+pdl                  1.4591     1.4580     1.4602          2.6       1024
+eager+attr(plainK)         1.6106     1.6075     2.0677       1600.4          0
+graph+attr(plainK)         1.5432     1.5429     1.5459          2.7       1024
+  graph - eager                 -0.1310 ms  ( -128.0 ns/transition over 1023)
+  eager+pdl - eager             -0.2004 ms  ( -195.8 ns/transition over 1023)
+  graph+pdl - graph             -0.2151 ms  ( -210.3 ns/transition over 1023)
+  graph+pdl - eager             -0.3461 ms  ( -338.3 ns/transition over 1023)
+  eager+attr(plainK) - eager    -0.1946 ms  ( -190.2 ns/transition over 1023)
+  graph+attr(plainK) - graph    -0.1311 ms  ( -128.1 ns/transition over 1023)
+
+== population uniform 5.7us grid320x256: 1024 launches, profile sum 5.837 ms ==
+arm                     median ms     p10 ms     p90 ms host issue us      nodes
+eager                     12.8180    12.8161    12.8192       1886.6          0
+graph                     12.6813    12.6785    12.6829          6.8       1024
+eager+pdl                 12.7918    12.7648    12.8247       1809.3          0
+graph+pdl                 12.6206    12.6052    12.6543          6.4       1024
+eager+attr(plainK)        12.6236    12.6228    12.6278       1809.3          0
+graph+attr(plainK)        12.5592    12.5564    12.5631          5.8       1024
+  graph - eager                 -0.1367 ms  ( -133.6 ns/transition over 1023)
+  eager+pdl - eager             -0.0262 ms  (  -25.6 ns/transition over 1023)
+  graph+pdl - graph             -0.0607 ms  (  -59.3 ns/transition over 1023)
+  graph+pdl - eager             -0.1974 ms  ( -192.9 ns/transition over 1023)
+  eager+attr(plainK) - eager    -0.1944 ms  ( -190.0 ns/transition over 1023)
+  graph+attr(plainK) - graph    -0.1220 ms  ( -119.3 ns/transition over 1023)
+
+== population uniform 0.5us grid1x32: 1024 launches, profile sum 0.512 ms ==
+arm                     median ms     p10 ms     p90 ms host issue us      nodes
+eager                      1.6626     1.6511     1.6985       1660.7          0
+graph                      1.1458     1.1454     1.1467          3.0       1024
+eager+pdl                  1.6053     1.5930     1.6146       1602.8          0
+graph+pdl                  0.9204     0.9203     0.9226          3.0       1024
+eager+attr(plainK)         1.6044     1.5958     1.6290       1602.0          0
+graph+attr(plainK)         1.0189     1.0185     1.0209          3.0       1024
+  graph - eager                 -0.5168 ms  ( -505.2 ns/transition over 1023)
+  eager+pdl - eager             -0.0572 ms  (  -55.9 ns/transition over 1023)
+  graph+pdl - graph             -0.2253 ms  ( -220.2 ns/transition over 1023)
+  graph+pdl - eager             -0.7421 ms  ( -725.4 ns/transition over 1023)
+  eager+attr(plainK) - eager    -0.0581 ms  (  -56.8 ns/transition over 1023)
+  graph+attr(plainK) - graph    -0.1268 ms  ( -124.0 ns/transition over 1023)
+gpu-lock: released (status 0)

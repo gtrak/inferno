@@ -1,0 +1,69 @@
+gpu-lock: acquired whole box (2026-12-21T18:19:22+00:00, busiest card 2 MiB)
+=== session open (tree 3a10f4a, dirty=6) load=4.04 4.11 4.10 2026-12-21T18:19:22Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        6056        2654           0       56183       58141
+MemTotal:       65739564 kB
+MemFree:         2718132 kB
+Buffers:            4660 kB
+Cached:         56612748 kB
+0, 2 MiB, 0 %
+1, 2 MiB, 0 %
+2, 2 MiB, 0 %
+3, 2 MiB, 0 %
+24bbf6ea65bdb6188cb0c379a02904707d66668be1ec53b39ccf04ec778f6296  /home/gary/dev/inferno/.agents/worktrees/slot-18/target/release/perfbench
+=== warm-up: C (A2 eager) load=4.04 4.11 4.10 2026-12-21T18:19:22Z
+warmup exit=0
+decode: median 1164.088 ms, p10 1163.800 ms, p90 1166.849 ms over 6 samples
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.1 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+=== C1 load=3.80 4.02 4.06 2026-12-21T18:21:24Z
+C1 exit=0
+decode: median 1166.202 ms, p10 1165.209 ms, p90 1168.816 ms over 6 samples
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.1 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+=== G1 load=3.90 4.02 4.06 2026-12-21T18:23:26Z
+/tmp/w19-graph2/session.sh: line 24: 492374 Aborted                    (core dumped) timeout 600 env $COMMON "$@" "$BIN" $ARGS > "$log" 2>&1
+G1 exit=134
+walk graph rank=0: captured 317 nodes (capture 2144 us, instantiate 1844 us)
+walk graph rank=1: captured 270 nodes (capture 924 us, instantiate 1180 us)
+walk graph rank=2: captured 230 nodes (capture 742 us, instantiate 1072 us)
+walk graph rank=3: captured 270 nodes (capture 768 us, instantiate 1036 us)
+=== AP1 load=3.71 3.98 4.05 2026-12-21T18:25:11Z
+AP1 exit=0
+decode: median 1153.684 ms, p10 1151.684 ms, p90 1156.330 ms over 6 samples
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 17.9 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+=== GP1 load=3.76 4.00 4.05 2026-12-21T18:27:15Z
+/tmp/w19-graph2/session.sh: line 24: 495980 Aborted                    (core dumped) timeout 600 env $COMMON "$@" "$BIN" $ARGS > "$log" 2>&1
+GP1 exit=134
+walk graph rank=0: captured 317 nodes (capture 1463 us, instantiate 1681 us)
+walk graph rank=1: captured 270 nodes (capture 727 us, instantiate 1016 us)
+walk graph rank=2: captured 230 nodes (capture 767 us, instantiate 1040 us)
+walk graph rank=3: captured 270 nodes (capture 954 us, instantiate 1065 us)
+=== GP2 load=4.48 4.29 4.16 2026-12-21T18:29:04Z
+/tmp/w19-graph2/session.sh: line 24: 497674 Aborted                    (core dumped) timeout 600 env $COMMON "$@" "$BIN" $ARGS > "$log" 2>&1
+GP2 exit=134
+walk graph rank=0: captured 317 nodes (capture 1407 us, instantiate 1717 us)
+walk graph rank=1: captured 270 nodes (capture 898 us, instantiate 990 us)
+walk graph rank=2: captured 230 nodes (capture 769 us, instantiate 1039 us)
+walk graph rank=3: captured 270 nodes (capture 948 us, instantiate 1318 us)
+=== AP2 load=4.20 4.29 4.18 2026-12-21T18:30:56Z
+AP2 exit=0
+decode: median 1153.608 ms, p10 1153.154 ms, p90 1153.813 ms over 6 samples
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 17.9 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+=== G2 load=3.27 3.94 4.07 2026-12-21T18:32:56Z
+/tmp/w19-graph2/session.sh: line 24: 501177 Aborted                    (core dumped) timeout 600 env $COMMON "$@" "$BIN" $ARGS > "$log" 2>&1
+G2 exit=134
+walk graph rank=0: captured 317 nodes (capture 1111 us, instantiate 1404 us)
+walk graph rank=1: captured 270 nodes (capture 905 us, instantiate 1135 us)
+walk graph rank=2: captured 230 nodes (capture 734 us, instantiate 1056 us)
+walk graph rank=3: captured 270 nodes (capture 801 us, instantiate 1082 us)
+=== C2 load=3.14 3.70 3.96 2026-12-21T18:34:43Z
+C2 exit=0
+decode: median 1165.792 ms, p10 1165.338 ms, p90 1165.974 ms over 6 samples
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.1 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+=== session close load=3.22 3.59 3.89 2026-12-21T18:36:43Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        5669       11087           0       48137       58529
+0, 2 MiB, 0 %
+1, 2 MiB, 0 %
+2, 2 MiB, 0 %
+3, 2 MiB, 0 %
+gpu-lock: released (status 0)

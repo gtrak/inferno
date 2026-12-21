@@ -1,0 +1,110 @@
+=== W19-GRAPH2 extract: in-situ session 1 (2026-12-21T18:19:22Z-18:36:43Z), binary sha256 24bbf6ea65bdb6188cb0c379a02904707d66668be1ec53b39ccf04ec778f6296
+--- warmup
+    copy sites total 5 copies, 5 barriers, host blocked 2966 us (16 us in the copies, 2950 us waiting) for 1 tokens
+    copy sites total 6 copies, 6 barriers, host blocked 3868 us (18 us in the copies, 3850 us waiting) for 1 tokens
+    copy sites total 5 copies, 5 barriers, host blocked 3557 us (15 us in the copies, 3541 us waiting) for 1 tokens
+decode: median 1164.088 ms, p10 1163.800 ms, p90 1166.849 ms over 6 samples
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.1 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+--- C1
+    copy sites total 5 copies, 5 barriers, host blocked 3399 us (13 us in the copies, 3386 us waiting) for 1 tokens
+    copy sites total 5 copies, 5 barriers, host blocked 3642 us (12 us in the copies, 3630 us waiting) for 1 tokens
+    copy sites total 5 copies, 5 barriers, host blocked 3010 us (12 us in the copies, 2997 us waiting) for 1 tokens
+decode: median 1166.202 ms, p10 1165.209 ms, p90 1168.816 ms over 6 samples
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.1 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+--- C2
+    copy sites total 6 copies, 6 barriers, host blocked 3938 us (15 us in the copies, 3923 us waiting) for 1 tokens
+    copy sites total 5 copies, 5 barriers, host blocked 3422 us (12 us in the copies, 3409 us waiting) for 1 tokens
+    copy sites total 5 copies, 5 barriers, host blocked 3417 us (13 us in the copies, 3404 us waiting) for 1 tokens
+decode: median 1165.792 ms, p10 1165.338 ms, p90 1165.974 ms over 6 samples
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.1 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+--- AP1
+    copy sites total 5 copies, 5 barriers, host blocked 3379 us (15 us in the copies, 3364 us waiting) for 1 tokens
+    copy sites total 5 copies, 5 barriers, host blocked 2900 us (11 us in the copies, 2889 us waiting) for 1 tokens
+    copy sites total 5 copies, 5 barriers, host blocked 3429 us (12 us in the copies, 3416 us waiting) for 1 tokens
+decode: median 1153.684 ms, p10 1151.684 ms, p90 1156.330 ms over 6 samples
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 17.9 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+--- AP2
+    copy sites total 5 copies, 5 barriers, host blocked 3576 us (12 us in the copies, 3563 us waiting) for 1 tokens
+    copy sites total 5 copies, 5 barriers, host blocked 3272 us (14 us in the copies, 3258 us waiting) for 1 tokens
+decode ids (65): 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198
+decode: median 1153.608 ms, p10 1153.154 ms, p90 1153.813 ms over 6 samples
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 17.9 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+--- ids chain (C1 intact)
+decode ids (65): 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198
+--- G1 capture and abort
+walk graph rank=0: captured 317 nodes (capture 2144 us, instantiate 1844 us)
+walk graph rank=1: captured 270 nodes (capture 924 us, instantiate 1180 us)
+walk graph rank=2: captured 230 nodes (capture 742 us, instantiate 1072 us)
+walk graph rank=3: captured 270 nodes (capture 768 us, instantiate 1036 us)
+thread 493933 panic: reached unreachable code
+--- G1 panic context (last 20 non-copy lines)
+tier rank=2: hit=10.0 % (10 of 100 selections) pcie=4 slabs moved, 0.01 GB this forward; resident 480 hot + 4832 pool of 5120 tier slabs, miss rate 0.1 % of the pool
+tier rank=3: hit=7.5 % (9 of 120 selections) pcie=4 slabs moved, 0.01 GB this forward; resident 480 hot + 4753 pool of 6144 tier slabs, miss rate 0.1 % of the pool
+tier rank=0: hit=6.4 % (9 of 140 selections) pcie=8 slabs moved, 0.02 GB this forward; resident 480 hot + 4589 pool of 7168 tier slabs, miss rate 0.2 % of the pool
+walk graph rank=0: captured 317 nodes (capture 2144 us, instantiate 1844 us)
+walk graph rank=1: captured 270 nodes (capture 924 us, instantiate 1180 us)
+walk graph rank=2: captured 230 nodes (capture 742 us, instantiate 1072 us)
+walk graph rank=3: captured 270 nodes (capture 768 us, instantiate 1036 us)
+tier rank=1: hit=7.5 % (9 of 120 selections) pcie=2 slabs moved, 0.01 GB this forward; resident 480 hot + 4757 pool of 6144 tier slabs, miss rate 0.0 % of the pool
+tier rank=0: hit=7.1 % (10 of 140 selections) pcie=1 slabs moved, 0.00 GB this forward; resident 480 hot + 4589 pool of 7168 tier slabs, miss rate 0.0 % of the pool
+tier rank=3: hit=7.5 % (9 of 120 selections) pcie=6 slabs moved, 0.02 GB this forward; resident 480 hot + 4753 pool of 6144 tier slabs, miss rate 0.1 % of the pool
+tier rank=2: hit=8.0 % (8 of 100 selections) pcie=4 slabs moved, 0.01 GB this forward; resident 480 hot + 4832 pool of 5120 tier slabs, miss rate 0.1 % of the pool
+thread 493933 panic: reached unreachable code
+Unwind information for `:0x628a818062b1` was not available, trace may be incomplete
+
+???:?:?: 0x628a816d3771 in ??? ()
+???:?:?: 0x628a816d7316 in ??? ()
+???:?:?: 0x628a81770970 in ??? ()
+???:?:?: 0x628a8179135a in ??? ()
+???:?:?: 0x628a81791a24 in ??? ()
+???:?:?: 0x628a815ecf28 in ??? ()
+--- G1 capture lines per GP
+walk graph rank=0: captured 317 nodes (capture 1463 us, instantiate 1681 us)
+walk graph rank=1: captured 270 nodes (capture 727 us, instantiate 1016 us)
+walk graph rank=2: captured 230 nodes (capture 767 us, instantiate 1040 us)
+walk graph rank=3: captured 270 nodes (capture 954 us, instantiate 1065 us)
+--- session 2 refused
+perfbench: stale-binary: this binary was built from core stamp 5c79b62491296779, but core/src is now a1d5da0bd04571db. Rebuild (`cargo build --release`) before measuring; a number from a stale binary is a wrong number. Set INFERNO_ALLOW_STALE=1 only to run code you are not measuring.
+--- session1.out tail (locks)
+gpu-lock: acquired whole box (2026-12-21T18:19:22+00:00, busiest card 2 MiB)
+=== session open (tree 3a10f4a, dirty=6) load=4.04 4.11 4.10 2026-12-21T18:19:22Z
+=== warm-up: C (A2 eager) load=4.04 4.11 4.10 2026-12-21T18:19:22Z
+decode: median 1164.088 ms, p10 1163.800 ms, p90 1166.849 ms over 6 samples
+=== C1 load=3.80 4.02 4.06 2026-12-21T18:21:24Z
+decode: median 1166.202 ms, p10 1165.209 ms, p90 1168.816 ms over 6 samples
+=== G1 load=3.90 4.02 4.06 2026-12-21T18:23:26Z
+walk graph rank=0: captured 317 nodes (capture 2144 us, instantiate 1844 us)
+walk graph rank=1: captured 270 nodes (capture 924 us, instantiate 1180 us)
+walk graph rank=2: captured 230 nodes (capture 742 us, instantiate 1072 us)
+walk graph rank=3: captured 270 nodes (capture 768 us, instantiate 1036 us)
+=== AP1 load=3.71 3.98 4.05 2026-12-21T18:25:11Z
+decode: median 1153.684 ms, p10 1151.684 ms, p90 1156.330 ms over 6 samples
+=== GP1 load=3.76 4.00 4.05 2026-12-21T18:27:15Z
+walk graph rank=0: captured 317 nodes (capture 1463 us, instantiate 1681 us)
+walk graph rank=1: captured 270 nodes (capture 727 us, instantiate 1016 us)
+walk graph rank=2: captured 230 nodes (capture 767 us, instantiate 1040 us)
+walk graph rank=3: captured 270 nodes (capture 954 us, instantiate 1065 us)
+=== GP2 load=4.48 4.29 4.16 2026-12-21T18:29:04Z
+walk graph rank=0: captured 317 nodes (capture 1407 us, instantiate 1717 us)
+walk graph rank=1: captured 270 nodes (capture 898 us, instantiate 990 us)
+walk graph rank=2: captured 230 nodes (capture 769 us, instantiate 1039 us)
+walk graph rank=3: captured 270 nodes (capture 948 us, instantiate 1318 us)
+=== AP2 load=4.20 4.29 4.18 2026-12-21T18:30:56Z
+decode: median 1153.608 ms, p10 1153.154 ms, p90 1153.813 ms over 6 samples
+=== G2 load=3.27 3.94 4.07 2026-12-21T18:32:56Z
+walk graph rank=0: captured 317 nodes (capture 1111 us, instantiate 1404 us)
+walk graph rank=1: captured 270 nodes (capture 905 us, instantiate 1135 us)
+walk graph rank=2: captured 230 nodes (capture 734 us, instantiate 1056 us)
+walk graph rank=3: captured 270 nodes (capture 801 us, instantiate 1082 us)
+=== C2 load=3.14 3.70 3.96 2026-12-21T18:34:43Z
+decode: median 1165.792 ms, p10 1165.338 ms, p90 1165.974 ms over 6 samples
+=== session close load=3.22 3.59 3.89 2026-12-21T18:36:43Z
+gpu-lock: released (status 0)
+
+--- G1 tail (raw)
+???:?:?: 0x628a816d3771 in ??? ()
+???:?:?: 0x628a816d7316 in ??? ()
+???:?:?: 0x628a81770970 in ??? ()
+???:?:?: 0x628a8179135a in ??? ()
+???:?:?: 0x628a81791a24 in ??? ()
+???:?:?: 0x628a815ecf28 in ??? ()
