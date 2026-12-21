@@ -37,6 +37,23 @@
 //! of them: on the served structured prompt half of the matched rounds did
 //! exactly that (`.agents/tasks/w15-structdraft-2026-12-20.md`).
 //!
+//! **Two key lengths and a long table back the match up.** Beside the
+//! `min_match`-gram index the drafter keeps
+//! * a **long table** of `LONG_ORDER`-grams (the design of basalt's
+//!   `src/spec/suffix_drafter.cpp`): a common short gram's candidate list
+//!   fills with its newest repeats, while the longer key still finds an older
+//!   source of the text being quoted;
+//! * a **fallback** at `short_match` tokens, tried only when the
+//!   `min_match`-gram has no occurrence at all in the history — a changed
+//!   value token (`- 1 8` where the rows hold `- 1 5`..`- 1 7`) breaks the
+//!   trigram while the two tokens before it still repeat with an agreeing
+//!   continuation.
+//!
+//! `agreeing` on a [`SuffixMatch`] is how many occurrences corroborate the
+//! first drafted id: `1` is a single uncorroborated occurrence — right for a
+//! quoted stretch, wrong for a new value whose prefix happens to match — and
+//! the portfolio gates those on the module's own first draft.
+//!
 //! **Determinism.** A pure function of the history and the config: no clock, no
 //! randomness, and no iteration over a hash map's order (the candidate list is
 //! a `VecDeque` in insertion order), so every rank of a layer split proposes
@@ -49,6 +66,10 @@ use std::collections::{HashMap, VecDeque};
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 /// The FNV-1a prime.
 const FNV_PRIME: u64 = 0x100_0000_01b3;
+/// The long-table key length, basalt's `LONG_ORDER` (`suffix_drafter.hpp`): a
+/// common short gram's list fills with its newest repeats; the longer key
+/// still finds an older source of the quoted stretch.
+const LONG_ORDER: usize = 8;
 
 /// How a suffix drafter is configured. [`Default`] is the drafter with the
 /// drafts off, the shipped default.
@@ -64,6 +85,10 @@ pub struct SuffixConfig {
     /// Occurrences of the trailing gram examined per proposal, and the cap on
     /// each gram's occurrence list.
     pub candidates: usize,
+    /// A shorter trailing key retried when the `min_match`-gram has **no**
+    /// occurrence in the history; `0` disables the fallback. A value that is
+    /// not shorter than `min_match` disables it too.
+    pub short_match: usize,
 }
 
 impl Default for SuffixConfig {
@@ -73,6 +98,7 @@ impl Default for SuffixConfig {
             min_match: 3,
             max_match: 32,
             candidates: 32,
+            short_match: 2,
         }
     }
 }
@@ -86,13 +112,23 @@ pub struct SuffixMatch {
     pub occurrence_end: usize,
     /// The continuation that followed that occurrence, `1..=drafts` tokens.
     pub drafts: Vec<u32>,
+    /// Occurrences that reach the first continuation position and hold the
+    /// drafted id there (the chosen occurrence included). `1` is a single
+    /// uncorroborated occurrence; `2` or more is a gram the history repeats
+    /// with the same next id.
+    pub agreeing: usize,
 }
 
 /// The suffix drafter over one growing token history.
 pub struct SuffixDrafter {
     config: SuffixConfig,
     tokens: Vec<u32>,
+    /// Occurrences of each trailing `min_match`-gram.
     index: HashMap<u64, VecDeque<u32>>,
+    /// Occurrences of each trailing `LONG_ORDER`-gram, the long table.
+    long_index: HashMap<u64, VecDeque<u32>>,
+    /// Occurrences of each trailing `short_match`-gram, the fallback key.
+    short_index: HashMap<u64, VecDeque<u32>>,
 }
 
 impl SuffixDrafter {
@@ -107,10 +143,16 @@ impl SuffixDrafter {
             "the match cap cannot be below the shortest match"
         );
         assert!(config.candidates >= 1, "a proposal examines a candidate");
+        assert!(
+            config.short_match == 0 || config.short_match >= 2,
+            "a fallback key is at least a bigram"
+        );
         Self {
             config,
             tokens: Vec::new(),
             index: HashMap::new(),
+            long_index: HashMap::new(),
+            short_index: HashMap::new(),
         }
     }
 
@@ -124,20 +166,31 @@ impl SuffixDrafter {
         &self.tokens
     }
 
-    /// Appends one token and indexes the gram that now ends at it.
+    /// Appends one token and indexes every gram that now ends at it.
     pub fn push(&mut self, id: u32) {
         self.tokens.push(id);
         let end = self.tokens.len();
-        if end < self.config.min_match {
-            return;
-        }
-        let key = gram_key(&self.tokens[end - self.config.min_match..]);
         let position = u32::try_from(end - 1).expect("a history position");
-        let ends = self.index.entry(key).or_default();
-        ends.push_back(position);
-        while ends.len() > self.config.candidates {
-            ends.pop_front();
+        let candidates = self.config.candidates;
+        let min_match = self.config.min_match;
+        if end >= min_match {
+            let key = gram_key(&self.tokens[end - min_match..]);
+            push_end(&mut self.index, key, position, candidates);
         }
+        if end >= LONG_ORDER {
+            let key = gram_key(&self.tokens[end - LONG_ORDER..]);
+            push_end(&mut self.long_index, key, position, candidates);
+        }
+        if self.fallback_enabled() && end >= self.config.short_match {
+            let key = gram_key(&self.tokens[end - self.config.short_match..]);
+            push_end(&mut self.short_index, key, position, candidates);
+        }
+    }
+
+    /// Whether the shorter fallback key is configured (shorter than the
+    /// primary key and at least a bigram).
+    fn fallback_enabled(&self) -> bool {
+        self.config.short_match >= 2 && self.config.short_match < self.config.min_match
     }
 
     /// Appends a slice of history.
@@ -149,9 +202,10 @@ impl SuffixDrafter {
 
     /// Proposes the continuation of the longest trailing suffix that occurs
     /// earlier in the history, or `None` when the drafter is off, the history
-    /// is too short, no earlier occurrence of a `min_match`-token suffix has a
-    /// continuation left inside the history, or the occurrences disagree on the
-    /// id that follows ([`Self::agreed_prefix`]).
+    /// is too short, no earlier occurrence of a `min_match`-token suffix (nor,
+    /// with the fallback configured, of its `short_match`-token fallback) has a
+    /// continuation left inside the history, or the occurrences disagree on
+    /// the id that follows ([`Self::agreed_prefix`]).
     pub fn propose(&self) -> Option<SuffixMatch> {
         if self.config.drafts == 0 {
             return None;
@@ -161,10 +215,78 @@ impl SuffixDrafter {
         if count <= min_match {
             return None;
         }
-        let suffix_start = count - min_match;
-        let key = gram_key(&self.tokens[suffix_start..]);
-        let ends = self.index.get(&key)?;
-        let trailing = &self.tokens[suffix_start..];
+        let trailing_start = count - min_match;
+        let key = gram_key(&self.tokens[trailing_start..]);
+        // The long table adds the older occurrences a saturated short list has
+        // dropped; the short index holds the newest `candidates` occurrences.
+        let mut ends: Vec<u32> = self
+            .index
+            .get(&key)
+            .map(|list| list.iter().copied().collect())
+            .unwrap_or_default();
+        if count >= LONG_ORDER {
+            let long_key = gram_key(&self.tokens[count - LONG_ORDER..]);
+            if let Some(long) = self.long_index.get(&long_key) {
+                for &position in long {
+                    if !ends.contains(&position) {
+                        ends.push(position);
+                    }
+                }
+            }
+        }
+        // Recency is position order: the ranking's ties keep the most recent
+        // occurrence, and the loop below walks the candidates newest-first.
+        ends.sort_unstable();
+        if let Some(found) = self.propose_from(min_match, ends) {
+            return Some(found);
+        }
+        // The fallback only fires when the primary key has **no occurrence at
+        // all**: a gram the history shows twice with different continuations
+        // also shows those continuations at its shorter suffix, so retrying a
+        // shorter key there could only weaken the agreement bound.
+        if self.fallback_enabled() {
+            let short = self.config.short_match;
+            if count <= short {
+                return None;
+            }
+            let short_key = gram_key(&self.tokens[count - short..]);
+            let ends: Vec<u32> = self
+                .short_index
+                .get(&short_key)
+                .map(|list| list.iter().copied().collect())
+                .unwrap_or_default();
+            if ends.is_empty() {
+                return None;
+            }
+            let mut ends = ends;
+            ends.sort_unstable();
+            return self.propose_from(short, ends);
+        }
+        None
+    }
+
+    /// The proposal over one key length's candidate `ends`: the longest
+    /// match's continuation, bounded by agreement.
+    fn propose_from(&self, key_len: usize, ends: Vec<u32>) -> Option<SuffixMatch> {
+        let count = self.tokens.len();
+        let trailing_start = count - key_len;
+        let trailing = &self.tokens[trailing_start..];
+        // The hash only selected the candidates; the gram itself is compared
+        // token for token so a collision cannot propose anything, and an
+        // occurrence with no token after it cannot continue.
+        let mut matching: Vec<usize> = Vec::with_capacity(ends.len());
+        for position in ends {
+            let end = usize::try_from(position).expect("a history position");
+            if end + 1 >= count || end + 1 < key_len {
+                continue;
+            }
+            if self.tokens[end + 1 - key_len..=end].eq(trailing) {
+                matching.push(end);
+            }
+        }
+        if matching.is_empty() {
+            return None;
+        }
         // The rank is the drafts a candidate can supply first, then how long
         // its match is: a longer match that ends near the history's end drafts
         // fewer tokens than a shorter one with a full continuation, and the
@@ -172,24 +294,13 @@ impl SuffixDrafter {
         // occurrence (the loop runs most-recent-first and replaces only on a
         // strictly better rank), whose continuation is the fresher context.
         let mut best: Option<(usize, usize, usize)> = None;
-        for &position in ends.iter().rev() {
-            let end = usize::try_from(position).expect("a history position");
-            // The continuation must be a token the history already holds. This
-            // also skips the trailing gram's own occurrence at the last token.
-            if end + 1 >= count {
-                continue;
-            }
-            // The hash only selected the candidates; the gram itself is
-            // compared token for token so a collision cannot propose anything.
-            if !self.tokens[end + 1 - min_match..=end].eq(trailing) {
-                continue;
-            }
+        for &end in matching.iter().rev() {
             let available = count - (end + 1);
             let take = self.config.drafts.min(available);
             if take == 0 {
                 continue;
             }
-            let mut matched = min_match;
+            let mut matched = key_len;
             while matched < self.config.max_match
                 && end >= matched
                 && count > matched
@@ -204,21 +315,23 @@ impl SuffixDrafter {
             }
         }
         let (take, matched, end) = best?;
-        let agreed = self.agreed_prefix(ends, trailing, end, take, min_match);
+        let (agreed, agreeing) = self.agreed_prefix(&matching, end, take);
         if agreed == 0 {
             return None;
         }
-        assert!(matched >= min_match && matched <= self.config.max_match);
+        assert!(matched >= key_len && matched <= self.config.max_match);
         assert!(agreed <= take && agreed <= self.config.drafts);
         Some(SuffixMatch {
             matched,
             occurrence_end: end,
             drafts: self.tokens[end + 1..end + 1 + agreed].to_vec(),
+            agreeing,
         })
     }
 
-    /// How many of the chosen occurrence's `take` drafted tokens the rest of
-    /// the trailing gram's occurrences agree with.
+    /// How many of the chosen occurrence's `take` drafted tokens the other
+    /// occurrences agree with, and how many occurrences corroborate the first
+    /// drafted id.
     ///
     /// **The agreement bound.** A gram that occurs more than once with
     /// different continuations is a gram the history says is *variable* — a
@@ -236,40 +349,43 @@ impl SuffixDrafter {
     /// w15-structdraft-2026-12-20.md`): of the rounds that matched, half
     /// drafted the continuation of a *differing* field and kept nothing, at 5
     /// verify rows each; they are plain steps now.
-    fn agreed_prefix(
-        &self,
-        ends: &VecDeque<u32>,
-        trailing: &[u32],
-        end: usize,
-        take: usize,
-        min_match: usize,
-    ) -> usize {
+    ///
+    /// The returned count is the occurrences reaching position 0 that hold the
+    /// chosen first token: `1` is a single occurrence with nothing to
+    /// corroborate it, `2` or more is a repeat the history shows more than
+    /// once.
+    fn agreed_prefix(&self, matching: &[usize], end: usize, take: usize) -> (usize, usize) {
         assert!(take >= 1, "a proposal carries a draft");
-        assert!(!trailing.is_empty(), "a trailing gram has a token");
         let count = self.tokens.len();
         let mut agreed = 0usize;
+        let mut agreeing = 0usize;
         while agreed < take {
             let wanted = self.tokens[end + 1 + agreed];
-            for &position in ends.iter() {
-                let other = usize::try_from(position).expect("a history position");
-                if other + 1 >= count {
-                    continue;
-                }
-                if !self.tokens[other + 1 - min_match..=other].eq(trailing) {
-                    continue;
-                }
+            for &other in matching {
                 // An occurrence that ends too near the history's end to reach
                 // this position has nothing to say about it.
                 if other + 1 + agreed >= count {
                     continue;
                 }
                 if self.tokens[other + 1 + agreed] != wanted {
-                    return agreed;
+                    return (agreed, agreeing);
+                }
+                if agreed == 0 {
+                    agreeing += 1;
                 }
             }
             agreed += 1;
         }
-        agreed
+        (agreed, agreeing)
+    }
+}
+
+/// Appends `position` to the gram `key`'s bounded occurrence list.
+fn push_end(index: &mut HashMap<u64, VecDeque<u32>>, key: u64, position: u32, candidates: usize) {
+    let ends = index.entry(key).or_default();
+    ends.push_back(position);
+    while ends.len() > candidates {
+        ends.pop_front();
     }
 }
 
@@ -292,6 +408,19 @@ mod tests {
         SuffixDrafter::new(SuffixConfig {
             drafts,
             min_match,
+            // The tests below predate the shorter-key fallback and isolate the
+            // primary threshold; the fallback has its own tests.
+            short_match: 0,
+            ..SuffixConfig::default()
+        })
+    }
+
+    /// A drafter with the shorter-key fallback enabled at two tokens.
+    fn with_fallback(drafts: usize, min_match: usize) -> SuffixDrafter {
+        SuffixDrafter::new(SuffixConfig {
+            drafts,
+            min_match,
+            short_match: 2,
             ..SuffixConfig::default()
         })
     }
@@ -571,6 +700,91 @@ mod tests {
             drafter.propose(),
             None,
             "the gram at the planted position is `1 2`, not `9 10`"
+        );
+    }
+
+    /// A changed value token breaks the `min_match`-gram; the fallback key is
+    /// the trailing two tokens, which still repeat with an agreeing
+    /// continuation.
+    #[test]
+    fn a_broken_primary_gram_falls_back_to_the_shorter_key() {
+        // Two occurrences of `7 8` followed by `9 10`, with the third trigram
+        // (`9 7 8`) unique: the trigram has no occurrence at all, so the
+        // bigram `7 8` is retried.
+        let mut drafter = with_fallback(2, 3);
+        drafter.push_all(&[1, 7, 8, 9, 10, 2, 7, 8, 9, 10, 9, 7, 8]);
+        let found = drafter
+            .propose()
+            .expect("the trigram is unique, the trailing bigram repeats");
+        assert_eq!(found.matched, 2, "the fallback key is two tokens");
+        assert_eq!(found.occurrence_end, 7, "the more recent occurrence");
+        assert_eq!(found.drafts, vec![9, 10]);
+        assert_eq!(found.agreeing, 2, "both occurrences share the next id");
+    }
+
+    /// The fallback's continuation is still bounded by agreement across its
+    /// occurrences.
+    #[test]
+    fn the_fallback_keeps_the_agreement_bound() {
+        let mut drafter = with_fallback(4, 3);
+        // `7 8` occurs twice with continuations `9 10` and `9 20`; the tail's
+        // trigram `5 7 8` is unique, so the bigram `7 8` is retried and its
+        // occurrences agree on `9` only.
+        drafter.push_all(&[7, 8, 9, 10, 3, 7, 8, 9, 20, 5, 7, 8]);
+        let found = drafter.propose().expect("the bigram repeats");
+        assert_eq!(found.drafts, vec![9], "the agreed prefix only");
+        assert_eq!(found.agreeing, 2);
+    }
+
+    /// The long table recovers an older occurrence the short gram's bounded
+    /// list has dropped, and its longer match wins the proposal.
+    #[test]
+    fn the_long_table_finds_an_older_occurrence_the_short_list_dropped() {
+        let mut drafter = SuffixDrafter::new(SuffixConfig {
+            drafts: 2,
+            min_match: 3,
+            candidates: 2,
+            ..SuffixConfig::default()
+        });
+        // The old source of the eight-token block `60..67`, then three filler
+        // rows ending in the trailing trigram `65 66 67` with the same
+        // continuation, saturating the short gram's two-slot list.
+        drafter.push_all(&[60, 61, 62, 63, 64, 65, 66, 67, 70, 71]);
+        drafter.push_all(&[1, 65, 66, 67, 70, 71]);
+        drafter.push_all(&[2, 65, 66, 67, 70, 71]);
+        drafter.push_all(&[3, 65, 66, 67, 70, 71]);
+        drafter.push_all(&[60, 61, 62, 63, 64, 65, 66, 67]);
+        let found = drafter.propose().expect("the block repeats");
+        assert_eq!(
+            found.matched, 8,
+            "only the 8-gram table holds the eight-token source"
+        );
+        assert_eq!(found.occurrence_end, 7, "the old 8-gram occurrence");
+        assert_eq!(found.drafts, vec![70, 71]);
+        assert_eq!(
+            found.agreeing, 2,
+            "the long-table source and the newest short-list row share the next id; \
+             the trigram list's two slots are the newest filler row and the tail itself"
+        );
+    }
+
+    /// `agreeing` counts the occurrences that share the first drafted id.
+    #[test]
+    fn agreeing_counts_the_occurrences_that_share_the_first_drafted_id() {
+        let mut corroborated = enabled(2, 3);
+        corroborated.push_all(&[1, 2, 3, 40, 41, 1, 2, 3, 40, 41, 1, 2, 3]);
+        let found = corroborated.propose().expect("two rows agree");
+        assert_eq!(
+            found.agreeing, 2,
+            "the two occurrences that reach the next id"
+        );
+        assert_eq!(found.drafts, vec![40, 41]);
+        let mut unique = enabled(2, 3);
+        unique.push_all(&[1, 2, 3, 40, 41, 1, 2, 3]);
+        let found = unique.propose().expect("one occurrence");
+        assert_eq!(
+            found.agreeing, 1,
+            "a single occurrence corroborates nothing"
         );
     }
 }

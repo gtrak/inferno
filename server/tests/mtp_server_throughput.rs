@@ -113,18 +113,21 @@ fn load_average() -> String {
 ///
 /// * `off` — the speculation-off control.
 /// * `mtp k=2` (fixed) — the fixed-depth reference: prompt B's best fixed arm
-///   (89.81 tok/s on trunk) and the depth the served rule has to reach there.
-/// * `mtp k=2 adaptive` — the trunk's production config, run here with the
-///   served rule (`AdaptiveDepth`'s measured chain prior + `RoundCost::SERVED`).
-/// * `auto` — the portfolio's order (suffix when it has a proposal, else the
-///   module at k = 2 adaptive, else a plain step): the structured arm.
+///   and the depth the served rule has to reach there.
+/// * `mtp k=2 adaptive` — the depth-2 reference (the served rule of
+///   W15-CHOOSER with its max depth 2): the paired control for the policy the
+///   `auto` arm runs beyond depth 2.
+/// * `auto` — the production portfolio (`SpeculationConfig::default()` with
+///   speculation on): the suffix drafter with its corroboration gate and
+///   window policy, else the module at its adaptive depth (the realized-ids
+///   ladder may run up to `k`), else a plain step.
 fn auto() -> SpeculationConfig {
     SpeculationConfig {
         enabled: true,
-        k: 2,
+        k: 8,
         adaptive: true,
         drafter: DrafterChoice::Auto,
-        suffix_depth: 4,
+        suffix_depth: 8,
         suffix_min_match: 3,
     }
 }
@@ -523,6 +526,13 @@ async fn the_drafted_arms_serve_the_control_text_and_the_window_reports_their_wa
     let Some(directory) = checkpoint() else {
         return;
     };
+    // `INFERNO_TEST_LOG=debug` turns the engine's per-round telemetry on for a
+    // diagnostic window (`tracing::debug!` in `serve_request`'s drafted loop);
+    // unset keeps the harness quiet at `warn`.
+    let _ = inferno_server::telemetry::init(&LogConfig {
+        level: std::env::var("INFERNO_TEST_LOG").unwrap_or_else(|_| "warn".to_owned()),
+        format: LogFormat::Pretty,
+    });
     let tokenizer = Arc::new(
         Tokenizer::from_model_directory(&directory).expect("the checkpoint's tokenizer loads"),
     );
@@ -578,22 +588,21 @@ async fn the_drafted_arms_serve_the_control_text_and_the_window_reports_their_wa
                         );
                     }
                     None => {
-                        if prompt.name == "structured" {
-                            // The exact stream the drafted arms must reproduce:
-                            // the offline suffix evaluator runs over these ids.
-                            let ids = tokenizer
-                                .encode(&sample.text)
-                                .expect("the control text re-encodes");
-                            eprintln!("  control structured text: {:?}", sample.text);
-                            eprintln!(
-                                "  control structured ids ({}): {}",
-                                ids.len(),
-                                ids.iter()
-                                    .map(u32::to_string)
-                                    .collect::<Vec<String>>()
-                                    .join(",")
-                            );
-                        }
+                        // The exact stream every other arm must reproduce: the
+                        // offline suffix/loop evaluators run over these ids.
+                        let ids = tokenizer
+                            .encode(&sample.text)
+                            .expect("the control text re-encodes");
+                        eprintln!("  control {} text: {:?}", prompt.name, sample.text);
+                        eprintln!(
+                            "  control {} ids ({}): {}",
+                            prompt.name,
+                            ids.len(),
+                            ids.iter()
+                                .map(u32::to_string)
+                                .collect::<Vec<String>>()
+                                .join(",")
+                        );
                         control.insert(prompt.name, (sample.text.clone(), sample.tokens));
                     }
                 }
