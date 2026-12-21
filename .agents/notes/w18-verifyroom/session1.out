@@ -1,0 +1,39 @@
+gpu-lock: acquired whole box (2026-12-21T13:31:34+00:00, busiest card 2 MiB)
+=== session1 open load=0.16 0.58 1.00 2026-12-21T13:31:34Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4508        1115           0       59271       59690
+MemTotal:       65739564 kB
+MemFree:         1141848 kB
+Buffers:            3032 kB
+Cached:         59822056 kB
+0, 2 MiB, 0 %, 36
+1, 2 MiB, 0 %, 31
+2, 2 MiB, 0 %, 34
+3, 2 MiB, 0 %, 36
+=== ctl sha
+1d51ff9ace0c1313bac65e23b5a68449c06fba57ad100c016461f26ed7b557d8  /tmp/w18-verifyroom/ctl/perfbench
+f12be7f544334be0a00cf30d96b18f2bb7403a7331869cb0fc49753315b88e8a  /tmp/w18-verifyroom/ctl/mtp_verify
+b3c2aa11a2f11bf836538a3a79921eedef166cfdd55d5580baef37d25559f308  /tmp/w18-verifyroom/ctl/mtp_measure
+f523118e356fc920634d451c6d66ba0952199690b0dd25a7c561c222018ca4fe  /tmp/w18-verifyroom/ctl/real_determinism
+=== git: 68010cd9f4e7270d5c9c081903dcc45cd4c58625 0 dirty
+=== fresh tokens=3 verify table: mtp_verify k=2 STEPS=96 skip=98 family+gaps (ctl) load=0.16 0.58 1.00 2026-12-21T13:31:34Z
+diag exit=0
+layer cost families rank=0 recorded_forward=99 launches=352 issued=352 dropped=0 untimed=0
+layer cost families rank=2 recorded_forward=99 launches=256 issued=256 dropped=0 untimed=0
+layer cost families rank=3 recorded_forward=99 launches=302 issued=302 dropped=0 untimed=0
+layer cost families rank=1 recorded_forward=99 launches=298 issued=298 dropped=0 untimed=0
+rank 0: step 43.384 ms unassisted; verify 3 rows 27.154 ms; wrong-draft verify 28.700 ms + refill 0.138 ms; digests 0 control positions, 79 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+layer gap rank=0 pairs=345 skipped=6 total_ms=20.5744 mean_us=59.64 max_us=20102.50
+=== session1 close load=0.96 0.77 1.01 2026-12-21T13:33:32Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        3980        1890           0       59024       60218
+MemTotal:       65739564 kB
+MemFree:         1935772 kB
+Buffers:            3032 kB
+Cached:         59569420 kB
+0, 2 MiB, 0 %, 39
+1, 2 MiB, 0 %, 36
+2, 2 MiB, 0 %, 38
+3, 2 MiB, 0 %, 41
+=== git: 68010cd9f4e7270d5c9c081903dcc45cd4c58625 0 dirty
+gpu-lock: released (status 0)

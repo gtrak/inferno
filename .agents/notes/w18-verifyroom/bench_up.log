@@ -1,0 +1,12 @@
+gpu-lock: acquired whole box (2026-12-21T14:21:01+00:00, busiest card 2 MiB)
+device NVIDIA GeForce RTX 5060 Ti, 36 SMs, L2 33554432 B; up matrix 6553600 B
+arm                us       GB/s identity
+shipped         22.57      290.3    equal
+tile3_8         22.65      289.4    equal
+tile3_9         21.59      303.5    equal
+tile3_10        21.79      300.8    equal
+lean3_8         22.68      289.0    equal
+lean3_9         20.94      313.0    equal
+lean3_10        21.26      308.3    equal
+lean3_12        21.47      305.3    equal
+gpu-lock: released (status 0)

@@ -1,0 +1,28 @@
+== room table trunk 68010cd (session 2a ctl) (/tmp/w18-verifyroom/logs/diag_ctl_s2.log)
+family/kernel                                  family                n      brk      net       MB   floor    room    GB/s  %ceil
+gemv_q8_rows_shared_f16                        gdn                 108    5.946    5.638   2205.9   4.651  +0.987   391.2  82.5%
+gemv_nvfp4_f32_split_grouped_gate_up_rows      routed_experts       48    4.646    4.509   1979.6   4.174  +0.335   439.0  92.6%
+gemv_nvfp4_f32_split_grouped_rows              routed_experts       48    2.497    2.360    989.8   2.087  +0.273   419.4  88.4%
+ew_hyper_up_bf16_rows_streams4                 hyper_read           97    2.469    2.193    635.7   1.340  +0.852   289.9  61.1%
+ew_hyper_down_bf16_rows3                       hyper_read           97    2.112    1.836    643.6   1.357  +0.479   350.7  73.9%
+gemv_q8_rows_shared_f32_f16                    inputs                4    1.519    1.508    168.9   0.356  +1.152   112.0  23.6%
+gemv_q8_rows_f32x_f16                          shared_expert        60    1.562    1.391    284.1   0.599  +0.792   204.2  43.1%
+gdn_decode_reg_state_rows                      gdn                  36    1.317    1.214    226.5   0.478  +0.737   186.5  39.3%
+gemv_q8_qsplit_f32x_shared_rows2_f16           qsa_projections      12    1.051    1.017    401.1   0.846  +0.171   394.5  83.2%
+gemv_q8_pair_f32x_rows_split_f16               shared_expert        48    0.874    0.737    167.1   0.352  +0.385   226.7  47.8%
+moe_router_rows_topk                           router               48    0.760    0.623    125.8   0.265  +0.358   201.9  42.6%
+gemv_bf16_rows_split                           gdn                  36    0.358    0.255     17.7   0.037  +0.218    69.3  14.6%
+attn_prefill_row                               qsa_attention        36    0.352    0.249     50.3   0.106  +0.143   201.8  42.5%
+indexer_project_staged                         indexer              12    0.264    0.230     39.3   0.083  +0.147   171.1  36.1%
+ew_hyper_norm_bf16_rows                        hyper_read           97    0.462    0.186     11.9   0.025  +0.160    64.2  13.5%
+model_moe_combine                              routed_experts       48    0.320    0.183     14.7   0.031  +0.152    80.5  17.0%
+gemv_q8_rows_f32x_split_f16                    qsa_projections      24    0.241    0.173     33.4   0.070  +0.102   193.6  40.8%
+ple_project_bf16_tiled                         ple                   2    0.164    0.158      0.0   0.000  +0.158     0.0   0.0%
+model_gdn_decode_prologue_rows                 gdn                  36    0.187    0.084      0.0   0.000  +0.084     0.0   0.0%
+indexer_group_topk                             indexer              12    0.092    0.058      0.0   0.000  +0.058     0.0   0.0%
+moe_silu_mul                                   shared_expert        48    0.175    0.038      0.0   0.000  +0.038     0.0   0.0%
+moe_route_resolve                              router               48    0.175    0.038      0.0   0.000  +0.038     0.0   0.0%
+ew_argmax_partials                             inputs               12    0.071    0.037      0.0   0.000  +0.037     0.0   0.0%
+model_gather_key_value_bf16                    qsa_attention        36    0.136    0.033      0.0   0.000  +0.033     0.0   0.0%
+TOTAL (4-rank sum; head band overcounts wall 3x)                    1208   28.375   24.932   7995.6  16.858  +8.075   320.7  67.6%
+ recorded forward device_ms per rank: {2: (5.98, 99), 3: (7.11, 99), 0: (8.38, 99), 1: (6.9, 99)} sum 28.37

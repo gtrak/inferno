@@ -1,0 +1,49 @@
+gpu-lock: acquired whole box (2026-12-21T14:52:59+00:00, busiest card 2 MiB)
+=== session3c open trunk=68010cd9f4e7270d5c9c081903dcc45cd4c58625 load=0.76 1.36 1.31 2026-12-21T14:52:59Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4247        8700           0       51946       59951
+MemTotal:       65739564 kB
+MemFree:         8909800 kB
+Buffers:            3032 kB
+Cached:         52321520 kB
+0, 2 MiB, 0 %, 42
+1, 2 MiB, 0 %, 41
+2, 2 MiB, 0 %, 42
+3, 2 MiB, 0 %, 46
+1d51ff9ace0c1313bac65e23b5a68449c06fba57ad100c016461f26ed7b557d8  /tmp/w18-verifyroom/ctl/perfbench
+8722b02f1850b7849eee9dab28b147bf6d0aa46f12b3a68ad2574fad74c1284d  /tmp/w18-verifyroom/arm/perfbench
+be953f999217f166ace90779134ee14ae9205007168207af5bf7a5133842a830  /tmp/w18-verifyroom/arm/mtp_verify
+b2f5e356e27ceeccd993c8e75aea1c8429568396785912f857bb1bc78580dd6b  /tmp/w18-verifyroom/arm/real_determinism
+ab20d53a17e22443854bbf79d2e133b39deec6c446bdcf9ab8a77d62eade4d11  /tmp/w18-verifyroom/arm/mtp_measure
+=== git: abb331d3c4495b388fa64075ae15fb489bf526dc 0 dirty
+=== gate: mtp_verify k=3 identity, guard bands on (arm2) load=0.76 1.36 1.31 2026-12-21T14:52:59Z
+verify_k3_identity exit=0
+rank 0: step 62.832 ms unassisted; verify 4 rows 29.775 ms; wrong-draft verify 47.676 ms + refill 0.136 ms; digests 25 control positions, 13 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 102.57s
+=== gate: real_determinism 16384 x2 (arm2) load=1.44 1.36 1.31 2026-12-21T14:54:42Z
+det exit=0
+determinism: forward 59.856 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+determinism: forward 45.590 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+determinism: runs 0/1: 0 of 248320 logits values differ, max |d| 0.000000e0, first at None
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 412.99s
+=== decode burst C1 load=1.41 1.30 1.29 2026-12-21T15:01:35Z
+decode_ctl_f1 exit=0 decode: median 1194.722 ms, p10 1193.401 ms, p90 1201.159 ms over 6 samples
+=== decode burst A1 load=1.16 1.22 1.26 2026-12-21T15:03:58Z
+decode_arm_f1 exit=0 decode: median 1193.575 ms, p10 1192.538 ms, p90 1195.433 ms over 6 samples
+=== decode burst C2 load=1.59 1.38 1.31 2026-12-21T15:05:52Z
+decode_ctl_f2 exit=0 decode: median 1194.583 ms, p10 1193.715 ms, p90 1197.697 ms over 6 samples
+=== decode burst A2 load=1.18 1.30 1.29 2026-12-21T15:07:52Z
+decode_arm_f2 exit=0 decode: median 1193.632 ms, p10 1193.424 ms, p90 1194.052 ms over 6 samples
+=== session3c close load=1.03 1.21 1.25 2026-12-21T15:09:53Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4122        4662           0       56110       60076
+MemTotal:       65739564 kB
+MemFree:         4774044 kB
+Buffers:            3032 kB
+Cached:         56586308 kB
+0, 2 MiB, 0 %, 45
+1, 2 MiB, 0 %, 46
+2, 2 MiB, 0 %, 46
+3, 2 MiB, 0 %, 50
+=== git: abb331d3c4495b388fa64075ae15fb489bf526dc 0 dirty
+gpu-lock: released (status 0)

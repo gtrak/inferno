@@ -1,0 +1,36 @@
+gpu-lock: acquired whole box (2026-12-21T13:44:24+00:00, busiest card 2 MiB)
+
+== out_proj n=2560 k=6144 rows=2 (weight 16.71 MB)
+arm                us       GB/s      %ceil   identity
+shipped         51.63      323.7      68.2%      equal (0)
+candlean        48.12      347.3      73.2%      equal (0)
+
+== out_proj n=2560 k=6144 rows=3 (weight 16.71 MB)
+arm                us       GB/s      %ceil   identity
+shipped         73.92      226.1      47.7%      equal (0)
+candlean        62.95      265.5      56.0%      equal (0)
+candm3          71.19      234.8      49.5%      equal (0)
+candm3u         63.37      263.7      55.6%      equal (0)
+
+== out_proj n=2560 k=6144 rows=5 (weight 16.71 MB)
+arm                us       GB/s      %ceil   identity
+shipped        119.41      140.0      29.5%      equal (0)
+candlean        99.37      168.2      35.5%      equal (0)
+
+== shared_down n=2560 k=640 rows=2 (weight 1.74 MB)
+arm                us       GB/s      %ceil   identity
+shipped          6.33      275.1      58.0%      equal (0)
+candlean         5.93      293.6      61.9%      equal (0)
+
+== shared_down n=2560 k=640 rows=3 (weight 1.74 MB)
+arm                us       GB/s      %ceil   identity
+shipped          9.00      193.4      40.8%      equal (0)
+candlean         7.87      221.1      46.6%      equal (0)
+candm3           7.42      234.5      49.4%      equal (0)
+candm3u          7.24      240.5      50.7%      equal (0)
+
+== shared_down n=2560 k=640 rows=5 (weight 1.74 MB)
+arm                us       GB/s      %ceil   identity
+shipped         13.10      132.9      28.0%      equal (0)
+candlean        11.93      145.9      30.8%      equal (0)
+gpu-lock: released (status 0)

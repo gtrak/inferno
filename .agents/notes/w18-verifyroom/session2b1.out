@@ -1,0 +1,44 @@
+gpu-lock: acquired whole box (2026-12-21T14:04:37+00:00, busiest card 2 MiB)
+=== session2b1 open load=0.69 1.20 1.05 2026-12-21T14:04:37Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4161        5968           0       54764       60037
+MemTotal:       65739564 kB
+MemFree:         6111684 kB
+Buffers:            3032 kB
+Cached:         55207124 kB
+0, 2 MiB, 0 %, 38
+1, 2 MiB, 0 %, 33
+2, 2 MiB, 0 %, 38
+3, 2 MiB, 0 %, 38
+f12be7f544334be0a00cf30d96b18f2bb7403a7331869cb0fc49753315b88e8a  /tmp/w18-verifyroom/ctl/mtp_verify
+96d021985b98a94ac2a2fc9a6a5b120f3a01c17bed58e6e2037f4e304d18d5d2  /tmp/w18-verifyroom/arm/mtp_verify
+=== git: 04adc17e2149eaccc08bd982709a886d6c2da7cc 0 dirty
+=== mtp_verify wall ctl_a k=2 steps=96 load=0.69 1.20 1.05 2026-12-21T14:04:37Z
+wall_ctl_a_k2 exit=0 mtp verify gate: k=2, control 96 ids, 32 rounds an arm, 10.1 s wall
+=== mtp_verify wall arm_a k=2 steps=96 load=0.91 1.14 1.05 2026-12-21T14:06:27Z
+wall_arm_a_k2 exit=0 mtp verify gate: k=2, control 96 ids, 32 rounds an arm, 9.8 s wall
+=== mtp_verify wall arm_b k=2 steps=96 load=1.13 1.15 1.06 2026-12-21T14:08:22Z
+wall_arm_b_k2 exit=0 mtp verify gate: k=2, control 96 ids, 32 rounds an arm, 9.8 s wall
+=== mtp_verify wall ctl_b k=2 steps=96 load=1.12 1.15 1.07 2026-12-21T14:10:18Z
+wall_ctl_b_k2 exit=0 mtp verify gate: k=2, control 96 ids, 32 rounds an arm, 9.9 s wall
+=== mtp_verify wall ctl_a k=1 steps=48 load=1.31 1.28 1.13 2026-12-21T14:12:03Z
+wall_ctl_a_k1 exit=0 mtp verify gate: k=1, control 48 ids, 24 rounds an arm, 8.3 s wall
+=== mtp_verify wall arm_a k=1 steps=48 load=1.35 1.39 1.19 2026-12-21T14:13:50Z
+wall_arm_a_k1 exit=0 mtp verify gate: k=1, control 48 ids, 24 rounds an arm, 8.1 s wall
+=== mtp_verify wall ctl_a k=4 steps=24 load=1.17 1.35 1.20 2026-12-21T14:15:39Z
+wall_ctl_a_k4 exit=0 mtp verify gate: k=4, control 24 ids, 4 rounds an arm, 6.0 s wall
+=== mtp_verify wall arm_a k=4 steps=24 load=1.35 1.37 1.22 2026-12-21T14:17:21Z
+wall_arm_a_k4 exit=0 mtp verify gate: k=4, control 24 ids, 4 rounds an arm, 6.0 s wall
+=== session2b1 close load=1.15 1.34 1.22 2026-12-21T14:19:14Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4234        7561           0       53098       59964
+MemTotal:       65739564 kB
+MemFree:         7743044 kB
+Buffers:            3032 kB
+Cached:         53500800 kB
+0, 2 MiB, 0 %, 44
+1, 2 MiB, 0 %, 44
+2, 2 MiB, 0 %, 45
+3, 2 MiB, 0 %, 48
+=== git: 04adc17e2149eaccc08bd982709a886d6c2da7cc 0 dirty
+gpu-lock: released (status 0)

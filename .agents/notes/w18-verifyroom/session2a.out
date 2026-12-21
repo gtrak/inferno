@@ -1,0 +1,86 @@
+gpu-lock: acquired whole box (2026-12-21T13:55:14+00:00, busiest card 2 MiB)
+=== session2a open trunk=68010cd9f4e7270d5c9c081903dcc45cd4c58625 load=0.72 0.85 0.79 2026-12-21T13:55:14Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4335        2329           0       58333       59863
+MemTotal:       65739564 kB
+MemFree:         2385292 kB
+Buffers:            3032 kB
+Cached:         58861684 kB
+0, 2 MiB, 0 %, 36
+1, 2 MiB, 0 %, 31
+2, 2 MiB, 0 %, 34
+3, 2 MiB, 0 %, 36
+=== ctl sha
+1d51ff9ace0c1313bac65e23b5a68449c06fba57ad100c016461f26ed7b557d8  /tmp/w18-verifyroom/ctl/perfbench
+f12be7f544334be0a00cf30d96b18f2bb7403a7331869cb0fc49753315b88e8a  /tmp/w18-verifyroom/ctl/mtp_verify
+b3c2aa11a2f11bf836538a3a79921eedef166cfdd55d5580baef37d25559f308  /tmp/w18-verifyroom/ctl/mtp_measure
+f523118e356fc920634d451c6d66ba0952199690b0dd25a7c561c222018ca4fe  /tmp/w18-verifyroom/ctl/real_determinism
+=== arm sha
+019d000a5b1148fa8d5d6997e4e05bc4b78626ffa7a645392d65ba15211ebafa  /tmp/w18-verifyroom/arm/perfbench
+96d021985b98a94ac2a2fc9a6a5b120f3a01c17bed58e6e2037f4e304d18d5d2  /tmp/w18-verifyroom/arm/mtp_verify
+f9b963e2ade70ed37a3a8067905ebf1758a4645e6db5747fed017a003a2c8a48  /tmp/w18-verifyroom/arm/mtp_measure
+61e997d7cd1487824bded1ab3f75eb9eb2e9adb25e5ab6cc2bd860d9f3459b03  /tmp/w18-verifyroom/arm/real_determinism
+=== shards
+47615de4117aca3894304b970eb99109a3a0af0358bfa6a4196ed9de4780b13f  /tmp/w18-verifyroom/tests/test_elementwise_shard
+b0cac1282f2acf37d39dc74e34ae97f5fad915cff73d797047a6758b9d8015c0  /tmp/w18-verifyroom/tests/test_gdn_shard
+6cfd1f7d2bf4d9e5a2d71fc6c46276fc78ee6e23c632159ff6fa0ab2e6e3dff2  /tmp/w18-verifyroom/tests/test_gemv_shard
+56a6e0ab264b5101aa22228288e8f76dd8809a091fe5a9c01c38b98d35fce560  /tmp/w18-verifyroom/tests/test_moe_shard
+=== git: 64ea7cadbec52941be1967209f098844e7105aaa 0 dirty
+=== diag ctl: mtp_verify k=2 STEPS=96 skip=98 family+gaps load=0.72 0.85 0.79 2026-12-21T13:55:15Z
+diag_ctl exit=0
+=== diag arm: mtp_verify k=2 STEPS=96 skip=98 family+gaps load=1.35 1.14 0.92 2026-12-21T13:57:07Z
+diag_arm exit=0
+layer cost families rank=2 recorded_forward=99 launches=256 issued=256 dropped=0 untimed=0
+layer cost families rank=3 recorded_forward=99 launches=302 issued=302 dropped=0 untimed=0
+layer cost families rank=0 recorded_forward=99 launches=352 issued=352 dropped=0 untimed=0
+layer cost families rank=1 recorded_forward=99 launches=298 issued=298 dropped=0 untimed=0
+layer cost families rank=0 recorded_forward=99 launches=352 issued=352 dropped=0 untimed=0
+layer cost families rank=3 recorded_forward=99 launches=302 issued=302 dropped=0 untimed=0
+layer cost families rank=1 recorded_forward=99 launches=298 issued=298 dropped=0 untimed=0
+layer cost families rank=2 recorded_forward=99 launches=256 issued=256 dropped=0 untimed=0
+rank 0: step 31.300 ms unassisted; verify 3 rows 26.958 ms; wrong-draft verify 27.964 ms + refill 0.137 ms; digests 0 control positions, 79 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+rank 0: step 31.075 ms unassisted; verify 3 rows 26.656 ms; wrong-draft verify 27.553 ms + refill 0.137 ms; digests 0 control positions, 79 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+=== gate: kernel shard gemv (device 2) load=1.22 1.17 0.96 2026-12-21T13:59:11Z
+/tmp/w18-verifyroom/session2a.sh: line 61: 301252 Aborted                    (core dumped) timeout 900 env CUDA_VISIBLE_DEVICES=2 "$TESTS/test_gemv_shard" > "$LOGS/test_gemv_shard.log" 2>&1
+test_gemv_shard exit=134 ???:?:?: 0x2b94744 in ??? (???)
+FAIL (TestUnexpectedResult)
+FAIL (TestExpectedEqual)
+FAIL (TestExpectedEqual)
+FAIL (TestExpectedEqual)
+FAIL (TestExpectedEqual)
+FAIL (TestExpectedEqual)
+FAIL (TestExpectedEqual)
+FAIL (TestExpectedEqual)
+FAIL (TestExpectedEqual)
+33/58 kernels.gemv.test.the shared-band bf16 rows gemv is bit-identical to one launch per row...    q8 rows shared bf16 1536x640 rows=2: 0 of 3072 words differ
+    q8 rows shared bf16 1536x640 rows=4: 0 of 6144 words differ
+    q8 rows shared bf16 1536x640 rows=5: 0 of 7680 words differ
+    q8 rows shared bf16 1536x640 rows=6: 0 of 9216 words differ
+    q8 rows shared bf16 1536x640 rows=9: 0 of 13824 words differ
+    q8 rows shared bf16 200x128 rows=3: 0 of 600 words differ
+    q8 rows shared bf16 200x128 rows=9: 0 of 1800 words differ
+/home/gary/dev/inferno/.agents/worktrees/slot-16/core/src/kernels/gemv.zig:11548:36: 0x2dc318d in test.the shared-band bf16 rows gemv is bit-identical to one launch per row (test_gemv_shard)
+=== gate: kernel shard elementwise (device 1) load=1.20 1.17 0.97 2026-12-21T13:59:40Z
+test_elementwise_shard exit=0 All 30 tests passed.
+23/30 kernels.elementwise.test.the row-batched hyper mix is bit-identical to the one-token split, row for row...  hyper mix rows=1: bit-identical to 1 one-token splits
+All 30 tests passed.
+=== gate: kernel shard gdn (device 3) load=1.17 1.16 0.97 2026-12-21T13:59:45Z
+test_gdn_shard exit=0 All 17 tests passed.
+13/17 kernels.gdn.test.the row-batched decode is bit-identical to one launch a row...  gdn_decode_reg_state_rows  tokens=2  0 of 12288 output bits and 0 of 786432 state bits differ
+All 17 tests passed.
+=== gate: kernel shard moe (device 0) load=1.17 1.16 0.97 2026-12-21T13:59:47Z
+test_moe_shard exit=0 35 passed; 1 skipped; 0 failed.
+32/36 kernels.moe.test.the rows route resolver's union table is the host plan's at rows 2, 3, 5 and 9...OK
+=== session2a close load=1.10 1.14 0.97 2026-12-21T14:00:18Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4307        5962           0       54625       59891
+MemTotal:       65739564 kB
+MemFree:         6105336 kB
+Buffers:            3032 kB
+Cached:         55064012 kB
+0, 2 MiB, 3 %, 41
+1, 2 MiB, 0 %, 35
+2, 2 MiB, 0 %, 38
+3, 2 MiB, 0 %, 40
+=== git: 64ea7cadbec52941be1967209f098844e7105aaa 0 dirty
+gpu-lock: released (status 0)

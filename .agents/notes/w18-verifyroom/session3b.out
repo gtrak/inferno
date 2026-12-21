@@ -1,0 +1,48 @@
+gpu-lock: acquired whole box (2026-12-21T14:34:10+00:00, busiest card 2 MiB)
+=== session3b open trunk=68010cd9f4e7270d5c9c081903dcc45cd4c58625 load=0.82 1.29 1.20 2026-12-21T14:34:10Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4202        7161           0       53530       59996
+MemTotal:       65739564 kB
+MemFree:         7336064 kB
+Buffers:            3032 kB
+Cached:         53943256 kB
+0, 2 MiB, 0 %, 40
+1, 2 MiB, 0 %, 37
+2, 2 MiB, 0 %, 40
+3, 2 MiB, 0 %, 42
+f12be7f544334be0a00cf30d96b18f2bb7403a7331869cb0fc49753315b88e8a  /tmp/w18-verifyroom/ctl/mtp_verify
+be953f999217f166ace90779134ee14ae9205007168207af5bf7a5133842a830  /tmp/w18-verifyroom/arm/mtp_verify
+=== git: abb331d3c4495b388fa64075ae15fb489bf526dc 0 dirty
+=== mtp_verify wall ctl_f1 k=2 steps=96 load=0.82 1.29 1.20 2026-12-21T14:34:10Z
+wall_ctl_f1_k2 exit=0 mtp verify gate: k=2, control 96 ids, 32 rounds an arm, 9.9 s wall
+=== mtp_verify wall arm_f1 k=2 steps=96 load=1.04 1.24 1.19 2026-12-21T14:35:57Z
+wall_arm_f1_k2 exit=0 mtp verify gate: k=2, control 96 ids, 32 rounds an arm, 9.8 s wall
+=== mtp_verify wall arm_f2 k=2 steps=96 load=1.16 1.23 1.19 2026-12-21T14:37:52Z
+wall_arm_f2_k2 exit=0 mtp verify gate: k=2, control 96 ids, 32 rounds an arm, 9.8 s wall
+=== mtp_verify wall ctl_f2 k=2 steps=96 load=1.06 1.18 1.17 2026-12-21T14:39:40Z
+wall_ctl_f2_k2 exit=0 mtp verify gate: k=2, control 96 ids, 32 rounds an arm, 9.9 s wall
+=== mtp_verify wall ctl_f3 k=2 steps=96 load=1.18 1.21 1.18 2026-12-21T14:41:27Z
+wall_ctl_f3_k2 exit=0 mtp verify gate: k=2, control 96 ids, 32 rounds an arm, 9.9 s wall
+=== mtp_verify wall arm_f3 k=2 steps=96 load=1.11 1.21 1.18 2026-12-21T14:43:08Z
+wall_arm_f3_k2 exit=0 mtp verify gate: k=2, control 96 ids, 32 rounds an arm, 9.8 s wall
+=== mtp_verify wall ctl_f1 k=1 steps=48 load=1.34 1.36 1.25 2026-12-21T14:44:55Z
+wall_ctl_f1_k1 exit=0 mtp verify gate: k=1, control 48 ids, 24 rounds an arm, 8.1 s wall
+=== mtp_verify wall arm_f1 k=1 steps=48 load=1.08 1.26 1.22 2026-12-21T14:46:41Z
+wall_arm_f1_k1 exit=0 mtp verify gate: k=1, control 48 ids, 24 rounds an arm, 8.1 s wall
+=== mtp_verify wall ctl_f1 k=4 steps=24 load=1.15 1.27 1.23 2026-12-21T14:48:25Z
+wall_ctl_f1_k4 exit=0 mtp verify gate: k=4, control 24 ids, 4 rounds an arm, 6.0 s wall
+=== mtp_verify wall arm_f1 k=4 steps=24 load=1.55 1.43 1.29 2026-12-21T14:50:09Z
+wall_arm_f1_k4 exit=0 mtp verify gate: k=4, control 24 ids, 4 rounds an arm, 6.0 s wall
+=== session3b close load=1.56 1.61 1.39 2026-12-21T14:51:56Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4267        8686           0       51942       59930
+MemTotal:       65739564 kB
+MemFree:         8892708 kB
+Buffers:            3032 kB
+Cached:         52316596 kB
+0, 2 MiB, 0 %, 45
+1, 2 MiB, 0 %, 44
+2, 2 MiB, 0 %, 46
+3, 2 MiB, 0 %, 49
+=== git: abb331d3c4495b388fa64075ae15fb489bf526dc 0 dirty
+gpu-lock: released (status 0)

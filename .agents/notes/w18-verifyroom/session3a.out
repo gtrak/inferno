@@ -1,0 +1,55 @@
+gpu-lock: acquired whole box (2026-12-21T14:28:29+00:00, busiest card 2 MiB)
+=== session3a open trunk=68010cd9f4e7270d5c9c081903dcc45cd4c58625 load=1.16 1.19 1.11 2026-12-21T14:28:29Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4392        6727           0       53775       59806
+MemTotal:       65739564 kB
+MemFree:         6888744 kB
+Buffers:            3032 kB
+Cached:         54193820 kB
+0, 2 MiB, 0 %, 38
+1, 2 MiB, 0 %, 34
+2, 2 MiB, 0 %, 36
+3, 2 MiB, 0 %, 39
+f12be7f544334be0a00cf30d96b18f2bb7403a7331869cb0fc49753315b88e8a  /tmp/w18-verifyroom/ctl/mtp_verify
+96d021985b98a94ac2a2fc9a6a5b120f3a01c17bed58e6e2037f4e304d18d5d2  /tmp/w18-verifyroom/arm1/mtp_verify
+be953f999217f166ace90779134ee14ae9205007168207af5bf7a5133842a830  /tmp/w18-verifyroom/arm/mtp_verify
+f0bee2281af97c873f437cb796745f74ee8688d4e18d940d89463f3255fdf4e8  /tmp/w18-verifyroom/tests/test_gemv_shard
+beb4b8d661ebb4462e9bf388c5e8320cef35bc112ec1c53125605866cd2e2349  /tmp/w18-verifyroom/tests/test_elementwise_shard
+=== git: 04adc17e2149eaccc08bd982709a886d6c2da7cc 5 dirty
+=== gate: gemv shard (device 2) load=1.16 1.19 1.11 2026-12-21T14:28:29Z
+gemv exit=1 46 passed; 4 skipped; 9 failed.
+    q8 rows f32x split 640x6144 rows=5: 0 of 3200 words differ
+    q8 rows f32x split 512x2560 rows=3: 0 of 1536 words differ
+    q8 rows f32x split 512x2560 rows=9: 0 of 4608 words differ
+    q8 rows f32x split 200x128 rows=3: 0 of 600 words differ
+38/59 kernels.gemv.test.the shared-band head gemv is bit-identical to one launch a row...    q8 rows shared 512x2560 rows=2: 0 of 1024 words differ (row0 first: 2.05824e5 vs 2.05824e5)
+    q8 rows shared 512x2560 rows=3: 0 of 1536 words differ (row0 first: 6.144e3 vs 6.144e3)
+    q8 rows shared 512x2560 rows=4: 0 of 2048 words differ (row0 first: 1.015808e6 vs 1.015808e6)
+    q8 rows shared 512x2560 rows=5: 0 of 2560 words differ (row0 first: -7.33184e5 vs -7.33184e5)
+    q8 rows shared 512x2560 rows=6: 0 of 3072 words differ (row0 first: -3.13344e5 vs -3.13344e5)
+    q8 rows shared 512x2560 rows=9: 0 of 4608 words differ (row0 first: -9.5232e4 vs -9.5232e4)
+    q8 rows shared 200x128 rows=3: 0 of 600 words differ (row0 first: -1.52576e5 vs -1.52576e5)
+    q8 rows shared 200x128 rows=9: 0 of 1800 words differ (row0 first: 6.656e4 vs 6.656e4)
+=== gate: elementwise shard (device 1) load=1.17 1.19 1.12 2026-12-21T14:29:23Z
+elementwise exit=0 All 30 tests passed.
+  hyper mix rows=3: bit-identical to 3 one-token splits
+All 30 tests passed.
+=== diag arm1: mtp_verify k=2 STEPS=96 skip=98 family+gaps (item1 only) load=1.16 1.18 1.11 2026-12-21T14:29:28Z
+diag_arm1 exit=0
+=== diag arm2: mtp_verify k=2 STEPS=96 skip=98 family+gaps (items 1+2+3) load=1.24 1.33 1.18 2026-12-21T14:31:31Z
+diag_arm2 exit=0
+rank 0: step 30.779 ms unassisted; verify 3 rows 26.590 ms; wrong-draft verify 27.575 ms + refill 0.137 ms; digests 0 control positions, 79 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+rank 0: step 30.949 ms unassisted; verify 3 rows 26.297 ms; wrong-draft verify 27.336 ms + refill 0.137 ms; digests 0 control positions, 79 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+=== session3a close load=1.30 1.45 1.25 2026-12-21T14:33:29Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4257        7118           0       53519       59941
+MemTotal:       65739564 kB
+MemFree:         7289040 kB
+Buffers:            3032 kB
+Cached:         53931564 kB
+0, 2 MiB, 0 %, 42
+1, 2 MiB, 0 %, 40
+2, 2 MiB, 0 %, 42
+3, 2 MiB, 0 %, 44
+=== git: 04adc17e2149eaccc08bd982709a886d6c2da7cc 5 dirty
+gpu-lock: released (status 0)

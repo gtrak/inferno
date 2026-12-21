@@ -1,0 +1,136 @@
+
+== room table trunk 68010cd (session 2a ctl) (/tmp/w18-verifyroom/logs/diag_ctl_s2.log)
+family/kernel                                  family                n      brk      net       MB   floor    room    GB/s  %ceil
+gemv_q8_rows_shared_f16                        gdn                 108    5.946    5.638   2205.9   4.651  +0.987   391.2  82.5%
+gemv_nvfp4_f32_split_grouped_gate_up_rows      routed_experts       48    4.646    4.509   1979.6   4.174  +0.335   439.0  92.6%
+gemv_nvfp4_f32_split_grouped_rows              routed_experts       48    2.497    2.360    989.8   2.087  +0.273   419.4  88.4%
+ew_hyper_up_bf16_rows_streams4                 hyper_read           97    2.469    2.193    635.7   1.340  +0.852   289.9  61.1%
+ew_hyper_down_bf16_rows3                       hyper_read           97    2.112    1.836    643.6   1.357  +0.479   350.7  73.9%
+gemv_q8_rows_shared_f32_f16                    inputs                4    1.519    1.508    168.9   0.356  +1.152   112.0  23.6%
+gemv_q8_rows_f32x_f16                          shared_expert        60    1.562    1.391    284.1   0.599  +0.792   204.2  43.1%
+gdn_decode_reg_state_rows                      gdn                  36    1.317    1.214    226.5   0.478  +0.737   186.5  39.3%
+gemv_q8_qsplit_f32x_shared_rows2_f16           qsa_projections      12    1.051    1.017    401.1   0.846  +0.171   394.5  83.2%
+gemv_q8_pair_f32x_rows_split_f16               shared_expert        48    0.874    0.737    167.1   0.352  +0.385   226.7  47.8%
+moe_router_rows_topk                           router               48    0.760    0.623    125.8   0.265  +0.358   201.9  42.6%
+gemv_bf16_rows_split                           gdn                  36    0.358    0.255     17.7   0.037  +0.218    69.3  14.6%
+attn_prefill_row                               qsa_attention        36    0.352    0.249     50.3   0.106  +0.143   201.8  42.5%
+indexer_project_staged                         indexer              12    0.264    0.230     39.3   0.083  +0.147   171.1  36.1%
+ew_hyper_norm_bf16_rows                        hyper_read           97    0.462    0.186     11.9   0.025  +0.160    64.2  13.5%
+model_moe_combine                              routed_experts       48    0.320    0.183     14.7   0.031  +0.152    80.5  17.0%
+gemv_q8_rows_f32x_split_f16                    qsa_projections      24    0.241    0.173     33.4   0.070  +0.102   193.6  40.8%
+ple_project_bf16_tiled                         ple                   2    0.164    0.158      0.0   0.000  +0.158     0.0   0.0%
+model_gdn_decode_prologue_rows                 gdn                  36    0.187    0.084      0.0   0.000  +0.084     0.0   0.0%
+indexer_group_topk                             indexer              12    0.092    0.058      0.0   0.000  +0.058     0.0   0.0%
+moe_silu_mul                                   shared_expert        48    0.175    0.038      0.0   0.000  +0.038     0.0   0.0%
+moe_route_resolve                              router               48    0.175    0.038      0.0   0.000  +0.038     0.0   0.0%
+ew_argmax_partials                             inputs               12    0.071    0.037      0.0   0.000  +0.037     0.0   0.0%
+model_gather_key_value_bf16                    qsa_attention        36    0.136    0.033      0.0   0.000  +0.033     0.0   0.0%
+TOTAL (4-rank sum; head band overcounts wall 3x)                    1208   28.375   24.932   7995.6  16.858  +8.075   320.7  67.6%
+ recorded forward device_ms per rank: {2: (5.98, 99), 3: (7.11, 99), 0: (8.38, 99), 1: (6.9, 99)} sum 28.37
+
+== room table trunk 68010cd (session 1 ctl) (/tmp/w18-verifyroom/logs/diag_ctl_k2.log)
+family/kernel                                  family                n      brk      net       MB   floor    room    GB/s  %ceil
+gemv_q8_rows_shared_f16                        gdn                 108    5.933    5.625   2205.9   4.651  +0.974   392.2  82.7%
+gemv_nvfp4_f32_split_grouped_gate_up_rows      routed_experts       48    4.653    4.516   1979.6   4.174  +0.342   438.3  92.4%
+gemv_nvfp4_f32_split_grouped_rows              routed_experts       48    2.491    2.354    989.8   2.087  +0.267   420.4  88.6%
+ew_hyper_up_bf16_rows_streams4                 hyper_read           97    2.471    2.195    635.7   1.340  +0.854   289.7  61.1%
+ew_hyper_down_bf16_rows3                       hyper_read           97    2.109    1.833    643.6   1.357  +0.476   351.2  74.1%
+gemv_q8_rows_shared_f32_f16                    inputs                4    1.516    1.505    168.9   0.356  +1.149   112.2  23.7%
+gemv_q8_rows_f32x_f16                          shared_expert        60    1.548    1.377    284.1   0.599  +0.778   206.3  43.5%
+gdn_decode_reg_state_rows                      gdn                  36    1.313    1.210    226.5   0.478  +0.733   187.1  39.5%
+gemv_q8_qsplit_f32x_shared_rows2_f16           qsa_projections      12    1.059    1.025    401.1   0.846  +0.179   391.4  82.5%
+gemv_q8_pair_f32x_rows_split_f16               shared_expert        48    0.874    0.737    167.1   0.352  +0.385   226.7  47.8%
+moe_router_rows_topk                           router               48    0.754    0.617    125.8   0.265  +0.352   203.9  43.0%
+gemv_bf16_rows_split                           gdn                  36    0.357    0.254     17.7   0.037  +0.217    69.6  14.7%
+attn_prefill_row                               qsa_attention        36    0.352    0.249     50.3   0.106  +0.143   201.8  42.5%
+indexer_project_staged                         indexer              12    0.264    0.230     39.3   0.083  +0.147   171.1  36.1%
+ew_hyper_norm_bf16_rows                        hyper_read           97    0.484    0.208     11.9   0.025  +0.182    57.4  12.1%
+model_moe_combine                              routed_experts       48    0.327    0.190     14.7   0.031  +0.159    77.5  16.3%
+gemv_q8_rows_f32x_split_f16                    qsa_projections      24    0.243    0.175     33.4   0.070  +0.104   191.4  40.4%
+ple_project_bf16_tiled                         ple                   2    0.162    0.156      0.0   0.000  +0.156     0.0   0.0%
+model_gdn_decode_prologue_rows                 gdn                  36    0.191    0.088      0.0   0.000  +0.088     0.0   0.0%
+indexer_group_topk                             indexer              12    0.092    0.058      0.0   0.000  +0.058     0.0   0.0%
+ew_argmax_partials                             inputs               12    0.076    0.042      0.0   0.000  +0.042     0.0   0.0%
+moe_route_resolve                              router               48    0.178    0.041      0.0   0.000  +0.041     0.0   0.0%
+moe_silu_mul                                   shared_expert        48    0.175    0.038      0.0   0.000  +0.038     0.0   0.0%
+model_gather_key_value_bf16                    qsa_attention        36    0.136    0.033      0.0   0.000  +0.033     0.0   0.0%
+TOTAL (4-rank sum; head band overcounts wall 3x)                    1208   28.358   24.915   7995.6  16.858  +8.058   320.9  67.7%
+ recorded forward device_ms per rank: {0: (8.35, 99), 2: (6.0, 99), 3: (7.12, 99), 1: (6.89, 99)} sum 28.36
+
+== family delta trunk -> final arm2
+kernel                                          n_a    a_net    b_net    d_net
+ew_argmax_pairs                                  12    0.018    0.014   -0.004
+ew_hyper_down_bf16_rows3                         97    1.836    1.824   -0.012
+ew_hyper_norm_bf16_rows                          97    0.186    0.182   -0.004
+ew_hyper_up_bf16_rows3_streams4                   0    0.000    2.036   +2.036
+ew_hyper_up_bf16_rows_streams4                   97    2.193    0.000   -2.193
+gemv_bf16_rows_split                             36    0.255    0.253   -0.002
+gemv_nvfp4_f32_split_grouped_gate_up_rows        48    4.509    4.539   +0.030
+gemv_nvfp4_f32_split_grouped_rows                48    2.360    2.364   +0.004
+gemv_q8_pair_f32x_rows_split_f16                 48    0.737    0.739   +0.002
+gemv_q8_qsplit_f32x_shared_rows2_f16             12    1.017    1.019   +0.002
+gemv_q8_rows_f32x_f16                            60    1.391    0.000   -1.391
+gemv_q8_rows_f32x_shared_rows2_f16                0    0.000    1.235   +1.235
+gemv_q8_rows_f32x_split_f16                      24    0.173    0.174   +0.001
+gemv_q8_rows_shared_f16                         108    5.638    0.000   -5.638
+gemv_q8_rows_shared_f32_f16                       4    1.508    1.503   -0.005
+gemv_q8_rows_shared_m3_16_f16                     0    0.000    3.821   +3.821
+gemv_q8_rows_shared_m3_f16                        0    0.000    1.419   +1.419
+model_cast_f32_bf16                              13    0.003    0.001   -0.002
+model_gdn_decode_prologue_rows                   36    0.084    0.073   -0.011
+model_moe_combine                                48    0.183    0.188   +0.005
+moe_convert_f32_rows                              4    0.018    0.006   -0.012
+moe_route_resolve                                48    0.038    0.051   +0.013
+ple_cast_rows                                     1    0.010    0.007   -0.003
+ple_conv_apply                                    1    0.003    0.002   -0.001
+ple_norm_conv                                     1    0.014    0.012   -0.002
+ple_project_bf16_tiled                            2    0.158    0.157   -0.001
+rope_apply_rotary_pair                           12    0.023    0.022   -0.001
+total                                                 24.932   24.218   -0.714
+
+== family delta arm1 (item1) -> arm2 (items 2+3)
+kernel                                          n_a    a_net    b_net    d_net
+ew_argmax_pairs                                  12    0.025    0.014   -0.011
+ew_argmax_partials                               12    0.035    0.038   +0.003
+ew_hyper_down_bf16_rows3                         97    1.821    1.824   +0.003
+ew_hyper_norm_bf16_rows                          97    0.191    0.182   -0.009
+ew_hyper_up_bf16_rows3_streams4                   0    0.000    2.036   +2.036
+ew_hyper_up_bf16_rows_streams4                   97    2.206    0.000   -2.206
+gdn_decode_reg_state_rows                        36    1.217    1.214   -0.003
+gemv_bf16_rows_split                             36    0.256    0.253   -0.003
+gemv_nvfp4_f32_split_grouped_gate_up_rows        48    4.514    4.539   +0.025
+gemv_nvfp4_f32_split_grouped_rows                48    2.355    2.364   +0.009
+gemv_q8_pair_f32x_rows_split_f16                 48    0.741    0.739   -0.002
+gemv_q8_qsplit_f32x_shared_rows2_f16             12    1.016    1.019   +0.003
+gemv_q8_rows_f32x_f16                            60    1.367    0.000   -1.367
+gemv_q8_rows_f32x_shared_rows2_f16                0    0.000    1.235   +1.235
+gemv_q8_rows_f32x_split_f16                      24    0.175    0.174   -0.001
+gemv_q8_rows_shared_f32_f16                       4    1.500    1.503   +0.003
+gemv_q8_rows_shared_m3_16_f16                    72    3.832    3.821   -0.011
+gemv_q8_rows_shared_m3_f16                       36    1.411    1.419   +0.008
+model_cast_f32_bf16                              13    0.003    0.001   -0.002
+model_gdn_decode_prologue_rows                   36    0.058    0.073   +0.015
+model_moe_combine                                48    0.178    0.188   +0.010
+moe_convert_f32_rows                              4    0.004    0.006   +0.002
+moe_route_resolve                                48    0.042    0.051   +0.009
+ple_cast_rows                                     1    0.006    0.007   +0.001
+ple_conv_apply                                    1    0.001    0.002   +0.001
+ple_gate                                          1    0.017    0.015   -0.002
+ple_norm_conv                                     1    0.014    0.012   -0.002
+ple_project_bf16_tiled                            2    0.156    0.157   +0.001
+rope_apply_rotary_pair                           12    0.021    0.022   +0.001
+total                                                 24.472   24.218   -0.254
+
+== mtp_verify walls (ms, medians of 4 ranks)
+ k=2 C-A ctl=ctl_f1 26.710 arm=arm_f1 26.028 arm-ctl=-0.682 per-rank {0: -0.698, 1: -0.651, 2: -0.734, 3: -0.676} step ctl 30.99 arm 31.20
+ k=2 A-C ctl=arm_f2 26.131 arm=ctl_f2 26.848 arm-ctl=+0.717 per-rank {0: 0.7, 1: 0.73, 2: 0.754, 3: 0.738} step ctl 30.75 arm 31.20
+Traceback (most recent call last):
+  File "/tmp/w18-verifyroom/parse_all.py", line 165, in <module>
+    walls()
+    ~~~~~^^
+  File "/tmp/w18-verifyroom/parse_all.py", line 122, in walls
+    mc, ma = statistics.median(cv.values()), statistics.median(av.values())
+                                             ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^
+  File "/usr/lib/python3.14/statistics.py", line 343, in median
+    raise StatisticsError("no median for empty data")
+statistics.StatisticsError: no median for empty data
