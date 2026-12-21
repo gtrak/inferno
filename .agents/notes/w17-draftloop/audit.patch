@@ -1,0 +1,30 @@
+diff --git a/core/src/model/loaded.zig b/core/src/model/loaded.zig
+index 0000000..0000000 100644
+--- a/core/src/model/loaded.zig
++++ b/core/src/model/loaded.zig
+@@ -85,6 +85,7 @@ const cuda_context = @import("../hw/api.zig").cuda_context;
+ const cuda_driver = @import("../hw/api.zig").cuda_driver;
+ const collective = @import("collective.zig");
+ const dense_int8 = @import("../weights/dense_int8.zig");
++const kernel_audit = @import("../hw/kernel_audit.zig");
+ const device = @import("../hw/api.zig").load_session;
+ const config_bridge = @import("config_bridge.zig");
+ const exec = @import("exec.zig");
+@@ -9174,6 +9175,8 @@ pub fn draftStep(
+         if (self.exec_model.draft_scratch != null) {
+             report.position = self.exec_model.draft_cursor;
+             report.next_position = report.position + 1;
++            kernel_audit.beginStep(1);
++            var mod_timer = try std.time.Timer.start();
+             self.exec_model.draftStep(token) catch |err| {
+                 self.invalidateSequence(slot);
+                 return switch (err) {
+@@ -9183,6 +9186,8 @@ pub fn draftStep(
+                     else => err,
+                 };
+             };
++            const mod_ns = mod_timer.read();
++            kernel_audit.endStep(1, mod_ns);
+             report.draft_ns = timer.lap();
+             if (report.next_position != self.exec_model.draft_cursor) {
+                 self.invalidateSequence(slot);

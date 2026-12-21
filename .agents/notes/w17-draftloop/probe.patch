@@ -1,0 +1,68 @@
+diff --git a/host/tests/mtp_draft.rs b/host/tests/mtp_draft.rs
+index d410c1c..ee65ff4 100644
+--- a/host/tests/mtp_draft.rs
++++ b/host/tests/mtp_draft.rs
+@@ -42,7 +42,7 @@
+ 
+ use std::path::PathBuf;
+ use std::sync::mpsc::{Receiver, Sender, channel};
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+ 
+ use inferno_host::engine::loaded::DraftReport;
+ use inferno_host::engine::mtp::MTP_K_MAX;
+@@ -208,6 +208,9 @@ struct RankDraft {
+     band_ns: Vec<u64>,
+     elapsed_ns: Vec<u64>,
+     prompt_len: usize,
++    /// TEMP W17-DRAFTLOOP probe: wall per counted position of one
++    /// `draft_advance` + one `draft_step`, from a drained stream.
++    probe_ns: Vec<u64>,
+ }
+ 
+ impl RankThread<'_> {
+@@ -220,6 +223,7 @@ impl RankThread<'_> {
+             band_ns: Vec::new(),
+             elapsed_ns: Vec::new(),
+             prompt_len: 0,
++            probe_ns: Vec::new(),
+         };
+         let failure = self.arms(&mut gate, prompt, counted).err();
+         (gate, failure)
+@@ -298,9 +302,19 @@ impl RankThread<'_> {
+             sequence
+                 .seed_draft(0, position)
+                 .map_err(|error| format!("rank {rank}: the seed failed at {index}: {error}"))?;
++            let probe = std::env::var("INFERNO_MTP_PROBE").is_ok_and(|v| v == "1");
++            let probe_started = Instant::now();
++            if probe {
++                let _advance: DraftReport = sequence
++                    .draft_advance(token)
++                    .map_err(|error| format!("rank {rank}: a draft advance failed at {index}: {error}"))?;
++            }
+             let (draft_id, report): (u32, DraftReport) = sequence
+                 .draft_step(token)
+                 .map_err(|error| format!("rank {rank}: a draft step failed at {index}: {error}"))?;
++            if probe {
++                gate.probe_ns.push(probe_started.elapsed().as_nanos() as u64);
++            }
+             if report.next_token != draft_id {
+                 return Err(format!(
+                     "rank {rank}: the draft report says {} and the id is {draft_id}",
+@@ -315,6 +329,16 @@ impl RankThread<'_> {
+             token = target_next;
+         }
+         sequence.close();
++        if let Some(last) = gate.probe_ns.iter().min() {
++            eprintln!(
++                "PROBE rank {} advance+step wall median {:.4} ms min {:.4} max {:.4} n {}",
++                gate.rank,
++                median_ns(&gate.probe_ns) / 1e6,
++                *last as f64 / 1e6,
++                gate.probe_ns.iter().max().copied().unwrap_or(0) as f64 / 1e6,
++                gate.probe_ns.len(),
++            );
++        }
+         Ok(())
+     }
+ }
