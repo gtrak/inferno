@@ -1,0 +1,178 @@
+gpu-lock: acquired whole box (2026-12-21T21:47:47+00:00, busiest card 2 MiB)
+=== W19-HC8FLIP gates batch start 2026-12-21T21:47:47Z
+=== tree c104760dc529697e19fdf060fe51c4084644fff0 status_lines=2 load=0.64 1.30 1.35 1/761 624419
+f360b331302242d8235cee0ef93685ac00123e0c867ee02b6f26debe49c782d0  /tmp/w19-hc8flip/bin/qualitygate
+5c56931c9fd8f510c66051c5faa7d2280885390dfce0a1057e63d193e66e564b  /tmp/w19-hc8flip/bin/perfbench
+3de33afd790e82753d0a1e532214d5007bbce70c9cba5c607caab39a0087f9a8  /tmp/w19-hc8flip/bin/mtp_verify
+6b90cc0f5fc524d78b55ef2c5241bf31832969a55742f4bbcd914a7cb3dca4ac  /tmp/w19-hc8flip/bin/real_determinism
+               total        used        free      shared  buff/cache   available
+Mem:           64198        3990       23453           0       37451       60208
+MemTotal:       65739564 kB MemFree:        24016384 kB MemAvailable:   61653568 kB Buffers:            3028 kB Cached:         37472772 kB 
+0, 2 MiB, 0 %, 36
+1, 2 MiB, 0 %, 31
+2, 2 MiB, 0 %, 33
+3, 2 MiB, 0 %, 38
+
+=== 1. smoke: INFERNO_HYPER_HC8=off, 4 chunks 2026-12-21T21:47:47Z
+smoke-off exit=0
+KLD mean 0.08165  median 0.00428  p99 1.2005  max 2.8690
+wall 428 s (load 291 s; warm-up 0 forwards 0 s; scored 118 s at 29.49 s/chunk, of which prefill 116 s and KLD 0 s on 24 threads); 213038 cold expert fetches
+BELOW THE BAR: KLD mean 0.08165 against basalt's 0.05568 (0.02597 outside), same top-1 93.82% against 92.26%, ln(PPL/base) 0.01255 against their 0.00491 (PPL 2.0631 over base 2.0373, 4 chunks at T 66)
+smoke off-hc8: 63091 B  matches first 63091 B of /home/gary/dev/inferno/.agents/worktrees/slot-15/.agents/notes/w19-optset/recorded/rows-brn.tsv.gz: True  md5 42bca7a18bdbd8594528e631fff9da69  (recorded prefix md5 42bca7a18bdbd8594528e631fff9da69)
+
+=== 2. smoke: default env (hc8 down), 4 chunks 2026-12-21T21:55:00Z
+smoke-default exit=0
+KLD mean 0.07579  median 0.00425  p99 0.9462  max 2.1133
+wall 424 s (load 299 s; warm-up 0 forwards 0 s; scored 106 s at 26.50 s/chunk, of which prefill 104 s and KLD 0 s on 24 threads); 212926 cold expert fetches
+BELOW THE BAR: KLD mean 0.07579 against basalt's 0.05568 (0.02011 outside), same top-1 94.12% against 92.26%, ln(PPL/base) 0.00316 against their 0.00491 (PPL 2.0438 over base 2.0373, 4 chunks at T 66)
+smoke default-hc8: 63093 B  matches first 63093 B of /home/gary/dev/inferno/.agents/worktrees/slot-15/.agents/notes/w19-optset/rows-brn-down.tsv.gz: True  md5 ef5fb6056590d0facd9046441caa5110  (recorded prefix md5 ef5fb6056590d0facd9046441caa5110)
+
+=== 3. real_determinism 16384 x2, default env (flipped) 2026-12-21T22:02:08Z
+det-default exit=0
+determinism: forward 55.912 s (16384 tokens), device top-1 279, ROW-DIGEST 101c439098961068
+determinism: forward 45.403 s (16384 tokens), device top-1 279, ROW-DIGEST 101c439098961068
+determinism: runs 0/1: 0 of 248320 logits values differ, max |d| 0.000000e0, first at None
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 448.90s
+
+=== 4. real_determinism 16384 x2, INFERNO_HYPER_HC8=off 2026-12-21T22:09:37Z
+det-off exit=0
+determinism: forward 53.103 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+determinism: forward 45.409 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+determinism: runs 0/1: 0 of 248320 logits values differ, max |d| 0.000000e0, first at None
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 442.57s
+
+=== 5. paired decode bursts (64 steps, 6 samples + 1 warmup, ids on) 2026-12-21T22:17:00Z
+=== decode ctl1 load=1.07 1.12 1.20 2026-12-21T22:17:00Z
+MemTotal:       65739564 kB MemFree:         2295672 kB MemAvailable:   61861196 kB Buffers:            3028 kB Cached:         59401440 kB 
+decode ctl1 exit=0
+decode: median 1165.410 ms, p10 1164.996 ms, p90 1167.103 ms over 6 samples
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.1 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+  ids64 lines=3
+=== decode arm1 load=1.29 1.15 1.20 2026-12-21T22:19:03Z
+MemTotal:       65739564 kB MemFree:         2677940 kB MemAvailable:   61730816 kB Buffers:            3028 kB Cached:         58888636 kB 
+decode arm1 exit=0
+decode: median 1140.225 ms, p10 1139.615 ms, p90 1142.096 ms over 6 samples
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 17.7 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+  ids64 lines=6
+=== decode ctl2 load=1.21 1.22 1.21 2026-12-21T22:21:07Z
+MemTotal:       65739564 kB MemFree:         1824276 kB MemAvailable:   61863436 kB Buffers:            3028 kB Cached:         59874964 kB 
+decode ctl2 exit=0
+decode: median 1167.103 ms, p10 1166.218 ms, p90 1168.653 ms over 6 samples
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.1 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+  ids64 lines=5
+=== decode arm2 load=1.16 1.24 1.22 2026-12-21T22:23:06Z
+MemTotal:       65739564 kB MemFree:         2654872 kB MemAvailable:   61703992 kB Buffers:            3028 kB Cached:         58884840 kB 
+decode arm2 exit=0
+decode: median 1140.761 ms, p10 1139.224 ms, p90 1141.911 ms over 6 samples
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 17.7 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+  ids64 lines=6
+
+=== 6. mtp_verify identity k=3, guard bands ON, default env 2026-12-21T22:25:06Z
+verify-identity-k3 exit=0
+rank 0: step 80.577 ms unassisted; verify 4 rows 29.273 ms; wrong-draft verify 100.702 ms + refill 0.136 ms; digests 25 control positions, 13 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+rank 1: step 87.267 ms unassisted; verify 4 rows 35.758 ms; wrong-draft verify 107.579 ms + refill 0.106 ms; digests 25 control positions, 13 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+rank 2: step 93.305 ms unassisted; verify 4 rows 42.499 ms; wrong-draft verify 113.053 ms + refill 0.080 ms; digests 25 control positions, 13 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+rank 3: step 87.701 ms unassisted; verify 4 rows 37.213 ms; wrong-draft verify 108.793 ms + refill 0.103 ms; digests 25 control positions, 13 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 110.39s
+
+=== 7. paired mtp_verify walls k=1/2/4, STEPS=96, DIGEST=0, 3 interleaved pairs 2026-12-21T22:26:56Z
+=== verify ctl-p1 k=1 load=1.39 1.34 1.27 2026-12-21T22:26:56Z
+MemTotal:       65739564 kB MemFree:         2442912 kB MemAvailable:   61826716 kB Buffers:            3028 kB Cached:         59219932 kB 
+verify ctl-p1 k=1 exit=0
+rank 0: step 53.906 ms unassisted; verify 2 rows 22.602 ms; wrong-draft verify 23.488 ms + refill 0.136 ms; digests 0 control positions, 143 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 119.88s
+=== verify arm-p1 k=1 load=1.19 1.35 1.29 2026-12-21T22:28:56Z
+MemTotal:       65739564 kB MemFree:         2445156 kB MemAvailable:   61726276 kB Buffers:            3028 kB Cached:         59117568 kB 
+verify arm-p1 k=1 exit=0
+rank 0: step 68.465 ms unassisted; verify 2 rows 22.094 ms; wrong-draft verify 52.104 ms + refill 0.139 ms; digests 0 control positions, 143 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 114.24s
+=== verify ctl-p2 k=1 load=1.50 1.44 1.33 2026-12-21T22:30:50Z
+MemTotal:       65739564 kB MemFree:         2470320 kB MemAvailable:   61768692 kB Buffers:            3028 kB Cached:         59134972 kB 
+verify ctl-p2 k=1 exit=0
+rank 0: step 49.370 ms unassisted; verify 2 rows 22.619 ms; wrong-draft verify 23.467 ms + refill 0.136 ms; digests 0 control positions, 143 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 113.06s
+=== verify arm-p2 k=1 load=2.22 1.73 1.45 2026-12-21T22:32:44Z
+MemTotal:       65739564 kB MemFree:         2796896 kB MemAvailable:   61744492 kB Buffers:            3028 kB Cached:         58783436 kB 
+verify arm-p2 k=1 exit=0
+rank 0: step 58.501 ms unassisted; verify 2 rows 22.089 ms; wrong-draft verify 48.614 ms + refill 0.138 ms; digests 0 control positions, 143 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 118.57s
+=== verify ctl-p3 k=1 load=2.36 2.00 1.59 2026-12-21T22:34:42Z
+MemTotal:       65739564 kB MemFree:         3396876 kB MemAvailable:   61760484 kB Buffers:            3028 kB Cached:         58199336 kB 
+verify ctl-p3 k=1 exit=0
+rank 0: step 50.893 ms unassisted; verify 2 rows 22.624 ms; wrong-draft verify 23.481 ms + refill 0.137 ms; digests 0 control positions, 143 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 118.62s
+=== verify arm-p3 k=1 load=2.47 2.17 1.71 2026-12-21T22:36:41Z
+MemTotal:       65739564 kB MemFree:         3715008 kB MemAvailable:   61685656 kB Buffers:            3028 kB Cached:         57806484 kB 
+verify arm-p3 k=1 exit=0
+rank 0: step 58.061 ms unassisted; verify 2 rows 22.007 ms; wrong-draft verify 48.709 ms + refill 0.138 ms; digests 0 control positions, 143 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 120.34s
+=== verify ctl-p1 k=2 load=1.85 2.16 1.78 2026-12-21T22:38:41Z
+MemTotal:       65739564 kB MemFree:         3810872 kB MemAvailable:   61649472 kB Buffers:            3028 kB Cached:         57735992 kB 
+verify ctl-p1 k=2 exit=0
+rank 0: step 48.781 ms unassisted; verify 3 rows 25.909 ms; wrong-draft verify 51.376 ms + refill 0.137 ms; digests 0 control positions, 79 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 112.51s
+=== verify arm-p1 k=2 load=2.04 2.08 1.79 2026-12-21T22:40:34Z
+MemTotal:       65739564 kB MemFree:         4436684 kB MemAvailable:   61697044 kB Buffers:            3028 kB Cached:         57096172 kB 
+verify arm-p1 k=2 exit=0
+rank 0: step 56.468 ms unassisted; verify 3 rows 25.471 ms; wrong-draft verify 56.776 ms + refill 0.138 ms; digests 0 control positions, 79 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 109.16s
+=== verify ctl-p2 k=2 load=1.58 1.98 1.79 2026-12-21T22:42:23Z
+MemTotal:       65739564 kB MemFree:         4433600 kB MemAvailable:   61685940 kB Buffers:            3028 kB Cached:         57088124 kB 
+verify ctl-p2 k=2 exit=0
+rank 0: step 48.781 ms unassisted; verify 3 rows 25.660 ms; wrong-draft verify 51.597 ms + refill 0.137 ms; digests 0 control positions, 79 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 117.18s
+=== verify arm-p2 k=2 load=1.10 1.68 1.70 2026-12-21T22:44:21Z
+MemTotal:       65739564 kB MemFree:         4492532 kB MemAvailable:   61750776 kB Buffers:            3028 kB Cached:         57093964 kB 
+verify arm-p2 k=2 exit=0
+rank 0: step 57.345 ms unassisted; verify 3 rows 25.424 ms; wrong-draft verify 57.631 ms + refill 0.138 ms; digests 0 control positions, 79 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 109.38s
+=== verify ctl-p3 k=2 load=1.42 1.66 1.69 2026-12-21T22:46:10Z
+MemTotal:       65739564 kB MemFree:         4424436 kB MemAvailable:   61746120 kB Buffers:            3028 kB Cached:         57157588 kB 
+verify ctl-p3 k=2 exit=0
+rank 0: step 49.133 ms unassisted; verify 3 rows 25.839 ms; wrong-draft verify 52.104 ms + refill 0.137 ms; digests 0 control positions, 79 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 110.42s
+=== verify arm-p3 k=2 load=1.14 1.51 1.63 2026-12-21T22:48:01Z
+MemTotal:       65739564 kB MemFree:         4879776 kB MemAvailable:   61671704 kB Buffers:            3028 kB Cached:         56627804 kB 
+verify arm-p3 k=2 exit=0
+rank 0: step 59.601 ms unassisted; verify 3 rows 25.556 ms; wrong-draft verify 57.319 ms + refill 0.137 ms; digests 0 control positions, 79 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 107.47s
+=== verify ctl-p1 k=4 load=1.28 1.50 1.62 2026-12-21T22:49:48Z
+MemTotal:       65739564 kB MemFree:         4563176 kB MemAvailable:   61666232 kB Buffers:            3028 kB Cached:         56939100 kB 
+verify ctl-p1 k=4 exit=0
+rank 0: step 49.477 ms unassisted; verify 5 rows 34.906 ms; wrong-draft verify 71.261 ms + refill 0.137 ms; digests 0 control positions, 42 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 106.13s
+=== verify arm-p1 k=4 load=1.49 1.60 1.65 2026-12-21T22:51:35Z
+MemTotal:       65739564 kB MemFree:         4636560 kB MemAvailable:   61677392 kB Buffers:            3028 kB Cached:         56876632 kB 
+verify arm-p1 k=4 exit=0
+rank 0: step 56.195 ms unassisted; verify 5 rows 35.731 ms; wrong-draft verify 79.858 ms + refill 0.136 ms; digests 0 control positions, 42 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 115.12s
+=== verify ctl-p2 k=4 load=1.56 1.67 1.67 2026-12-21T22:53:30Z
+MemTotal:       65739564 kB MemFree:         4619936 kB MemAvailable:   61667304 kB Buffers:            3028 kB Cached:         56883180 kB 
+verify ctl-p2 k=4 exit=0
+rank 0: step 48.792 ms unassisted; verify 5 rows 34.380 ms; wrong-draft verify 71.987 ms + refill 0.137 ms; digests 0 control positions, 42 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 106.03s
+=== verify arm-p2 k=4 load=1.36 1.62 1.66 2026-12-21T22:55:16Z
+MemTotal:       65739564 kB MemFree:         4628496 kB MemAvailable:   61677436 kB Buffers:            3028 kB Cached:         56884684 kB 
+verify arm-p2 k=4 exit=0
+rank 0: step 56.159 ms unassisted; verify 5 rows 35.833 ms; wrong-draft verify 79.479 ms + refill 0.137 ms; digests 0 control positions, 42 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 111.70s
+=== verify ctl-p3 k=4 load=1.33 1.63 1.66 2026-12-21T22:57:08Z
+MemTotal:       65739564 kB MemFree:         4655068 kB MemAvailable:   61708244 kB Buffers:            3028 kB Cached:         56888924 kB 
+verify ctl-p3 k=4 exit=0
+rank 0: step 48.476 ms unassisted; verify 5 rows 34.671 ms; wrong-draft verify 70.786 ms + refill 0.137 ms; digests 0 control positions, 42 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 107.67s
+=== verify arm-p3 k=4 load=1.14 1.48 1.60 2026-12-21T22:58:56Z
+MemTotal:       65739564 kB MemFree:         4613688 kB MemAvailable:   61671720 kB Buffers:            3028 kB Cached:         56893764 kB 
+verify arm-p3 k=4 exit=0
+rank 0: step 56.018 ms unassisted; verify 5 rows 35.642 ms; wrong-draft verify 79.509 ms + refill 0.136 ms; digests 0 control positions, 42 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 106.14s
+
+=== W19-HC8FLIP gates batch done 2026-12-21T23:00:42Z load=1.37 1.56 1.63
+               total        used        free      shared  buff/cache   available
+Mem:           64198        3935        4723           0       56235       60262
+MemTotal:       65739564 kB MemFree:         4837224 kB MemAvailable:   61709140 kB Buffers:            3028 kB Cached:         56707740 kB 
+0, 2 MiB, 0 %, 46
+1, 2 MiB, 0 %, 46
+2, 2 MiB, 0 %, 46
+3, 2 MiB, 0 %, 52
+gpu-lock: released (status 0)

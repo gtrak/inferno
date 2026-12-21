@@ -1,0 +1,31 @@
+gpu-lock: acquired whole box (2026-12-21T23:16:59+00:00, busiest card 2 MiB)
+=== session open load=0.65 1.58 1.67 2026-12-21T23:16:59Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4809        1622           0       58462       59388
+MemTotal:       65739564 kB
+MemFree:         1661068 kB
+Buffers:            3028 kB
+Cached:         58989172 kB
+0, 2 MiB, 0 %, 46
+1, 2 MiB, 0 %, 45
+2, 2 MiB, 0 %, 45
+3, 2 MiB, 0 %, 52
+bd72f1349b3a89a7072e5ed91f20c328f65eec28e845a627a70279bd8a67a1a7  /tmp/w19-hc8flip/served-ctl/mtp_server_throughput
+5c56931c9fd8f510c66051c5faa7d2280885390dfce0a1057e63d193e66e564b  /tmp/w19-hc8flip/served-ctl/perfbench
+=== warmup: perfbench decode 6x64 steps (warm.log) load=0.65 1.58 1.67 2026-12-21T23:16:59Z
+warm warm.log exit=0
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.1 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+=== harness: mtp_server_throughput (5 arms x 3 prompts, INFERNO_HYPER_HC8=off control) load=1.76 1.77 1.73 2026-12-21T23:19:03Z
+harness exit=0
+=== session close (harness exit=0) load=1.68 1.81 1.77 2026-12-21T23:30:35Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4511        1966           0       58417       59687
+MemTotal:       65739564 kB
+MemFree:         2013496 kB
+Buffers:            3020 kB
+Cached:         58942864 kB
+0, 2 MiB, 0 %, 50
+1, 2 MiB, 0 %, 50
+2, 2 MiB, 0 %, 49
+3, 2 MiB, 0 %, 46
+gpu-lock: released (status 0)

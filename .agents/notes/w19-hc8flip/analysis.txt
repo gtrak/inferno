@@ -1,0 +1,147 @@
+=== W19-HC8FLIP analysis (notes dir: .agents/notes/w19-hc8flip)
+
+== 4-chunk T=66 smoke (rows byte-identity) ==
+  smoke off-hc8: 63091 B  matches first 63091 B of /home/gary/dev/inferno/.agents/worktrees/slot-15/.agents/notes/w19-optset/recorded/rows-brn.tsv.gz: True  md5 42bca7a18bdbd8594528e631fff9da69  (recorded prefix md5 42bca7a18bdbd8594528e631fff9da69)
+  smoke default-hc8: 63093 B  matches first 63093 B of /home/gary/dev/inferno/.agents/worktrees/slot-15/.agents/notes/w19-optset/rows-brn-down.tsv.gz: True  md5 ef5fb6056590d0facd9046441caa5110  (recorded prefix md5 ef5fb6056590d0facd9046441caa5110)
+  smoke-off      KLD mean 0.08165  median 0.00428  p99 1.2005  max 2.8690
+  smoke-off      wall 428 s (load 291 s; warm-up 0 forwards 0 s; scored 118 s at 29.49 s/chunk, of which prefill 116 s and KLD 0 s on 24 threads); 213038 cold expert fetches
+  smoke-default  KLD mean 0.07579  median 0.00425  p99 0.9462  max 2.1133
+  smoke-default  wall 424 s (load 299 s; warm-up 0 forwards 0 s; scored 106 s at 26.50 s/chunk, of which prefill 104 s and KLD 0 s on 24 threads); 212926 cold expert fetches
+
+== real_determinism 16,384 x2 ==
+  default env (flipped: hc8 down + A2 on)
+    determinism: forward 55.912 s (16384 tokens), device top-1 279, ROW-DIGEST 101c439098961068
+    determinism: forward 45.403 s (16384 tokens), device top-1 279, ROW-DIGEST 101c439098961068
+    determinism: runs 0/1: 0 of 248320 logits values differ, max |d| 0.000000e0, first at None
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 448.90s
+  INFERNO_HYPER_HC8=off
+    determinism: forward 53.103 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+    determinism: forward 45.409 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+    determinism: runs 0/1: 0 of 248320 logits values differ, max |d| 0.000000e0, first at None
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 442.57s
+
+== paired 64-step decode bursts (ids on; 6 samples + 1 warm-up) ==
+  ctl1  median 1165.410 ms  p10 1164.996  p90 1167.103  18.210 ms/token  whole forward 18.1 ms  ids lines 3 (unique 1)
+  arm1  median 1140.225 ms  p10 1139.615  p90 1142.096  17.816 ms/token  whole forward 17.7 ms  ids lines 6 (unique 1)
+  ctl2  median 1167.103 ms  p10 1166.218  p90 1168.653  18.236 ms/token  whole forward 18.1 ms  ids lines 5 (unique 1)
+  arm2  median 1140.761 ms  p10 1139.224  p90 1141.911  17.824 ms/token  whole forward 17.7 ms  ids lines 6 (unique 1)
+  pair 1 (arm1 - ctl1)      -25.185 ms/64 = -0.3935 ms/token
+  pair 2 (arm2 - ctl2)      -26.342 ms/64 = -0.4116 ms/token
+  arm1 vs mean control      -26.032 ms/64 = -0.4067 ms/token
+  arm2 vs mean control      -25.495 ms/64 = -0.3984 ms/token
+  control mean 1166.256 ms (18.2228 ms/token), arm mean 1140.493 ms (17.8202 ms/token), delta -0.4026 ms/token (-2.21%)
+
+== 64-step ids ==
+  recorded w19-optset chains: control unique 1 (ctl2 1), down unique 1
+  ctl1  unique chains 1: equals recorded pre-flip control
+  arm1  unique chains 1: equals recorded w19-optset down chain
+  ctl2  unique chains 1: equals recorded pre-flip control
+  arm2  unique chains 1: equals recorded w19-optset down chain
+  control == recorded pre-flip control: True; arm == recorded hc8-down: True; arm repeat == arm: True; ctl repeat == ctl: True
+  first ctl-vs-arm divergence: 0-based index 23 (1-based token 24); 39 of 65 ids differ
+    ctl around divergence: 198,248045,248045,248046,198
+    arm around divergence: 198,248045,74455,198,248068
+
+== mtp_verify identity k=3, guard bands ON, default env ==
+  rank 0: step 80.577 ms unassisted; verify 4 rows 29.273 ms; wrong-draft verify 100.702 ms + refill 0.136 ms; digests 25 control positions, 13 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+  rank 1: step 87.267 ms unassisted; verify 4 rows 35.758 ms; wrong-draft verify 107.579 ms + refill 0.106 ms; digests 25 control positions, 13 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+  rank 2: step 93.305 ms unassisted; verify 4 rows 42.499 ms; wrong-draft verify 113.053 ms + refill 0.080 ms; digests 25 control positions, 13 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+  rank 3: step 87.701 ms unassisted; verify 4 rows 37.213 ms; wrong-draft verify 108.793 ms + refill 0.103 ms; digests 25 control positions, 13 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 110.39s
+
+== paired mtp_verify walls (k=1/2/4, STEPS=96, DIGEST=0), 3 interleaved pairs ==
+k=1:
+  p1: ctl  22.594 [22.602, 22.586, 22.623, 22.571]  arm  22.078 [22.094, 22.056, 22.101, 22.063]  d=-0.516  per-rank d=[-0.508, -0.53, -0.522, -0.508]  step 53.92/68.46  wrong-draft 23.53/52.11  rounds 143
+  p2: ctl  22.636 [22.619, 22.658, 22.653, 22.613]  arm  22.081 [22.089, 22.077, 22.086, 22.065]  d=-0.555  per-rank d=[-0.53, -0.581, -0.567, -0.548]  step 49.39/58.53  wrong-draft 23.49/48.65  rounds 143
+  p3: ctl  22.618 [22.624, 22.613, 22.629, 22.592]  arm  22.021 [22.007, 22.035, 22.062, 21.994]  d=-0.597  per-rank d=[-0.617, -0.578, -0.567, -0.598]  step 50.91/58.10  wrong-draft 23.48/48.71  rounds 143
+  k=1 pair deltas [-0.516, -0.555, -0.597]  mean -0.556  median -0.555  (rows 2)
+
+k=2:
+  p1: ctl  25.913 [25.909, 25.890, 25.958, 25.917]  arm  25.477 [25.471, 25.508, 25.483, 25.468]  d=-0.436  per-rank d=[-0.438, -0.382, -0.475, -0.449]  step 48.78/56.46  wrong-draft 51.38/56.79  rounds 79
+  p2: ctl  25.659 [25.660, 25.666, 25.630, 25.658]  arm  25.436 [25.424, 25.437, 25.460, 25.434]  d=-0.223  per-rank d=[-0.236, -0.229, -0.17, -0.224]  step 48.79/57.34  wrong-draft 51.59/57.70  rounds 79
+  p3: ctl  25.779 [25.839, 25.771, 25.753, 25.786]  arm  25.559 [25.556, 25.563, 25.596, 25.548]  d=-0.219  per-rank d=[-0.283, -0.208, -0.157, -0.238]  step 49.13/59.60  wrong-draft 52.18/57.37  rounds 79
+  k=2 pair deltas [-0.436, -0.223, -0.219]  mean -0.293  median -0.223  (rows 3)
+
+k=4:
+  p1: ctl  34.854 [34.906, 34.870, 34.838, 34.830]  arm  35.712 [35.731, 35.679, 35.748, 35.693]  d=+0.858  per-rank d=[0.825, 0.809, 0.91, 0.863]  step 49.49/56.22  wrong-draft 71.31/79.91  rounds 42
+  p2: ctl  34.403 [34.380, 34.424, 34.413, 34.392]  arm  35.803 [35.833, 35.750, 35.810, 35.795]  d=+1.400  per-rank d=[1.453, 1.326, 1.397, 1.403]  step 48.79/56.19  wrong-draft 71.99/79.49  rounds 42
+  p3: ctl  34.678 [34.671, 34.735, 34.685, 34.652]  arm  35.639 [35.642, 35.636, 35.673, 35.610]  d=+0.961  per-rank d=[0.971, 0.901, 0.988, 0.958]  step 48.49/56.01  wrong-draft 70.86/79.51  rounds 42
+  k=4 pair deltas [0.858, 1.4, 0.961]  mean +1.073  median +0.961  (rows 5)
+
+== served window (W17-SERVED4 protocol; 6 samples + 1 warm-up) ==
+-- arm (flipped default = hc8 down)
+  warm-up perfbench decode: median 1140.375 ms (17.818 ms/token), whole forward 17.7 ms, 6 samples
+  arm                  prompt          TTFT    TPOT    tok/s
+  off                  A              508.9    17.8    56.31
+  off                  B              522.5    17.8    56.29
+  off                  structured     436.8    18.7    53.51
+  mtp k=2              A              542.3    16.0    62.31
+  mtp k=2              B              556.3     9.8   102.49
+  mtp k=2              structured     666.7    15.5    64.60
+  mtp k=2 adaptive     A              541.8    14.6    68.28
+  mtp k=2 adaptive     B              556.3     9.6   104.64
+  mtp k=2 adaptive     structured     667.7    15.5    64.54
+  auto                 A              543.0    14.6    68.34
+  auto                 B              557.2     9.5   104.74
+  auto                 structured     667.9    12.9    77.25
+  off (bracket)        A              509.5    17.8    56.32
+  off (bracket)        B              522.6    17.8    56.30
+  off (bracket)        structured     437.0    18.7    53.51
+  timed counters:
+    mtp k=2            A          round 28.39 draft 2.93 verify 25.21 T 1.769 accept 0.462 depth k2=78; positions p1=48/78=0.615 p2=24/48=0.500
+    mtp k=2            B          round 28.05 draft 2.89 verify 24.97 T 2.875 accept 0.938 depth k2=48; positions p1=48/48=1.000 p2=42/48=0.875
+    mtp k=2            structured round 31.99 draft 3.15 verify 28.63 T 2.067 accept 0.567 depth k2=90; positions p1=66/90=0.733 p2=36/66=0.545
+    mtp k=2 adaptive   A          round 24.06 draft 1.86 verify 21.98 T 1.643 accept 0.667 depth k1=78 k2=6; positions p1=60/84=0.714 p2=0/6=0.000
+    mtp k=2 adaptive   B          round 27.48 draft 2.74 verify 24.58 T 2.875 accept 1.000 depth k1=6 k2=42; positions p1=48/48=1.000 p2=42/42=1.000
+    mtp k=2 adaptive   structured round 28.25 draft 2.37 verify 25.66 T 1.824 accept 0.652 depth k1=66 k2=36; positions p1=72/102=0.706 p2=18/24=0.750
+    auto               A          round 24.04 draft 1.86 verify 21.99 T 1.643 accept 0.667 depth k1=78 k2=6; positions p1=60/84=0.714 p2=0/6=0.000
+    auto               B          round 27.45 draft 2.74 verify 24.56 T 2.875 accept 1.000 depth k1=6 k2=42; positions p1=48/48=1.000 p2=42/42=1.000
+    auto               structured round 33.44 draft 1.80 verify 31.44 T 2.583 accept 0.655 depth k1=18 k2=30 k4=24; positions p1=54/72=0.750 p2=30/36=0.833 p3=18/18=1.000 p4=12/18=0.667
+
+-- ctl (INFERNO_HYPER_HC8=off)
+  warm-up perfbench decode: median 1167.254 ms (18.238 ms/token), whole forward 18.1 ms, 6 samples
+  arm                  prompt          TTFT    TPOT    tok/s
+  off                  A              523.2    18.2    55.09
+  off                  B              536.7    18.2    55.02
+  off                  structured     436.6    19.1    52.37
+  mtp k=2              A              555.7    12.2    82.21
+  mtp k=2              B              569.9     9.7   102.98
+  mtp k=2              structured     666.0    14.4    69.47
+  mtp k=2 adaptive     A              556.3    11.3    88.75
+  mtp k=2 adaptive     B              570.3     9.5   104.83
+  mtp k=2 adaptive     structured     665.5    14.5    68.93
+  auto                 A              557.1    11.3    88.82
+  auto                 B              571.6     9.5   104.85
+  auto                 structured     666.5    12.9    77.64
+  off (bracket)        A              523.1    18.2    55.03
+  off (bracket)        B              536.3    18.2    55.04
+  off (bracket)        structured     436.1    19.1    52.42
+  timed counters:
+    mtp k=2            A          round 27.98 draft 2.90 verify 24.90 T 2.300 accept 0.700 depth k2=60; positions p1=48/60=0.800 p2=36/48=0.750
+    mtp k=2            B          round 27.92 draft 2.89 verify 24.84 T 2.875 accept 0.938 depth k2=48; positions p1=48/48=1.000 p2=42/48=0.875
+    mtp k=2            structured round 31.87 draft 3.15 verify 28.49 T 2.214 accept 0.607 depth k2=84; positions p1=66/84=0.786 p2=36/66=0.545
+    mtp k=2 adaptive   A          round 25.92 draft 2.35 verify 23.40 T 2.300 accept 0.867 depth k1=30 k2=30; positions p1=48/60=0.800 p2=30/30=1.000
+    mtp k=2 adaptive   B          round 27.43 draft 2.75 verify 24.51 T 2.875 accept 1.000 depth k1=6 k2=42; positions p1=48/48=1.000 p2=42/42=1.000
+    mtp k=2 adaptive   structured round 29.98 draft 2.74 verify 27.07 T 2.067 accept 0.680 depth k1=30 k2=60; positions p1=72/90=0.800 p2=30/42=0.714
+    auto               A          round 25.89 draft 2.34 verify 23.38 T 2.300 accept 0.867 depth k1=30 k2=30; positions p1=48/60=0.800 p2=30/30=1.000
+    auto               B          round 27.42 draft 2.74 verify 24.58 T 2.875 accept 1.000 depth k1=6 k2=42; positions p1=48/48=1.000 p2=42/42=1.000
+    auto               structured round 33.27 draft 1.80 verify 31.26 T 2.583 accept 0.655 depth k1=18 k2=30 k4=24; positions p1=54/72=0.750 p2=30/36=0.833 p3=18/18=1.000 p4=12/18=0.667
+
+-- served paired deltas (arm - ctl, same binaries, back-to-back windows)
+  arm                  prompt      ctl t/s  arm t/s     delta      pct      ctl R    arm R       dR
+  off                  A             55.09    56.31     +1.22   +2.21%         -        -        -
+  off                  B             55.02    56.29     +1.27   +2.31%         -        -        -
+  off                  structured    52.37    53.51     +1.14   +2.18%         -        -        -
+  mtp k=2              A             82.21    62.31    -19.90  -24.21%     27.98    28.39    +0.41
+  mtp k=2              B            102.98   102.49     -0.49   -0.48%     27.92    28.05    +0.13
+  mtp k=2              structured    69.47    64.60     -4.87   -7.01%     31.87    31.99    +0.12
+  mtp k=2 adaptive     A             88.75    68.28    -20.47  -23.06%     25.92    24.06    -1.86
+  mtp k=2 adaptive     B            104.83   104.64     -0.19   -0.18%     27.43    27.48    +0.05
+  mtp k=2 adaptive     structured    68.93    64.54     -4.39   -6.37%     29.98    28.25    -1.73
+  auto                 A             88.82    68.34    -20.48  -23.06%     25.89    24.04    -1.85
+  auto                 B            104.85   104.74     -0.11   -0.10%     27.42    27.45    +0.03
+  auto                 structured    77.64    77.25     -0.39   -0.50%     33.27    33.44    +0.17
+  off (bracket)        A             55.03    56.32     +1.29   +2.34%         -        -        -
+  off (bracket)        B             55.04    56.30     +1.26   +2.29%         -        -        -
+  off (bracket)        structured    52.42    53.51     +1.09   +2.08%         -        -        -
+

@@ -1,0 +1,8 @@
+   Compiling inferno-host v0.1.0 (/home/gary/dev/inferno/.agents/worktrees/slot-15/host)
+warning: inferno-host@0.1.0: libinferno_core.a does not export the engine C ABI yet (issue I-15); building with the not-implemented fallbacks, so only `--engine mock` will serve
+    Checking inferno-server v0.1.0 (/home/gary/dev/inferno/.agents/worktrees/slot-15/server)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.50s
+
+real	0m1.598s
+user	0m4.102s
+sys	0m2.856s
