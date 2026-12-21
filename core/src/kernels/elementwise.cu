@@ -3845,6 +3845,35 @@ ew_hyper_up_bf16(const float *__restrict__ lowrank_values,
     }
 }
 
+// The production shape's own one-token `up` entry: `streams == 4` is the
+// checkpoint's `hc_count`.
+//
+// The general entry above carries every stream count the shape check allows
+// (1, 2, 4, 8) as one function, so its register count is the eight-stream
+// instantiation's: 80 registers on a 128-thread launch is six blocks a SM (24
+// warps), where this entry is 54 registers and nine blocks a SM (36 warps).
+// The kernel reads 6.55 MB of cold bf16 weights through 2-byte lane loads, so
+// the warps resident are the bytes in flight. Measured over 16 cold matrices
+// (`bench_up`): 16.96 -> 16.35 us plain, 18.97 -> 18.05 us under the audit's
+// event bracket, 0 of 10,240 f32 and 0 of 5,120 bf16 words different.
+static constexpr int ew_hyper_up_streams = 4;
+static constexpr int ew_hyper_up_threads = 4 * ew_warp;
+
+extern "C" __global__ void __launch_bounds__(ew_hyper_up_threads)
+ew_hyper_up_bf16_streams4(const float *__restrict__ lowrank_values,
+                           const __nv_bfloat16 *__restrict__ mix_up,
+                           const float *__restrict__ normed,
+                           float *__restrict__ mixed,
+                           __nv_bfloat16 *__restrict__ mixed_bf16, int lowrank,
+                           int hidden, int streams) {
+    assert(lowrank > 0);
+    assert(hidden > 0);
+    assert(streams == ew_hyper_up_streams);
+    ew_hyper_up_column<ew_hyper_up_streams>(lowrank_values, mix_up, normed,
+                                            mixed, lowrank, hidden,
+                                            mixed_bf16);
+}
+
 // ---------------------------------------------------------------------------
 // The **row-batched** decode split of the hyper-connection mix: the three
 // phases above over `rows` token rows of the decode form (a speculative
@@ -4514,8 +4543,12 @@ ew_hyper_up_bf16_rows(const float *__restrict__ lowrank_values,
 // 29.9 -> 22.6 us, rows 5 38.8 -> 29.1 us a launch, and 0 of 12,800 words
 // different from the one-token split. Every word is the general entry's: the
 // same `ew_hyper_up_column_rows` body at Streams = 4.
-static constexpr int ew_hyper_up_streams = 4;
-static constexpr int ew_hyper_up_threads = 4 * ew_warp;
+//
+// W18-BASEROOM screened the row-count dispatcher as its own single-tile
+// entries (rows 2 and rows 3, 64 registers, 0 spills against this entry's
+// 12/16 B of spills) and measured them flat over 16 cold matrices
+// (`bench_rows`): rows 2 19.64 / 19.64 us, rows 3 22.65 / 22.60 us, rows 5
+// 30.91 / 31.49 us (dispatcher / single tile), so the dispatcher stays.
 
 extern "C" __global__ void __launch_bounds__(ew_hyper_up_threads, 8)
 ew_hyper_up_bf16_rows_streams4(const float *__restrict__ lowrank_values,

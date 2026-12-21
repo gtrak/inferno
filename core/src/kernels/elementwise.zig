@@ -64,6 +64,7 @@ const name_hyper_mma_single_fused_pf_bf16 =
 const name_hyper_norm_bf16 = "ew_hyper_norm_bf16";
 const name_hyper_down_bf16 = "ew_hyper_down_bf16";
 const name_hyper_up_bf16 = "ew_hyper_up_bf16";
+const name_hyper_up_bf16_streams4 = "ew_hyper_up_bf16_streams4";
 const name_hyper_norm_bf16_rows = "ew_hyper_norm_bf16_rows";
 const name_hyper_down_bf16_rows = "ew_hyper_down_bf16_rows";
 const name_hyper_down_bf16_rows3 = "ew_hyper_down_bf16_rows3";
@@ -394,6 +395,9 @@ pub const Kernels = struct {
     hyper_norm_bf16: kernel.Function,
     hyper_down_bf16: kernel.Function,
     hyper_up_bf16: kernel.Function,
+    /// The same one-token `up` launch bound to the four-stream shape, which is
+    /// the checkpoint's `hc_count` (`hyper_up_streams`).
+    hyper_up_bf16_streams4: kernel.Function,
     /// The row-batched forms of those three: the decode form's `k + 1` rows in
     /// one launch each, the weight stream shared across a tile of rows.
     hyper_norm_bf16_rows: kernel.Function,
@@ -448,6 +452,7 @@ pub const Kernels = struct {
             .hyper_norm_bf16 = entry.hyper_norm_bf16,
             .hyper_down_bf16 = entry.hyper_down_bf16,
             .hyper_up_bf16 = entry.hyper_up_bf16,
+            .hyper_up_bf16_streams4 = entry.hyper_up_bf16_streams4,
             .hyper_norm_bf16_rows = entry.hyper_norm_bf16_rows,
             .hyper_down_bf16_rows = entry.hyper_down_bf16_rows,
             .hyper_down_bf16_rows3 = entry.hyper_down_bf16_rows3,
@@ -520,6 +525,7 @@ const EntryPoints = struct {
     hyper_norm_bf16: kernel.Function,
     hyper_down_bf16: kernel.Function,
     hyper_up_bf16: kernel.Function,
+    hyper_up_bf16_streams4: kernel.Function,
     hyper_norm_bf16_rows: kernel.Function,
     hyper_down_bf16_rows: kernel.Function,
     hyper_down_bf16_rows3: kernel.Function,
@@ -568,6 +574,9 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         .hyper_norm_bf16 = try module.function(name_hyper_norm_bf16),
         .hyper_down_bf16 = try module.function(name_hyper_down_bf16),
         .hyper_up_bf16 = try module.function(name_hyper_up_bf16),
+        .hyper_up_bf16_streams4 = try module.function(
+            name_hyper_up_bf16_streams4,
+        ),
         .hyper_norm_bf16_rows = try module.function(name_hyper_norm_bf16_rows),
         .hyper_down_bf16_rows = try module.function(name_hyper_down_bf16_rows),
         .hyper_down_bf16_rows3 = try module.function(
@@ -2125,13 +2134,27 @@ pub fn launchHyperMixDecode(
             @ptrCast(&streams),
         };
         assert(parameters.len == 8);
-        try kernels.hyper_up_bf16.launch(
-            .{ up_blocks, 1, 1 },
-            .{ hyper_up_warps * hyper_warp, 1, 1 },
-            0,
-            stream,
-            parameters[0..],
-        );
+        // The four-stream shape - the checkpoint's - takes the entry bound to
+        // it: the general one carries every stream count in one function and
+        // pays the eight-stream instantiation's register count for it (80
+        // against 54, six blocks a SM against nine).
+        if (shape.streams == hyper_up_streams) {
+            try kernels.hyper_up_bf16_streams4.launch(
+                .{ up_blocks, 1, 1 },
+                .{ hyper_up_warps * hyper_warp, 1, 1 },
+                0,
+                stream,
+                parameters[0..],
+            );
+        } else {
+            try kernels.hyper_up_bf16.launch(
+                .{ up_blocks, 1, 1 },
+                .{ hyper_up_warps * hyper_warp, 1, 1 },
+                0,
+                stream,
+                parameters[0..],
+            );
+        }
     }
 }
 

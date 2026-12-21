@@ -3864,6 +3864,23 @@ __device__ __forceinline__ void gemv_q8_shared_accum(
         acc[t] = 0.0f;
     }
     for (int unit = slot.chunk_lane; unit < units; unit += gemv_lanes_per_row) {
+        // `gemv_q8_block`'s L2 prefetch: the next iteration's weight line and
+        // block-scale line, two iterations ahead, only where the grid is short
+        // of warps. The one-row `gemv_q8_block` streams one unit in flight and
+        // every shape benefits; the row-batched shared form already has the
+        // rows' arithmetic between two weight loads, so the prefetch only pays
+        // where the eight-lane row leaves the grid starved. Measured over 8
+        // cold matrices at rows 3 (`bench_q8shared`, old -> new):
+        // `in_proj_qkv` (320 blocks) 69.27 -> 71.33 us, `in_proj_z` (192) 43.30
+        // -> 45.06, `out_proj` (80) 43.88 -> 41.45 (-5.5 %); the starved shape
+        // is the one under 24 warps a SM (blocks * 8 / 36). A hint only.
+        const int ahead = unit + 2 * gemv_lanes_per_row;
+        if (gridDim.y * 8 <= 36 * 24 && ahead < units) {
+            const void *weight_line = w_row + ahead * 16;
+            const void *scale_line = s_row + ahead / q8_units_per_block;
+            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(weight_line));
+            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(scale_line));
+        }
         const uint4 packed = *reinterpret_cast<const uint4 *>(w_row + unit * 16);
         float weight[16];
         decode_q8_16(packed, weight);
