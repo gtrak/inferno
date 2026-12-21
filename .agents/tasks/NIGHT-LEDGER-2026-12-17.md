@@ -2447,3 +2447,18 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   cherry-picked → `b17bee5`. **W20-HC8FIX dispatched**: test hc8-down on the draft MTP hyper tensors
   (draft arithmetic is verified → no KLD question) and the k=4 rows-5 penalty; flip only if A/structured
   recover.
+
+## 23:50 (12-21) — W20-DEBT merged (ff 3083d58): tech-debt sweep — 9 gemm-gemv failures + gpu-support failure fixed, tool wording, docs
+
+- C1 root cause: **not a kernel bug** — W13-STACK flipped `INFERNO_Q8_SCALES_F16` default ON (B-RN);
+  the q8 launchers migrated to the `_f16` entries but the `gemv.zig` test harness did not (packed f32
+  scale bytes while launchers read f16; strides/asserts/price formula/pinned digests all f32-layout).
+  Test-only migration + both f16/f32 digest pin tables. **`test-gemm-gemv`: 9 failed → 0 failed**
+  (70 passed, 4 skipped; same under `INFERNO_Q8_SCALES_F16=0`).
+- C2: `test-gpu-support` pre-existing `model.glue` failure fixed (test-only hunk from `244b1fe`):
+  **rc 0, 153 passed, 9 skipped, 0 failed**. test-cpu rc 0 (147 passed); host lib 215; clippy/fmt green.
+- C3: qualitygate / kld-t-sweep wording now states basalt's bar is T=3 decode-path / int8 KV.
+- C4: removed dead `INFERNO_RANKS` from FOREIGN_VARIABLES (71 entries, type matches); refreshed BACKLOG
+  (12-21 status), REFUTED/DESIGN for W19-OPTSET and W19-HC8FLIP.
+- Merged (ff). Wave B: W20-SAMP (slot-18) + W20-VISION (slot-19) dispatched; W20-MMATILE / W20-LONGCTX
+  held until Wave A frees the lock.
