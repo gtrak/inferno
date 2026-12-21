@@ -2400,3 +2400,15 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   A +1.2–1.5, structured +1.0–1.1. (Off lands at 55.0 not 56–57 because the true 1-token delta is
   −0.435 not −0.947.)
 - Build/gate re-check on the merge deferred until W19-OPTSET's qualitygate releases the lock (rule 10).
+
+## 19:15 (12-21) — W19-GRAPH2 notes merged (0d0eeca, f0c135f): graph/PDL still below the bar on the A2-on step; walk graph now capturable (1,087 nodes)
+
+- A2-on 1-row step, paired in-situ: control 18.219 → PDL-attribute (`cuLaunchKernelEx` programmatic
+  dependent launch) arm 18.026 ms/token = **Δ −0.193 ms/token** (65-id chain identical) — below the
+  0.38 bar. Synthetic 1,083-launch population: graph −0.142, graph+attr −0.270; entry-level
+  griddepcontrol trigger+wait +0.375 worse; W13-OMEAS 0.192.
+- **New fact: the walk graph IS capturable on the A2-on default** — capture succeeded on all 4 ranks:
+  317/270/230/270 = **1,087 nodes (1,063 kernel + 24 KV-append memcpy)**. In-situ graph/graph+attr replay
+  itself was lock-blocked (probe-defect assert on cold warm-up, then stale-binary; lock to OPTSET).
+- Code (`INFERNO_WALK_GRAPH` probe, `INFERNO_PDL_ATTR` attr, default OFF) stays on lane/w19-graph2;
+  notes + REFUTED.md row merged. Verdict: no 0.38 clearance; revisit only if the launch structure changes.
