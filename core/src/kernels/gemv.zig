@@ -11545,7 +11545,7 @@ test "the shared-band bf16 rows gemv is bit-identical to one launch per row" {
     try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = 200, .k = 128 }, 9);
     // The wide-shape three-row entry (`shape.n > shared_m3_wide_min_n`), with
     // a last block that is partial.
-    try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = shared_m3_wide_min_n + 17, .k = 160 }, 3);
+    try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = shared_m3_wide_min_n + 8, .k = 160 }, 3);
 }
 
 /// Byte-for-byte comparison of `gemv_q8_qsplit_f32x_shared` against the
