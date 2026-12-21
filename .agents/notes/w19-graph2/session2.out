@@ -1,0 +1,39 @@
+gpu-lock: acquired whole box (2026-12-21T19:02:05+00:00, busiest card 2 MiB)
+=== session2 open (tree 3a10f4a, dirty=6) load=2.98 3.27 3.50 2026-12-21T19:02:05Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        5386       26264           0       33243       58811
+MemTotal:       65739564 kB
+MemFree:        26894876 kB
+Buffers:            4716 kB
+Cached:         33082264 kB
+0, 2 MiB, 0 %
+1, 2 MiB, 0 %
+2, 2 MiB, 0 %
+3, 2 MiB, 0 %
+24bbf6ea65bdb6188cb0c379a02904707d66668be1ec53b39ccf04ec778f6296  /home/gary/dev/inferno/.agents/worktrees/slot-18/target/release/perfbench
+=== warm-up: C0 load=2.98 3.27 3.50 2026-12-21T19:02:05Z
+warmup exit=2
+=== C1 load=2.98 3.27 3.50 2026-12-21T19:02:05Z
+C1 exit=2
+=== G1 load=2.98 3.27 3.50 2026-12-21T19:02:05Z
+G1 exit=2
+=== GP1 load=2.98 3.27 3.50 2026-12-21T19:02:05Z
+GP1 exit=2
+=== AP1 load=2.98 3.27 3.50 2026-12-21T19:02:05Z
+AP1 exit=2
+=== AP2 load=2.98 3.27 3.50 2026-12-21T19:02:05Z
+AP2 exit=2
+=== GP2 load=2.98 3.27 3.50 2026-12-21T19:02:05Z
+GP2 exit=2
+=== G2 load=2.98 3.27 3.50 2026-12-21T19:02:05Z
+G2 exit=2
+=== C2 load=2.98 3.27 3.50 2026-12-21T19:02:05Z
+C2 exit=2
+=== session2 close load=2.98 3.27 3.50 2026-12-21T19:02:05Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        5399       26205           0       33290       58799
+0, 2 MiB, 0 %
+1, 2 MiB, 0 %
+2, 2 MiB, 0 %
+3, 2 MiB, 0 %
+gpu-lock: released (status 0)
