@@ -2378,3 +2378,25 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
 - Not to port: hc8 (KLD), persistent queues, qsa_select radix rewrite (no room at short ctx),
   q80_vhead head (ours at 94.5–96.5 % of ceiling), s_gemv/s2 (GGUF S-family).
 - In flight: W19-A2WARM (slot-16), W19-OPTSET (slot-15), W19-GRAPH2 (slot-18).
+
+## 18:55 (12-21) — W19-A2WARM merged (f7db979): A2 no-sync route default ON (warm-only) — decode −0.435 ms/token, served B 105.01/105.02, off 55.0
+
+- Paired on today's trunk (3a10f4a): ctl 18.647 → arm 18.208 ms/token — **Δ median −0.4351 ms/token**
+  (the W13 −0.947 was against A1 before MOESEAM; the overlap reading holds).
+- The flip exposed a rows regression (A2ROWS `*_counted` kernels still on the one-wave static grid):
+  k=1 +0.126, k=2 +0.884, k=4 +2.694 ms → fixed in `5ab5f46` (counted kernels on the sync full grid
+  `gridDim.y = group_capacity`, device-read `distinct` gate + m=3 body, bit-identical): fixed-tree
+  walls ctl 22.388/24.869/34.627 → default 21.995/24.482/34.193 (**−0.393/−0.387/−0.434 ms**).
+- Snapshot capture cost (in-path, 448 armed forwards/rank): rank 0 **133.8 µs** (34.6 MB), ranks 1/3
+  102, rank 2 76 (overlapped). **Kept** — no rollback-free correct token exists on a miss; fail-cleanly
+  would livelock on cold experts; 0.134 ms sits inside the −0.435.
+- Default flip: absent = ON, `0`/`off`/`false` = OFF (B-RN convention); `route_speculative` in
+  FOREIGN_VARIABLES; single reader `exec.routeSpeculativeEnabled()`.
+- Gates: digest dc85c99fe0092e4d ×2, 65-id chain ×41 lines in 12 logs incl. retry bursts, mtp_verify
+  identity k=3 PASS, burst Δ −0.4354/−0.4759/−0.4329 (median −0.4354), test-cpu 0, host lib 215,
+  test-moe 0; pre-existing red shards unchanged (9 gemm-gemv int8/q8, 1 gpu-support).
+- **Served on 5ab5f46: off 55.19/55.02/52.45; fixed k=2 82.36/101.17/69.57; adaptive 88.99/105.01/69.00;
+  auto 88.89/105.02/77.74.** vs W18-SERVED5: off +1.44, adaptive B +1.44 (103.57→105.01), auto B +1.59,
+  A +1.2–1.5, structured +1.0–1.1. (Off lands at 55.0 not 56–57 because the true 1-token delta is
+  −0.435 not −0.947.)
+- Build/gate re-check on the merge deferred until W19-OPTSET's qualitygate releases the lock (rule 10).
