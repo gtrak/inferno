@@ -3883,7 +3883,7 @@ pub const Model = struct {
     }
 
     /// Allocates the bf16 mirror of one block's hc8 hyper mix matrices,
-    /// **only when the arm is on**: with `INFERNO_HYPER_HC8` off the matrices
+    /// **only when the arm is on**: with `INFERNO_HYPER_HC8=off` the matrices
     /// are bf16 as they lie and the prefill forms read them where they are, so
     /// the 6.55 MB is not spent. Beside the arena like `hc_scratch`, for the
     /// same reason: it must not enter the carve's arithmetic.
@@ -3914,8 +3914,9 @@ pub const Model = struct {
     /// before the prefill launch, so the mirror is live for the launch that
     /// reads it and dead the moment the next block's widen overwrites it. A
     /// matrix that is still bf16 is pointed at its own words and not widened:
-    /// `INFERNO_HYPER_HC8` converts the `down` matrices only, so on this arm
-    /// the mirror holds one matrix and the `up` matrix is read where it lies.
+    /// `INFERNO_HYPER_HC8` defaults to `down`, converting the `down` matrices
+    /// only, so on this arm the mirror holds one matrix and the `up` matrix is
+    /// read where it lies.
     fn widenHyperMixHc8(
         self: *Model,
         weights: HcWeights,

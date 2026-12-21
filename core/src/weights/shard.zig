@@ -931,7 +931,8 @@ pub const Accounting = struct {
 pub const Conversions = struct {
     /// The dense whitelist, or null when neither dense layout is asked for.
     dense: ?[]const dense_fp8.Member = null,
-    /// The hc8 hyper mix whitelist, or null when `INFERNO_HYPER_HC8` is off.
+    /// The hc8 hyper mix whitelist, or null when `INFERNO_HYPER_HC8` selects
+    /// `off`; absent now reads `down`.
     hc8: ?[]const hyper_hc8.Member = null,
 
     /// Whether any conversion is claimed at all: the walk's fast path.

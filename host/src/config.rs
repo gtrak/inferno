@@ -326,8 +326,9 @@ const FOREIGN_VARIABLES: [(&str, &str); 72] = [
     ),
     (
         "hyper_hc8",
-        "core/weights/hyper_hc8.zig: the hc8 hyper-mix arm (int8 codes + one \
-         fp16 scale per 32, default off)",
+        "core/weights/hyper_hc8.zig: the hc8 hyper-mix format (int8 codes + one \
+         fp16 scale per 32, default down since W19-OPTSET: B-RN + down T=66 \
+         0.05522 inside the 0.05568 bar; off/0 restores bf16)",
     ),
     (
         "hyper_single",

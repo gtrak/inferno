@@ -54,10 +54,14 @@
 //! in the kernel. The cost is at most one fp16 ulp of the scale, i.e. `2^-11`
 //! of it, against an int8 grid whose step is `1/127`.
 //!
-//! `INFERNO_HYPER_HC8` is the switch and it is **OFF by default**: the shipped
-//! path stays the checkpoint's BF16, byte for byte, and the arm is an arithmetic
-//! change that owes its KLD number (rule 20: the decode path is T=1, the T=66
-//! gate does not reach a decode-only kernel).
+//! `INFERNO_HYPER_HC8` is the switch and it is **`down` by default**: the
+//! shipped path converts the 97 `down` mix matrices (635,699,200 B of BF16
+//! replaced by 337,715,200 B of hc8, −297,984,000 B a token window) on top of
+//! the default f16 dense scales. Measured on the stack at T=66: KLD **0.05522**
+//! (W19-OPTSET), 0.00046 inside the strict 0.05568 bar, against 0.05581 for
+//! the same stack with the matrices left BF16. That arm changes the model's
+//! arithmetic, so its KLD number is the gate (rule 20), not a digest. Explicit
+//! empty, `0` and `off` restore the checkpoint's BF16 path byte for byte.
 //!
 //! **Where the format is read.** The decode form's two phases
 //! (`ew_hyper_down_hc8`, `ew_hyper_up_hc8` and their row-batched `_rows`
@@ -128,26 +132,30 @@ pub const Mode = enum {
     /// The switch is off: all 194 matrices stay the checkpoint's BF16.
     off,
     /// The `down` matrix `[hc_lowrank, hyper]` of both blocks of every layer,
-    /// plus the final mixer's: 97 of 194. Measured +0.00122 at T=66 — outside
-    /// the 0.05568 bar.
+    /// plus the final mixer's: 97 of 194. **The shipped default.** On top of
+    /// the default f16 dense scales the T=66 arm reads 0.05522 — 0.00046
+    /// inside the 0.05568 bar — and saves 0.37–0.45 ms/token in warm decode
+    /// (W19-OPTSET). Alone, with f32 dense scales, it measured +0.00122
+    /// against the 0.05482 control (outside the bar).
     down,
     /// The `up` matrix `[hyper, hc_lowrank]` of both blocks of every layer, plus
     /// the final mixer's: 97 of 194, the same 297,984,000 B a token window.
     /// Priced by subtraction at +0.00039.
     up,
-    /// All 194 mix matrices: measured +0.00161 at T=66 (0.05643).
+    /// All 194 mix matrices: measured +0.00161 at T=66 alone (0.05643), and
+    /// 0.05622 on top of the f16 dense scales — outside the bar, opt-in.
     both,
 };
 
-/// `INFERNO_HYPER_HC8`'s value as a mode. **OFF by default**: absent, empty,
-/// `0` and `off` are off; `down` and `up` select one matrix of each block, and
-/// `1` / `all` / `both` select all 194. **Any other value is a refusal** — a
-/// switch that fell back to off on a typo would be an arm that measured the
-/// control and read as a null result.
+/// `INFERNO_HYPER_HC8`'s value as a mode. **`down` by default**: absent selects
+/// `down`; explicit empty, `0` and `off` are off; `down` and `up` select one
+/// matrix of each block, and `1` / `all` / `both` select all 194. **Any other
+/// value is a refusal** — a switch that fell back to a default on a typo would
+/// be an arm that measured the control and read as a null result.
 ///
 /// The arm changes the arithmetic of the model's residual mix, so it is a KLD
-/// arm (rule 20), not a build option; the default flip is the orchestrator's
-/// call on its number.
+/// arm (rule 20), not a build option; the default was chosen on W19-OPTSET's
+/// measured T=66 number (B-RN + `down` 0.05522, inside the 0.05568 bar).
 pub fn mode() error{HyperHc8ModeInvalid}!Mode {
     assert(enable_variable.len > 0);
     assert(block_elements > 0);
@@ -846,15 +854,17 @@ pub fn dequantise(converted: Converted, rows: u32, cols: u32, out: []f32) void {
     assert(out.len == @as(usize, rows) * cols);
 }
 
-test "the switch reads as a mode, is off unless asked, and refuses a typo" {
+test "the switch reads as a mode, defaults to down, and refuses a typo" {
     setEnabledForTest(null);
     defer setEnabledForTest(null);
 
-    // Absent, empty, `0` and `off` are the shipped BF16 path: a silent flip of
-    // this default fails here rather than in a checkpoint run. `down` and `up`
-    // select one matrix of each block, `1` / `all` / `both` the whole set, and
-    // anything else is a refusal — never a fallback to off.
-    try std.testing.expectEqual(Mode.off, try switchMode(null));
+    // Absent means the shipped `down` path (W19-OPTSET: B-RN + down T=66 KLD
+    // 0.05522, inside the 0.05568 bar); a silent flip of this default fails
+    // here rather than in a checkpoint run. Explicit empty, `0` and `off` are
+    // the shipped BF16 path. `down` and `up` select one matrix of each block,
+    // `1` / `all` / `both` the whole set, and anything else is a refusal —
+    // never a fallback to the default.
+    try std.testing.expectEqual(Mode.down, try switchMode(null));
     try std.testing.expectEqual(Mode.off, try switchMode(""));
     try std.testing.expectEqual(Mode.off, try switchMode("0"));
     try std.testing.expectEqual(Mode.off, try switchMode("off"));
@@ -865,7 +875,7 @@ test "the switch reads as a mode, is off unless asked, and refuses a typo" {
     try std.testing.expectEqual(Mode.both, try switchMode("both"));
     try std.testing.expectError(error.HyperHc8ModeInvalid, switchMode("dn"));
     try std.testing.expectError(error.HyperHc8ModeInvalid, switchMode("yes"));
-    try std.testing.expectEqual(false, try enabled());
+    try std.testing.expectEqual(true, try enabled());
 
     // The whitelist halves follow the mode, and only `both` needs the mirror to
     // hold two matrices.
@@ -885,7 +895,7 @@ fn switchMode(text: ?[]const u8) error{HyperHc8ModeInvalid}!Mode {
     assert(enable_variable.len > 0);
     assert(block_elements > 0);
 
-    const value = text orelse return .off;
+    const value = text orelse return .down;
     if (value.len == 0) return .off;
     if (std.mem.eql(u8, value, "0") or std.mem.eql(u8, value, "off")) return .off;
     if (std.mem.eql(u8, value, "down")) return .down;
