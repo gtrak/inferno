@@ -1,0 +1,14 @@
+=== kld-brn-both
+PPL 3.2859 +/- 0.0433   base PPL 3.2733   ln(PPL/base) 0.00386
+KLD mean 0.05622  median 0.01214  p99 0.6471  max 13.2749
+same top-1 92.14%   mean |dlogp| of the base top-1 0.11345
+KLD median 0.01214  p99 0.6471  max 13.2749   (T 66, 100 chunks of 512 ids, 25500 scored rows)
+wall 2721 s (load 283 s; warm-up 0 forwards 0 s; scored 2418 s at 24.18 s/chunk, of which prefill 2376 s and KLD 5 s on 24 threads); 5310193 cold expert fetches
+BELOW THE BAR: KLD mean 0.05622 against basalt's 0.05568 (0.00054 outside), same top-1 92.14% against 92.26%, ln(PPL/base) 0.00386 against their 0.00491 (PPL 3.2859 over base 3.2733, 100 chunks at T 66)
+=== kld-brn-down
+PPL 3.2851 +/- 0.0431   base PPL 3.2733   ln(PPL/base) 0.00360
+KLD mean 0.05522  median 0.01201  p99 0.6501  max 10.1594
+same top-1 92.13%   mean |dlogp| of the base top-1 0.11230
+KLD median 0.01201  p99 0.6501  max 10.1594   (T 66, 100 chunks of 512 ids, 25500 scored rows)
+wall 2729 s (load 295 s; warm-up 0 forwards 0 s; scored 2413 s at 24.13 s/chunk, of which prefill 2370 s and KLD 4 s on 24 threads); 5311401 cold expert fetches
+AT OR ABOVE THE BAR: KLD mean 0.05522 against basalt's 0.05568 (0.00046 inside), same top-1 92.13% against 92.26%, ln(PPL/base) 0.00360 against their 0.00491 (PPL 3.2851 over base 3.2733, 100 chunks at T 66)

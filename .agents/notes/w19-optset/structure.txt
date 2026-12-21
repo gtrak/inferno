@@ -1,0 +1,18 @@
+W19-OPTSET structure diagnostics (T=66, 100 chunks, 25,500 rows; computed from rows gz)
+top-1 differences vs recorded control:
+  B-RN default:        1,089 / 25,500 (4.27 %)
+  B-RN + hc8 both:     1,177 (4.62 %)
+  B-RN + hc8 down:     1,091 (4.28 %)
+flip-set overlaps vs control:
+  B-RN & both: 616 common of 1,089/1,177 (56.6 % of B-RN's, 52.3 % of both's); union 1,650
+  B-RN & down: 597 common of 1,089/1,091 (54.8 % / 54.7 %); union 1,583
+differences between arms:
+  both vs B-RN top-1: 1,117 rows differ
+  down vs B-RN top-1: 1,065 rows differ
+KLD decomposition (row means):
+  B-RN   vs ctl: +0.000991 (trim5 +0.00047)
+  both   vs ctl: +0.001399 (trim5 +0.00065)
+  down   vs ctl: +0.000407 (trim5 +0.00053)
+  both   vs B-RN: +0.000408 (trim5 +0.00023)
+  down   vs B-RN: -0.000584 (trim5 -0.00010)
+same top-1 rate: control 92.17 % (recorded); B-RN 92.15 %; both 92.14 %; down 92.13 %

@@ -39,9 +39,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::load::ffi::{
-    CopyExtent, DenseMode, DeviceSession, EXTENT_MODE_E4M3, EXTENT_MODE_Q8, EXTENT_MODE_RAW,
-    Extent, LoadError, Q8_BLOCK_ELEMENTS, Session, q8_scale_bytes, q8_scale_region,
-    q8_scales_per_row, quantise_rows, quantise_rows_q8, witness_fold,
+    CopyExtent, DenseMode, DeviceSession, EXTENT_MODE_E4M3, EXTENT_MODE_HC8, EXTENT_MODE_Q8,
+    EXTENT_MODE_RAW, Extent, HC8_BLOCK_ELEMENTS, LoadError, Q8_BLOCK_ELEMENTS, Session,
+    q8_scale_bytes, q8_scale_region, q8_scales_per_row, quantise_rows, quantise_rows_hc8,
+    quantise_rows_q8, witness_fold,
 };
 use crate::load::mmap::{MapError, Shards};
 use crate::load::safetensors::ParsedFile;
@@ -51,6 +52,9 @@ pub const VERIFY_STRIDE: usize = 512;
 
 /// Default window, in bytes: the head and the tail of a sampled extent.
 pub const VERIFY_WINDOW: u64 = 4_096;
+
+/// Bytes of one hc8 block scale: fp16 (`hyper_hc8.scale_bytes`).
+pub const HC8_SCALE_BYTES: u64 = 2;
 
 /// How one load is driven.
 #[derive(Debug, Clone)]
@@ -564,7 +568,10 @@ pub fn compare_extent(
     index: usize,
     options: &LoadOptions,
 ) -> Result<(), LoadPipelineError> {
-    if extent.mode == EXTENT_MODE_E4M3 || extent.mode == EXTENT_MODE_Q8 {
+    if extent.mode == EXTENT_MODE_E4M3
+        || extent.mode == EXTENT_MODE_Q8
+        || extent.mode == EXTENT_MODE_HC8
+    {
         return compare_converted_extent(shards, device, extent, index, options);
     }
     if extent.mode != EXTENT_MODE_RAW {
@@ -637,7 +644,22 @@ fn compare_converted_extent(
     // One scale per output row for E4M3, one per 32 contracted elements for int8:
     // the layout is the mode's, and the offset arithmetic below reads it rather
     // than assuming the per-row spelling.
-    let scales_per_row = if extent.mode == EXTENT_MODE_Q8 {
+    let scales_per_row = if extent.mode == EXTENT_MODE_HC8 {
+        // One fp16 scale per 32 contracted elements: the hc8 layout sizes its
+        // scale region from the same block count `hyper_hc8.blocksPerRow` reads.
+        if !cols.is_multiple_of(HC8_BLOCK_ELEMENTS as u64) {
+            return Err(LoadPipelineError::LayoutMismatch {
+                name: String::from("extent"),
+                what: String::from("an hc8 extent's row is not a whole number of 32-blocks"),
+            });
+        }
+        usize::try_from(cols / HC8_BLOCK_ELEMENTS as u64).map_err(|_| {
+            LoadPipelineError::LayoutMismatch {
+                name: String::from("extent"),
+                what: String::from("an hc8 extent has no scale layout"),
+            }
+        })?
+    } else if extent.mode == EXTENT_MODE_Q8 {
         // One per 32 contracted elements, or one for the whole row when the
         // fold-free layout is on: the verifier asks the one helper the producer's
         // `dense_int8.blocksPerRow` is mirrored in, so the offset below cannot
@@ -678,29 +700,41 @@ fn compare_converted_extent(
             u32::try_from(window_rows).map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
         let row_width =
             u32::try_from(row_bytes).map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
-        let (codes, scales) = if extent.mode == EXTENT_MODE_Q8 {
-            quantise_rows_q8(source, row_width, rows)?
-        } else {
-            quantise_rows(source, row_width, rows)?
-        };
-        let codes_at = extent.slot + first_row * cols;
-        require_equal(device, index, codes_at, &codes)?;
-        // A scale is compared as its own bytes rather than as an `f32`:
+        // A scale is compared as its own little-endian bytes, not as a float:
         // `-0.0 == 0.0` in floating point and this comparison is about bytes.
-        // The width is the running layout's (`dense_int8.scaleBytes`): four for
-        // the shipped f32 scale, two under `INFERNO_Q8_SCALES_F16`.
-        let scale_bytes: Vec<u8> = if extent.mode == EXTENT_MODE_Q8 {
-            q8_scale_region(&scales)
-        } else {
-            scales
-                .iter()
-                .flat_map(|scale| scale.to_bits().to_le_bytes())
-                .collect()
-        };
-        let scale_width: u64 = if extent.mode == EXTENT_MODE_Q8 {
+        // The width is the mode's — four for Q8_0's f32 blocks and E4M3's f32
+        // row scale, two for hc8's fp16 blocks — and the running q8 layout's own
+        // width (`dense_int8.scaleBytes`), two under `INFERNO_Q8_SCALES_F16`.
+        let scale_width: u64 = if extent.mode == EXTENT_MODE_HC8 {
+            HC8_SCALE_BYTES
+        } else if extent.mode == EXTENT_MODE_Q8 {
             q8_scale_bytes() as u64
         } else {
             4
+        };
+        let scale_bytes: Vec<u8> = if extent.mode == EXTENT_MODE_HC8 {
+            let (codes, scales) = quantise_rows_hc8(source, row_width, rows)?;
+            require_equal(device, index, extent.slot + first_row * cols, &codes)?;
+            scales
+                .iter()
+                .flat_map(|scale| scale.to_le_bytes())
+                .collect()
+        } else {
+            let (codes, scales) = if extent.mode == EXTENT_MODE_Q8 {
+                quantise_rows_q8(source, row_width, rows)?
+            } else {
+                quantise_rows(source, row_width, rows)?
+            };
+            let codes_at = extent.slot + first_row * cols;
+            require_equal(device, index, codes_at, &codes)?;
+            if extent.mode == EXTENT_MODE_Q8 {
+                q8_scale_region(&scales)
+            } else {
+                scales
+                    .iter()
+                    .flat_map(|scale| scale.to_bits().to_le_bytes())
+                    .collect()
+            }
         };
         let scale_at = scales_at + first_row * scales_per_row as u64 * scale_width;
         require_equal(device, index, scale_at, &scale_bytes)?;
@@ -828,7 +862,7 @@ fn cross_check_extent(
             }
             Ok(())
         }
-        EXTENT_MODE_E4M3 | EXTENT_MODE_Q8 => {
+        EXTENT_MODE_E4M3 | EXTENT_MODE_Q8 | EXTENT_MODE_HC8 => {
             if extent.rows == 0 || !extent.byte_len.is_multiple_of(extent.rows) {
                 return Err(LoadPipelineError::LayoutMismatch {
                     name: String::from("extent"),
@@ -846,21 +880,32 @@ fn cross_check_extent(
                 .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
             let row_width = u32::try_from(row_bytes)
                 .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
-            let (codes, scales) = if extent.mode == EXTENT_MODE_Q8 {
-                quantise_rows_q8(&source, row_width, rows)?
-            } else {
-                quantise_rows(&source, row_width, rows)?
-            };
             // The head rows: their codes open the codes region, their scales
-            // open the scale region.
-            require_equal(device, index, extent.slot, &codes)?;
-            let scale_bytes: Vec<u8> = if extent.mode == EXTENT_MODE_Q8 {
-                q8_scale_region(&scales)
-            } else {
+            // open the scale region. hc8's scales are fp16, so the byte width
+            // is the mode's, exactly as the sampled comparison above reads it;
+            // the q8 layout's is `q8_scale_bytes` under `INFERNO_Q8_SCALES_F16`.
+            let scale_bytes: Vec<u8> = if extent.mode == EXTENT_MODE_HC8 {
+                let (codes, scales) = quantise_rows_hc8(&source, row_width, rows)?;
+                require_equal(device, index, extent.slot, &codes)?;
                 scales
                     .iter()
-                    .flat_map(|scale| scale.to_bits().to_le_bytes())
+                    .flat_map(|scale| scale.to_le_bytes())
                     .collect()
+            } else {
+                let (codes, scales) = if extent.mode == EXTENT_MODE_Q8 {
+                    quantise_rows_q8(&source, row_width, rows)?
+                } else {
+                    quantise_rows(&source, row_width, rows)?
+                };
+                require_equal(device, index, extent.slot, &codes)?;
+                if extent.mode == EXTENT_MODE_Q8 {
+                    q8_scale_region(&scales)
+                } else {
+                    scales
+                        .iter()
+                        .flat_map(|scale| scale.to_bits().to_le_bytes())
+                        .collect()
+                }
             };
             require_equal(
                 device,

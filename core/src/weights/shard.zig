@@ -58,6 +58,7 @@ const cuda_context = @import("../hw/api.zig").cuda_context;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const dense_fp8 = @import("dense_fp8.zig");
 const dense_int8 = @import("dense_int8.zig");
+const hyper_hc8 = @import("hyper_hc8.zig");
 const manifest = @import("manifest.zig");
 const module_reserve = @import("../mem/module_reserve.zig");
 const placement = @import("../mem/placement.zig");
@@ -918,21 +919,54 @@ pub const Accounting = struct {
     }
 };
 
-/// Device bytes one walk item occupies, which is its BF16 bytes unless the
-/// dense-E4M3 conversion claims it.
+/// The whitelists that claim a rank's BF16 tensors at load: the dense set
+/// (`dense_fp8`/`dense_int8`, one whitelist two layouts) and the hc8 hyper mix
+/// set (`hyper_hc8`, its own two matrices a block).
+///
+/// One struct rather than a second parameter on every call because the two are
+/// the same kind of decision - "these slots hold converted bytes" - and the
+/// walk, the accounting and the extent pass must read the same answer from the
+/// same place. Either list is null when its switch is off, so the shipped path
+/// is the BF16 walk byte for byte.
+pub const Conversions = struct {
+    /// The dense whitelist, or null when neither dense layout is asked for.
+    dense: ?[]const dense_fp8.Member = null,
+    /// The hc8 hyper mix whitelist, or null when `INFERNO_HYPER_HC8` is off.
+    hc8: ?[]const hyper_hc8.Member = null,
+
+    /// Whether any conversion is claimed at all: the walk's fast path.
+    pub fn any(self: Conversions) bool {
+        assert(@sizeOf(Conversions) == 4 * @sizeOf(usize));
+        return self.dense != null or self.hc8 != null;
+    }
+};
+
+/// Device bytes one walk item occupies, which is its BF16 bytes unless a
+/// conversion claims it.
 ///
 /// One function decides this for both the accounting pass and the extent pass,
 /// so the arena cannot be sized from one answer and filled from another.
 pub fn itemDeviceBytes(
     item: Item,
-    members: ?[]const dense_fp8.Member,
+    conversions: Conversions,
 ) u64 {
     assert(item.rows > 0);
     assert(item.ref.byte_len > 0);
 
-    const list = members orelse return itemBytes(item);
-    if (list.len == 0) return itemBytes(item);
+    if (!conversions.any()) return itemBytes(item);
     if (item.storage != .device_fixed) return itemBytes(item);
+    // The hc8 set is asked first: it names two tensors a block, and the dense
+    // whitelist names none of them, so the two answers cannot disagree - but
+    // only one of them can be the one the extent is filled in.
+    if (conversions.hc8) |hc8| {
+        if (hyper_hc8.residentFor(hc8, item.ref, item.rows)) |resident| {
+            return resident.total();
+        } else {
+            assert(hyper_hc8.residentFor(hc8, item.ref, item.rows) == null);
+        }
+    }
+    const list = conversions.dense orelse return itemBytes(item);
+    if (list.len == 0) return itemBytes(item);
     // One whitelist, two formats: `INFERNO_DENSE_INT8` picks which layout claims
     // the dense tensors, and `itemConverted` reads the same answer so the arena
     // cannot be sized from one format and filled in the other.
@@ -951,30 +985,35 @@ pub fn itemDeviceBytes(
     }
 }
 
-/// Whether the conversion claims `item`; the extent mode follows it.
+/// Whether a conversion claims `item`; the extent mode follows it.
 pub fn itemConverted(
     item: Item,
-    members: ?[]const dense_fp8.Member,
+    conversions: Conversions,
 ) bool {
     assert(item.rows > 0);
     assert(item.ref.byte_len > 0);
 
-    const list = members orelse return false;
-    if (list.len == 0) return false;
+    if (!conversions.any()) return false;
     if (item.storage != .device_fixed) return false;
-    return convertedMode(list, item.ref, item.rows) != null;
+    return convertedMode(conversions, item.ref, item.rows) != null;
 }
 
-/// Which conversion claims the row slice `rows` of `ref`, or null when neither
+/// Which conversion claims the row slice `rows` of `ref`, or null when none
 /// does: the one function the size and the extent's fill mode both read.
 pub fn convertedMode(
-    members: []const dense_fp8.Member,
+    conversions: Conversions,
     ref: manifest.TensorRef,
     rows: u64,
 ) ?ExtentMode {
-    assert(members.len > 0);
     assert(rows > 0);
 
+    if (conversions.hc8) |hc8| {
+        if (hyper_hc8.residentFor(hc8, ref, rows) != null) return .hc8;
+    } else {
+        assert(conversions.hc8 == null);
+    }
+    const members = conversions.dense orelse return null;
+    if (members.len == 0) return null;
     if (dense_int8.enabled()) {
         if (dense_int8.residentFor(members, ref, rows) != null) return .q8;
         return null;
@@ -985,8 +1024,8 @@ pub fn convertedMode(
 
 const CountSink = struct {
     accounting: Accounting = .{},
-    /// The dense-E4M3 whitelist, or null when the conversion is off.
-    members: ?[]const dense_fp8.Member = null,
+    /// The conversion whitelists; empty when every switch is off.
+    members: Conversions = .{},
 
     fn sink(self: *CountSink) Sink {
         assert(@intFromPtr(self) != 0);
@@ -1047,12 +1086,12 @@ pub fn account(
     rank: u32,
     mode: placement.DenseMode,
     mtp: bool,
-    members: ?[]const dense_fp8.Member,
+    conversions: Conversions,
 ) !Accounting {
     assert(rank < rank_count);
     assert(subject.layers.len > 0);
 
-    var counter = CountSink{ .members = members };
+    var counter = CountSink{ .members = conversions };
     try walkRank(subject, rank, mode, mtp, counter.sink());
     const slab = try slabBytes(subject);
     if (counter.accounting.slab_count == 0) {
@@ -1740,6 +1779,9 @@ pub const ExtentMode = enum(u32) {
     /// Quantise each row of the source into int8 codes and one FP32 scale per
     /// 32 contracted elements, codes first (`dense_int8.Resident`).
     q8 = 2,
+    /// Quantise each row of the source into int8 codes and one **fp16** scale
+    /// per 32 contracted elements, codes first (`hyper_hc8.Resident`).
+    hc8 = 3,
 };
 
 /// One byte range this rank copies into its arena.
@@ -1765,8 +1807,8 @@ pub const Extent = struct {
 
 const ExtentSink = struct {
     extents: std.ArrayList(Extent),
-    /// The dense-E4M3 whitelist, or null when the conversion is off.
-    members: ?[]const dense_fp8.Member = null,
+    /// The conversion whitelists; empty when every switch is off.
+    members: Conversions = .{},
     /// Bytes of the region that cannot move, page-rounded: where slabs start.
     fixed_region_bytes: u64,
     slab_stride_bytes: u64,
@@ -1861,8 +1903,7 @@ const ExtentSink = struct {
         const converted = itemConverted(item, self.members);
         const slot_bytes = itemDeviceBytes(item, self.members);
         const mode = if (converted) mode: {
-            const list = self.members orelse return ShardError.slab_layout_mismatch;
-            break :mode convertedMode(list, item.ref, item.rows) orelse
+            break :mode convertedMode(self.members, item.ref, item.rows) orelse
                 return ShardError.slab_layout_mismatch;
         } else ExtentMode.raw;
         try self.extents.append(.{
@@ -1890,14 +1931,14 @@ fn collectExtents(
     hot: placement.HotSet,
     mode: placement.DenseMode,
     mtp: bool,
-    members: ?[]const dense_fp8.Member,
+    conversions: Conversions,
 ) ![]Extent {
     assert(rank < rank_count);
     assert(hot.count() <= accounting.slab_count);
 
     var collector = ExtentSink{
         .extents = std.ArrayList(Extent).init(allocator),
-        .members = members,
+        .members = conversions,
         .fixed_region_bytes = std.mem.alignForward(
             u64,
             accounting.fixed_bytes + accounting.fixed_padding_bytes,
@@ -2656,10 +2697,19 @@ fn planRank(
     // unset the accounting, the extents and the arena bytes are the BF16 ones,
     // byte for byte, because the list below is null.
     var whitelist = dense_fp8.MemberList{};
-    const members: ?[]const dense_fp8.Member = if (dense_fp8.enabled()) blk: {
-        whitelist = try dense_fp8.collect(subject);
-        break :blk whitelist.items();
-    } else null;
+    var hc8_whitelist = hyper_hc8.MemberList{};
+    const members = Conversions{
+        .dense = if (dense_fp8.enabled()) blk: {
+            whitelist = try dense_fp8.collect(subject);
+            break :blk whitelist.items();
+        } else null,
+        // The hc8 hyper mix set is its own whitelist and its own switch, and
+        // the switch is a mode: `down`, `up` or both halves.
+        .hc8 = if (try hyper_hc8.enabled()) blk: {
+            hc8_whitelist = try hyper_hc8.collect(subject);
+            break :blk hc8_whitelist.items();
+        } else null,
+    };
 
     const accounting = try account(subject, rank, mode, mtp, members);
     // The fixed region holds each tensor's slot rounded to `alignment_bytes`

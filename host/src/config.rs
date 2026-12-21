@@ -325,6 +325,11 @@ const FOREIGN_VARIABLES: [(&str, &str); 71] = [
         "core/model/exec.zig: the int8 expert prefill arm",
     ),
     (
+        "hyper_hc8",
+        "core/weights/hyper_hc8.zig: the hc8 hyper-mix arm (int8 codes + one \
+         fp16 scale per 32, default off)",
+    ),
+    (
         "hyper_single",
         "core/kernels/elementwise.zig: the one-term M=32 hyper-connection block \
          (shipped default since ef5e0e2, read through `hyper_mma_single_variable`)",
