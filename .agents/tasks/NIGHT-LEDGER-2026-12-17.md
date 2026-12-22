@@ -2641,3 +2641,19 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
 - **W21-ATTNDECCTX dispatched** (slot-16, `241bf5db`): fix the decode-attention context term
   (compacted selection + dense attend, split-K / 6→36 SMs), target 39 → ~18–22 ms at 1k–7.3k past.
   W20-LONGCTX (slot-20) still running the 262k prefill cliff.
+
+## 13:55 (12-22) — W20-LONGCTX merged (09e877c): the 262k prefill "cliff" is GONE — 4,429 t/s whole-prompt avg (was recorded 647 t/s on 12-14), no deep-end cliff; but chunk-4 is 23–28% below the recorded 6,006 t/s row → suspect B-RN (12-19)
+
+- Measured today (trunk c11f93c, 262,144 reservation, chunk 16,384, walk 2,048, 14/12/10/12, hop 2,
+  `--scenario stream`, 6 samples): **ctl65 14,797.0 ms = 4,429 t/s whole-prompt avg; chunk 4 = 3,552.6
+  ms = 4,612 t/s** (recorded cliff 647 t/s → **6.85×**). **Deep end (past 212,992): 4,388 t/s on
+  ids-16384 (−5.1 % vs chunk 4), 3,923 t/s on default ids (−9.3 %) — no cliff**, a single-digit slope
+  over 2.3× context.
+- Attribution (deep chunk): residency is NOT the mechanism (rank 0 0–7 cold fetches, 0.0–1.9 ms
+  exposed; ranks 1–3 expose 18–388 ms of a 3.7–4.2 s chunk). Rank-0 device 2,706 ms: GDN 799 (29.5 %),
+  routed MoE 582 (21.5 %), hyper 417, indexer+QSA 609 (22.5 %), PLE 194, shared 60, router 36 + ~1.0 s
+  outside laps.
+- **New red flag**: today's chunk-4 wall 3,552.6 ms vs 2,729.5 ms recorded (6,006 t/s) on 12-17 at
+  the same shape/flags (23–28 % slower) — not prompt/clocks/plan; prime suspect by date is the f16
+  dense-q8 scale default (B-RN, 12-19 20:30). **Session3 (`INFERNO_Q8_SCALES_F16=0`, ~5 min) dispatched
+  as W21-PREFILLREG.** 6 of 8 arms voided on load_average; deep-slope/walk-512 are direction only.
