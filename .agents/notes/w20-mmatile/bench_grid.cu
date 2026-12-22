@@ -121,7 +121,13 @@ cand(const int8_t *__restrict__ w, const __half *__restrict__ w_scale,
 }
 
 struct Shape { const char *name; int n; int k; };
-const Shape kShapes[] = {{"o_proj", 2560, 6144}, {"shared_down", 2560, 640}};
+const Shape kShapes[] = {{"o_proj", 2560, 6144},
+                         {"shared_down", 2560, 640},
+                         // not a verify shape today (n > rows_split_max_n 640
+                         // is 2,560 only) - measured so the eight-row grid is
+                         // not adopted blind for a wider `n`
+                         {"z_like", 6144, 2560},
+                         {"qkv_like", 10240, 2560}};
 
 int8_t *g_w[kMatrices];
 __half *g_s[kMatrices];

@@ -45,6 +45,15 @@ const lanes_per_row: u32 = 8;
 /// Output rows covered by one block (`gemv_rows_per_block`).
 const rows_per_block: u32 = 32;
 
+/// Output rows one block of the **wave-aligned** shared-band rows entry covers
+/// (`gemv_q8_rows_f32x_shared_rows2_8`): one warp, `warp_threads /
+/// lanes_per_row` (four) rows a warp per layer and two layers a lane, so
+/// `2 * (warp_threads / lanes_per_row)` = eight rows a block. It is the 64-row
+/// block's own body at a grid that fills the card - see the launcher.
+pub const shared_rows_span: u32 = 2 * (warp_threads / lanes_per_row);
+/// Threads per block of that entry: the one warp the span is sized for.
+pub const shared_rows_threads: u32 = warp_threads;
+
 /// Warps per block of the decode split of `gemv_nvfp4_f32`
 /// (`gemv_split_warps`), and the output rows that covers. The split's only
 /// difference from the full-width kernel is these two numbers: the per-row
@@ -600,6 +609,14 @@ pub const Kernels = struct {
     /// `gemv_q8_rows_f32x_shared_rows2_f16`: the same kernel over f16 block
     /// scales (`dense_int8.scalesF16Enabled`).
     q8_rows_f32x_shared_rows2_f16: kernel.Function,
+    /// `gemv_q8_rows_f32x_shared_rows2_8`: the same body at the **wave-aligned**
+    /// grid - one warp and eight output rows a block (`rows_per_block` 8), so
+    /// `n` 2,560 is 320 blocks over 36 SMs instead of 40. Every word is the
+    /// 64-row entry's.
+    q8_rows_f32x_shared_rows2_8: kernel.Function,
+    /// `gemv_q8_rows_f32x_shared_rows2_8_f16`: the same kernel over f16 block
+    /// scales (`dense_int8.scalesF16Enabled`).
+    q8_rows_f32x_shared_rows2_8_f16: kernel.Function,
     /// `gemv_q8_rows_f32x_split`: the split grid of the f32-activation rows
     /// form - `split_rows_per_block` (eight) output rows a block on a 64-thread
     /// block, for a small `n` whose full-width grid leaves SMs idle.
@@ -777,6 +794,8 @@ pub const Kernels = struct {
             .q8_rows_f32x_f16 = try module.function("gemv_q8_rows_f32x_f16"),
             .q8_rows_f32x_shared_rows2 = try module.function("gemv_q8_rows_f32x_shared_rows2"),
             .q8_rows_f32x_shared_rows2_f16 = try module.function("gemv_q8_rows_f32x_shared_rows2_f16"),
+            .q8_rows_f32x_shared_rows2_8 = try module.function("gemv_q8_rows_f32x_shared_rows2_8"),
+            .q8_rows_f32x_shared_rows2_8_f16 = try module.function("gemv_q8_rows_f32x_shared_rows2_8_f16"),
             .q8_rows_f32x_split = try module.function("gemv_q8_rows_f32x_split"),
             .q8_rows_f32x_split_f16 = try module.function("gemv_q8_rows_f32x_split_f16"),
             .q8_qsplit_f32x = try module.function("gemv_q8_qsplit_f32x"),
@@ -3479,12 +3498,20 @@ pub fn launchGemvQ8RowsF32x(
     try launchQ8Injected(q8Function(&kernels.q8_rows_f32x, &kernels.q8_rows_f32x_f16), stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, inject, false);
 }
 
-/// Launches `gemv_q8_rows_f32x_shared_rows2`: the weight-once rows form of the
+/// Launches `gemv_q8_rows_f32x_shared_rows2_8`: the weight-once rows form of the
 /// f32-activation int8 GEMV over `rows` (2..`shared_tokens_max`) activation
-/// rows, two output rows a lane. The block covers 64 output rows (the grid's
-/// row axis is `gridRows(shape.n, 2 * rows_per_block)`), and every written
-/// word is `launchGemvQ8RowsF32x`'s row for row (`the shared-band rows2 f32x
-/// gemv is bit-identical to the row-batched launch`).
+/// rows, two output rows a lane, at the **wave-aligned grid**: one warp (32
+/// threads) and `shared_rows_span` (eight) output rows a block, so `n` 2,560 is
+/// 320 blocks over a 36-SM card instead of 40.
+///
+/// The 256-thread entry's 64-row block puts that `n` on 1.1 blocks a SM and
+/// lands at 50 % of the 474.3 GB/s ceiling; the same body at the smaller block
+/// measures 1.21-1.30x on `o_proj` (2560x6144) and the shared expert's `down`
+/// (2560x640) at rows 2/3/5 (`bench_grid`, eight cold matrices), every word the
+/// row-batched launch's (`the shared-band rows2 f32x gemv is bit-identical to
+/// the row-batched launch` covers both entries). It is a grid change and
+/// nothing else: the arithmetic, the eight lanes a row and the accumulator are
+/// the 256-thread entry's, body for body.
 pub fn launchGemvQ8RowsF32xSharedRows2(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -3525,9 +3552,9 @@ pub fn launchGemvQ8RowsF32xSharedRows2(
     };
     assert(parameters.len == 9);
 
-    try q8Function(&kernels.q8_rows_f32x_shared_rows2, &kernels.q8_rows_f32x_shared_rows2_f16).launch(
-        .{ 1, gridRows(shape.n, rows_per_block * 2), 1 },
-        .{ block_threads, 1, 1 },
+    try q8Function(&kernels.q8_rows_f32x_shared_rows2_8, &kernels.q8_rows_f32x_shared_rows2_8_f16).launch(
+        .{ 1, gridRows(shape.n, shared_rows_span), 1 },
+        .{ shared_rows_threads, 1, 1 },
         0,
         stream.handle,
         parameters[0..],
@@ -12350,12 +12377,76 @@ fn checkQ8RowsF32xSplitAgrees(harness: *Harness, shape: Shape, rows: u32) !void 
     try std.testing.expectEqual(@as(usize, 0), differing);
 }
 
-/// Byte-for-byte comparison of `gemv_q8_rows_f32x_shared_rows2` against the
-/// row-batched `launchGemvQ8RowsF32x` it replaces at the wide shapes' row
-/// counts (rows 2..=`shared_tokens_max`), into a padded row stride at a
-/// nonzero `y_first`.
+/// Launches one **named** shared-band rows entry (`rows2` or `rows2_8`)
+/// directly at `rows` - the gate that pins both grids needs a row count the
+/// dispatcher never sends them (`rows` 1 keeps the row-batched launch), and the
+/// dispatcher's launcher asserts its own `rows > 1` contract.
+fn launchQ8RowsF32xSharedEntry(
+    harness: *Harness,
+    shape: Shape,
+    rows: u32,
+    span: u32,
+    threads: u32,
+    f32_function: *const kernel.Function,
+    f16_function: *const kernel.Function,
+    weights: *const cuda_context.DeviceBuffer,
+    scales: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    row_stride: u32,
+    y_first: u32,
+) !void {
+    assert(rows > 0 and rows <= shared_tokens_max);
+    assert(span > 0 and threads > 0);
+    var weight_arg = weights.pointer;
+    var scale_arg = scales.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var stride_arg: c_int = @intCast(row_stride);
+    var first_arg: c_int = @intCast(y_first);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+    };
+    assert(parameters.len == 9);
+    try q8Function(f32_function, f16_function).launch(
+        .{ 1, gridRows(shape.n, span), 1 },
+        .{ threads, 1, 1 },
+        0,
+        harness.stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Byte-for-byte comparison of a shared-band rows entry against the
+/// row-batched `launchGemvQ8RowsF32x` it stands in for, into a padded row stride
+/// at a nonzero `y_first`. `span` 0 launches through the dispatcher's own
+/// launcher (`gemv_q8_rows_f32x_shared_rows2_8`); anything else launches the
+/// named pair directly at that span and thread count.
 fn checkQ8RowsF32xSharedRows2Agrees(harness: *Harness, shape: Shape, rows: u32) !void {
-    assert(rows > 1 and rows <= shared_tokens_max);
+    return checkQ8RowsF32xSharedSpanAgrees(harness, shape, rows, 0, 0, null, null);
+}
+
+fn checkQ8RowsF32xSharedSpanAgrees(
+    harness: *Harness,
+    shape: Shape,
+    rows: u32,
+    span: u32,
+    threads: u32,
+    f32_function: ?*const kernel.Function,
+    f16_function: ?*const kernel.Function,
+) !void {
+    assert(rows > 0 and rows <= shared_tokens_max);
     assert(shape.n > 0 and shape.k > 0);
     assert(shape.n % 8 == 0);
 
@@ -12401,18 +12492,36 @@ fn checkQ8RowsF32xSharedRows2Agrees(harness: *Harness, shape: Shape, rows: u32) 
         rows,
         null,
     );
-    try launchGemvQ8RowsF32xSharedRows2(
-        &harness.kernels,
-        &harness.stream,
-        &weights,
-        &scales,
-        &x,
-        &shared,
-        row_stride,
-        y_first,
-        shape,
-        rows,
-    );
+    if (f32_function) |function| {
+        try launchQ8RowsF32xSharedEntry(
+            harness,
+            shape,
+            rows,
+            span,
+            threads,
+            function,
+            f16_function.?,
+            &weights,
+            &scales,
+            &x,
+            &shared,
+            row_stride,
+            y_first,
+        );
+    } else {
+        try launchGemvQ8RowsF32xSharedRows2(
+            &harness.kernels,
+            &harness.stream,
+            &weights,
+            &scales,
+            &x,
+            &shared,
+            row_stride,
+            y_first,
+            shape,
+            rows,
+        );
+    }
     try harness.stream.synchronize();
 
     const expected = try allocator.alloc(f32, @intCast(@as(u64, rows) * row_stride));
@@ -12448,14 +12557,42 @@ test "the shared-band rows2 f32x gemv is bit-identical to the row-batched launch
     defer harness.close();
 
     try std.testing.expectEqualStrings(
+        "gemv_q8_rows_f32x_shared_rows2_8",
+        std.mem.span(harness.kernels.q8_rows_f32x_shared_rows2_8.name),
+    );
+    try std.testing.expectEqualStrings(
         "gemv_q8_rows_f32x_shared_rows2",
         std.mem.span(harness.kernels.q8_rows_f32x_shared_rows2.name),
     );
     // The verify's wide shapes (the shared expert's down and the indexed
-    // attention's o_proj are both n = 2,560) and a partial last 64-row block.
-    try checkQ8RowsF32xSharedRows2Agrees(&harness, .{ .n = 2560, .k = 256 }, 2);
-    try checkQ8RowsF32xSharedRows2Agrees(&harness, .{ .n = 2560, .k = 256 }, 3);
-    try checkQ8RowsF32xSharedRows2Agrees(&harness, .{ .n = 2560, .k = 256 }, 5);
+    // attention's o_proj are both n = 2,560) at every row count the dispatcher
+    // sends them, and a band that does not fill the last block.
+    for ([_]u32{ 2, 3, 5, 9 }) |rows| {
+        try checkQ8RowsF32xSharedRows2Agrees(&harness, .{ .n = 2560, .k = 256 }, rows);
+        // The 64-row entry the eight-row grid replaced, word for word, at the
+        // same rows: the two grids are pinned to each other and to the
+        // row-batched launch.
+        try checkQ8RowsF32xSharedSpanAgrees(
+            &harness,
+            .{ .n = 2560, .k = 256 },
+            rows,
+            rows_per_block * 2,
+            block_threads,
+            &harness.kernels.q8_rows_f32x_shared_rows2,
+            &harness.kernels.q8_rows_f32x_shared_rows2_f16,
+        );
+        // One row - the decode step, which keeps the row-batched launch and
+        // never reaches either entry - still has to produce the same words.
+        try checkQ8RowsF32xSharedSpanAgrees(
+            &harness,
+            .{ .n = 2560, .k = 256 },
+            1,
+            shared_rows_span,
+            shared_rows_threads,
+            &harness.kernels.q8_rows_f32x_shared_rows2_8,
+            &harness.kernels.q8_rows_f32x_shared_rows2_8_f16,
+        );
+    }
     try checkQ8RowsF32xSharedRows2Agrees(&harness, .{ .n = 648, .k = 64 }, 9);
 }
 

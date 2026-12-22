@@ -4452,19 +4452,23 @@ gemv_q8_rows_f32x_f16(const int8_t *__restrict__ w,
 // 2560x6144 73.92 -> 62.95 us and the shared `down` 2560x640 9.00 -> 7.87 us
 // (rows 2: 51.63 -> 48.12 / 6.33 -> 5.93; rows 5: 119.41 -> 99.37 /
 // 13.10 -> 11.93), every word identical to the row-batched launch.
-template <typename Scale>
+template <typename Scale, int kWarps = gemv_warps_per_block>
 __device__ __forceinline__ void q8_rows_f32x_shared_r2_entry(
     const int8_t *__restrict__ w, const Scale *__restrict__ w_scale,
     const float *__restrict__ x, float *__restrict__ y, int n, int k, int m,
     int y_row_stride, int y_first) {
-    const RowSlot slot = row_slot_at(static_cast<int>(blockIdx.y),
-                                     gemv_rows_per_block * 2);
+    // `kWarps` warps put `kSpan = kWarps * gemv_rows_per_warp` rows in the
+    // block's first layer and `row1` owns the same number again one span up, so
+    // the block covers `2 * kSpan` output rows and `row_slot_at`'s second
+    // argument - the block **stride** - is that doubled span.
+    constexpr int kSpan = kWarps * gemv_rows_per_warp;
+    const RowSlot slot = row_slot_at(static_cast<int>(blockIdx.y), 2 * kSpan);
     if (slot.row >= n || m <= 0 || m > gemv_shared_tokens_max) {
         return;
     }
     const int units = k / 16;
     const int row0 = slot.row;
-    const int row1 = slot.row + gemv_rows_per_block;
+    const int row1 = slot.row + kSpan;
     const bool live1 = row1 < n;
     const int8_t *w0 = w + static_cast<size_t>(row0) * static_cast<size_t>(k);
     const int8_t *w1 =
@@ -4545,6 +4549,51 @@ gemv_q8_rows_f32x_shared_rows2_f16(const int8_t *__restrict__ w,
                                    int y_row_stride, int y_first) {
     q8_rows_f32x_shared_r2_entry<__half>(w, w_scale, x, y, n, k, m,
                                          y_row_stride, y_first);
+}
+
+// The **wave-aligned** entries of the same body: one warp (32 threads) and
+// eight output rows a block instead of eight warps and sixty-four.
+//
+// The shipped 256-thread entry puts `n` 2,560 - the shared expert's `down` and
+// the indexed attention's `o_proj` - on **40 blocks over 36 SMs**: 32 SMs run
+// one block and 4 run two, so the launch takes the two-block SMs' time and
+// lands at 50 % of the 474.3 GB/s ceiling (rows 3, `bench_grid`). The warp
+// count is the same either way (`n / 8` warps, 8.9 a SM); what changes is the
+// **balance**: 8-row blocks are 320 blocks over 36 SMs, 8 or 9 a SM.
+//
+// Measured on eight cold matrices (`bench_grid`, 100 iters, rows 2/3/5), every
+// word identical to the row-batched launch:
+//
+//   shape          rows   shipped 64-row   wave-aligned 8-row   ratio
+//   o_proj  2560   2      55.07 us         42.98 us             1.28x
+//                  3      69.86 us         55.19 us             1.27x
+//                  5     103.77 us         79.54 us             1.30x
+//   shared_down    2       5.87 us          4.84 us             1.21x
+//   (2560x640)     3       7.85 us          6.28 us             1.25x
+//                  5      11.68 us          9.12 us             1.28x
+//
+// 94 registers a thread at 32 threads a block is 21 blocks a SM by the register
+// file (the 256-thread form is 2), so the smaller block is not an occupancy
+// trade: it is the same body, the same arithmetic and the same eight lanes a
+// row, at a grid that fills the card.
+extern "C" __global__ void __launch_bounds__(gemv_rows_per_warp * gemv_lanes_per_row)
+gemv_q8_rows_f32x_shared_rows2_8(const int8_t *__restrict__ w,
+                                 const float *__restrict__ w_scale,
+                                 const float *__restrict__ x,
+                                 float *__restrict__ y, int n, int k, int m,
+                                 int y_row_stride, int y_first) {
+    q8_rows_f32x_shared_r2_entry<float, 1>(w, w_scale, x, y, n, k, m,
+                                           y_row_stride, y_first);
+}
+
+extern "C" __global__ void __launch_bounds__(gemv_rows_per_warp * gemv_lanes_per_row)
+gemv_q8_rows_f32x_shared_rows2_8_f16(const int8_t *__restrict__ w,
+                                     const __half *__restrict__ w_scale,
+                                     const float *__restrict__ x,
+                                     float *__restrict__ y, int n, int k,
+                                     int m, int y_row_stride, int y_first) {
+    q8_rows_f32x_shared_r2_entry<__half, 1>(w, w_scale, x, y, n, k, m,
+                                            y_row_stride, y_first);
 }
 
 // The **split grid** of the f32-activation rows form: `gemv_split_rows_per_block`
