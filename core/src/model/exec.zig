@@ -2682,6 +2682,12 @@ var head_band_row_pairs: [placement.rank_count][mtp_k_max + 1]HeadBandPair =
 var route_spec_rank_miss: [placement.rank_count]u8 =
     [_]u8{0} ** placement.rank_count;
 
+/// The eager route misses observed while A2 is disarmed. Written beside the
+/// speculative flags before the head barrier, so a layer split updates its
+/// arming policy from the same four-rank answer on every rank.
+var route_eager_rank_miss: [placement.rank_count]u8 =
+    [_]u8{0} ** placement.rank_count;
+
 /// The A2 no-sync device route switch (W13-A2, `INFERNO_ROUTE_SPECULATIVE`).
 ///
 /// Shipped default **ON** since W19-A2WARM (warm-only, the operator's
@@ -2691,6 +2697,11 @@ var route_spec_rank_miss: [placement.rank_count]u8 =
 /// `loaded.openSequence`'s snapshot reservation, and both read it through this
 /// function so the snapshot and the armed step cannot disagree.
 pub const route_speculative_variable = "INFERNO_ROUTE_SPECULATIVE";
+
+/// Long-context eager observation has streaks of at most four all-hit steps;
+/// five therefore keeps A2 off while the working set keeps missing. A short
+/// warm stream re-arms after five hits and keeps the no-sync gain.
+pub const route_spec_eager_hits_max: u32 = 5;
 
 pub fn routeSpeculativeEnabled() bool {
     assert(route_speculative_variable.len > 0);
@@ -3121,6 +3132,12 @@ pub const Model = struct {
     route_eager_miss: bool = false,
     /// Print the per-forward outcome under the existing kernel audit switch.
     route_outcome_audit: bool = false,
+    /// Whether this one-token forward participates in the adaptive policy.
+    route_policy_step: bool = false,
+    /// A2 is optimistic initially. After a speculative miss it runs eager
+    /// observation steps; five consecutive all-hit eager steps re-arm it.
+    route_spec_armed: bool = true,
+    route_eager_hits: u32 = 0,
     /// Bit per **local** layer that ran the no-sync device path this attempt,
     /// so the end-of-step booking calls `resolved` only for them.
     route_spec_mask: u64 = 0,
@@ -4481,6 +4498,9 @@ pub const Model = struct {
     pub fn reset(self: *Model) !void {
         assert(self.state.length >= 0);
 
+        self.route_spec_armed = true;
+        self.route_eager_hits = 0;
+        self.route_policy_step = false;
         try self.state.reset();
         try self.fillRopeTables();
         if (self.ple_open) {
@@ -4550,6 +4570,8 @@ pub const Model = struct {
         // walk can restore and rerun the same rows. The flags are per-forward;
         // the retry clears `route_spec_active` so the rerun takes the A1/eager
         // path.
+        self.route_policy_step = tokens == 1 and
+            self.route_points != null and self.route_speculative_enabled;
         self.route_spec_active = false;
         self.route_spec_attempted = false;
         self.route_spec_miss = false;
@@ -4563,6 +4585,7 @@ pub const Model = struct {
             self.route_spec_active = false;
             self.route_spec_attempted = false;
             self.route_spec_miss = false;
+            self.route_policy_step = false;
         }
         if (self.routeSpecArmed(tokens)) {
             const provider = self.expert_provider.?;
@@ -4628,6 +4651,20 @@ pub const Model = struct {
             // all four ranks, so its band head is the same exchange the tail
             // joins (`forwardHeadBandSplit`).
             try self.forwardHeadBandStage(last_width);
+        }
+        if (self.route_policy_step) {
+            var miss = self.route_spec_retried;
+            if (!self.route_spec_attempted) {
+                if (self.stage == null) {
+                    miss = self.route_eager_miss;
+                } else {
+                    miss = false;
+                    for (route_eager_rank_miss[0..placement.rank_count]) |rank_miss| {
+                        miss = miss or rank_miss != 0;
+                    }
+                }
+            }
+            self.updateRouteSpecPolicy(self.route_spec_attempted, miss);
         }
         // A miss anywhere was reconciled (and cleared by the rerun) before the
         // head read a byte of the step's output.
@@ -5487,12 +5524,43 @@ pub const Model = struct {
     /// (`check_layers`).
     fn routeSpecArmed(self: *Model, tokens: u32) bool {
         if (!self.route_speculative_enabled) return false;
+        if (tokens == 1 and !self.route_spec_armed) return false;
         if (self.route_points == null) return false;
         if (!self.check_layers) return false;
         if (tokens == 0 or tokens > moe.dense_row_rows_max) return false;
         const provider = self.expert_provider orelse return false;
         const top_k: u32 = self.config.num_experts_per_tok;
         return self.routeTermsHold(tokens, provider, top_k);
+    }
+
+    /// Updates the one-token A2 policy after the head's cross-rank agreement.
+    /// `attempted` distinguishes a speculative outcome from an eager
+    /// observation; `miss` is the any-rank answer for layer split and the
+    /// local answer for a single-rank model. Rows keep their existing policy.
+    fn updateRouteSpecPolicy(self: *Model, attempted: bool, miss: bool) void {
+        assert(self.route_policy_step);
+        assert(self.route_points != null);
+        assert(self.route_speculative_enabled);
+        if (attempted) {
+            self.route_spec_armed = !miss;
+            self.route_eager_hits = 0;
+            return;
+        }
+        if (miss) {
+            self.route_spec_armed = false;
+            self.route_eager_hits = 0;
+            return;
+        }
+        if (self.route_spec_armed) {
+            self.route_eager_hits = 0;
+            return;
+        }
+        self.route_eager_hits += 1;
+        assert(self.route_eager_hits <= route_spec_eager_hits_max);
+        if (self.route_eager_hits == route_spec_eager_hits_max) {
+            self.route_spec_armed = true;
+            self.route_eager_hits = 0;
+        }
     }
 
     /// Copies the pre-token recurrent state into `route_points` row 0, on the
@@ -7107,6 +7175,9 @@ pub const Model = struct {
         // reruns the token on every stage (the retry is the next ring slice, so
         // the hop stays in step) and takes one more rendezvous so the tail's
         // rerun mixer output is on its stream before the peers copy it.
+        if (self.route_policy_step and !self.route_spec_attempted) {
+            route_eager_rank_miss[stage.rank] = @intFromBool(self.route_eager_miss);
+        }
         if (self.route_spec_attempted) {
             route_spec_rank_miss[stage.rank] = @intFromBool(self.route_spec_miss);
         }
