@@ -123,8 +123,8 @@ use crate::cache::{
     BlockPayload, CacheBudget, CacheConfig, CacheShape, HitPlan, PrefixCache, RowBytes,
 };
 use crate::engine::drafter::{
-    DraftedRound, DrafterKind, DrafterPortfolio, MtpSeed, RoundDevice, SpeculationConfig,
-    run_drafted_round_budget,
+    DraftedRound, DrafterKind, DrafterPortfolio, LadderMemory, MtpSeed, RoundDevice,
+    SpeculationConfig, run_drafted_round_budget,
 };
 use crate::engine::loaded::{BlockBytes, Checkpoint, OpenReport, Sequence, StepReport};
 use crate::engine::mtp::{MTP_K_MAX, MtpDrafts, RoundError, RoundOutcome};
@@ -699,6 +699,9 @@ struct Inner {
     /// them: the transport asks [`Engine::admit_request`] before it takes a
     /// permit, and that question needs the core's block bytes.
     cache_budget: Mutex<Option<CacheBudget>>,
+    /// The prompt-scoped realized-ids table the depth ladder carries from one
+    /// request of a prompt to its next (`LadderMemory`).
+    ladder: Arc<LadderMemory>,
 }
 
 impl Inner {
@@ -715,6 +718,7 @@ impl Inner {
             stats: Stats::new(),
             thread: Mutex::new(None),
             cache_budget: Mutex::new(None),
+            ladder: Arc::new(LadderMemory::new()),
         }
     }
 
@@ -2320,7 +2324,11 @@ fn start_drafted<'a>(
     }
     let config = settings.portfolio();
     let mut portfolio = if settings.adaptive {
-        DrafterPortfolio::with_adaptive(config)
+        DrafterPortfolio::with_adaptive_memory(
+            config,
+            Arc::clone(&inner.ladder),
+            prompt_hash(prompt),
+        )
     } else {
         DrafterPortfolio::new(config)
     };
@@ -2336,6 +2344,17 @@ fn start_drafted<'a>(
             failure: None,
         },
     }))
+}
+
+/// The token hash that scopes the engine's ladder memory to one prompt: a
+/// FNV-1a over the prompt's ids seeded with its length. Two requests of the
+/// same prompt hash the same; a different prompt does not.
+fn prompt_hash(prompt: &[u32]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (prompt.len() as u64);
+    for id in prompt {
+        hash = (hash ^ u64::from(*id)).wrapping_mul(0x100_0000_01b3);
+    }
+    hash.max(1)
 }
 
 /// The next token: the device argmax on the greedy path, the host sampler on

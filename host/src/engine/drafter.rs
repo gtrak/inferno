@@ -85,13 +85,15 @@
 //! the round returns. A plain step appends only `pending`, so it pushes nothing
 //! back.
 
+use std::sync::{Arc, Mutex};
+
 use serde::{Deserialize, Serialize};
 
 use crate::engine::loaded::Sequence;
 use crate::engine::mtp::{
     MTP_K_MAX, MtpDrafts, MtpRound, RoundError, RoundOutcome, run_mtp_drafts, run_round,
 };
-use crate::engine::speculate::{AdaptiveDepth, RoundCost};
+use crate::engine::speculate::{AdaptiveDepth, LadderSeed, RoundCost};
 use crate::engine::suffix::{SuffixConfig, SuffixDrafter, SuffixMatch};
 
 /// The most drafts one round may verify: the decode form's rows
@@ -491,6 +493,68 @@ pub struct DrafterPortfolio {
     /// The rolling acceptance the MTP arm's depth is picked from
     /// ([`AdaptiveDepth`]); `None` holds `config.mtp_draft_k` on every round.
     adaptive: Option<AdaptiveDepth>,
+    /// The engine's prompt-scoped ladder memory and the prompt hash this
+    /// portfolio was built for: what the windows emitted on this prompt carries
+    /// over to its next request; a different prompt starts afresh.
+    ladder: Option<(Arc<LadderMemory>, u64)>,
+}
+
+/// The engine's prompt-scoped ladder memory: the token hash of the prompt last
+/// served and the realized-ids table its requests measured.
+///
+/// The rolling per-index acceptance stays per request (a fresh request starts
+/// from the served prior, which is what keeps a cold start at k=1); what
+/// carries over is only what windows at depth 3+ **actually emitted** on the
+/// same prompt: a probe that failed on this text is not paid again by the next
+/// request of the same prompt, and a depth that worked is not re-probed. A
+/// different prompt resets the table, because a window's acceptance is a
+/// property of the text ("probe, measure, remember for this prompt").
+pub struct LadderMemory {
+    state: Mutex<Option<(u64, LadderSeed)>>,
+}
+
+impl LadderMemory {
+    /// An empty memory: no prompt measured yet.
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+        }
+    }
+
+    /// The realized table for `prompt_hash`: the stored one when the last
+    /// prompt hashes the same, an empty one otherwise (the memory is reset to
+    /// this prompt).
+    pub fn seed_for(&self, prompt_hash: u64) -> LadderSeed {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match *state {
+            Some((hash, seed)) if hash == prompt_hash => seed,
+            _ => {
+                *state = Some((prompt_hash, LadderSeed::default()));
+                LadderSeed::default()
+            }
+        }
+    }
+
+    /// Records `seed` for `prompt_hash` when the memory still names that
+    /// prompt.
+    fn store(&self, prompt_hash: u64, seed: LadderSeed) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(*state, Some((hash, _)) if hash == prompt_hash) {
+            *state = Some((prompt_hash, seed));
+        }
+    }
+}
+
+impl Default for LadderMemory {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DrafterPortfolio {
@@ -517,6 +581,7 @@ impl DrafterPortfolio {
             suffix: SuffixDrafter::new(config.suffix_config()),
             suffix_acceptance: SuffixAcceptance::new(),
             adaptive: None,
+            ladder: None,
         }
     }
 
@@ -534,6 +599,26 @@ impl DrafterPortfolio {
         portfolio
     }
 
+    /// [`Self::with_adaptive`] with the engine's prompt-scoped ladder memory:
+    /// the realized-ids table of the last request for the same prompt seeds
+    /// this request's ladder, and every MTP round records its outcome back.
+    pub fn with_adaptive_memory(
+        config: DrafterConfig,
+        memory: Arc<LadderMemory>,
+        prompt_hash: u64,
+    ) -> Self {
+        let mut portfolio = Self::new(config);
+        if config.mtp_draft_k > 0 {
+            let seed = memory.seed_for(prompt_hash);
+            portfolio.adaptive = Some(
+                AdaptiveDepth::new(u32::try_from(config.mtp_draft_k).expect("a draft depth"))
+                    .with_ladder_seed(seed),
+            );
+            portfolio.ladder = Some((memory, prompt_hash));
+        }
+        portfolio
+    }
+
     /// Records one MTP round's outcome into the rolling acceptance: `drafts`
     /// were proposed and `drafted` of them stood. A suffix round says nothing
     /// about the module's head and is not recorded.
@@ -545,6 +630,9 @@ impl DrafterPortfolio {
             let proposed = drafts.min(MAX_DRAFTS);
             let stood = drafted.min(u32::try_from(proposed).expect("a drafted count"));
             adaptive.observe(proposed, stood);
+            if let Some((memory, prompt_hash)) = &self.ladder {
+                memory.store(*prompt_hash, adaptive.ladder_seed());
+            }
         }
     }
 
@@ -2087,5 +2175,42 @@ mod tests {
             round.emitted.len()
         );
         assert!(round.drafts.len() <= 2);
+    }
+
+    /// The engine's prompt-scoped ladder memory: a second request of the same
+    /// prompt starts with the first request's realized table (its alphas stay
+    /// the fresh request's own), and a different prompt starts from nothing.
+    #[test]
+    fn the_ladder_memory_carries_measurements_for_one_prompt_only() {
+        let config = DrafterConfig {
+            suffix_drafts: 0,
+            suffix_min_match: 3,
+            mtp_k: 8,
+            mtp_draft_k: 8,
+        };
+        let memory = Arc::new(LadderMemory::new());
+        let mut first = DrafterPortfolio::with_adaptive_memory(config, Arc::clone(&memory), 42);
+        first.observe(3, 3);
+        let realized = |portfolio: &DrafterPortfolio, depth: u32| {
+            portfolio
+                .adaptive
+                .as_ref()
+                .expect("an adaptive portfolio")
+                .realized_ids(depth)
+        };
+        let second = DrafterPortfolio::with_adaptive_memory(config, Arc::clone(&memory), 42);
+        assert_eq!(realized(&second, 3), Some(4.0));
+        assert_eq!(realized(&second, 2), None);
+        assert_eq!(
+            second.adaptive.as_ref().expect("adaptive").alpha(0),
+            0.5,
+            "the next request's alphas still start from the prior"
+        );
+        let other = DrafterPortfolio::with_adaptive_memory(config, Arc::clone(&memory), 43);
+        assert_eq!(
+            realized(&other, 3),
+            None,
+            "a different prompt starts from no measurements"
+        );
     }
 }

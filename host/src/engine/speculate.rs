@@ -511,7 +511,7 @@ impl AdaptiveDepth {
     pub fn planned_depth(&self, base: &RoundCost, current: &RoundCost, max_drafts: u32) -> u32 {
         let cap = max_drafts.min(self.k_max);
         let base_k = self.depth_within(base, cap.min(2));
-        if base_k < 2 || cap < 3 {
+        if cap < 2 {
             return base_k;
         }
         // The optimistic rate of a depth: the most a round there can emit.
@@ -519,17 +519,29 @@ impl AdaptiveDepth {
         let measured = |d: u32| self.realized[(d - 1) as usize] / current.round_ns(d);
         let mut best = base_k;
         let mut best_rate = optimistic(base_k);
+        // A measured deeper window may override a k=1 base — but only after a
+        // full round (the head is on a roll) and only on its own measurements:
+        // no probes start from k=1. A cold start keeps the base rule's k=1.
+        if base_k < 2 && (!self.last_full || cap < 3) {
+            return base_k;
+        }
         for d in 3..=cap {
             let slot = (d - 1) as usize;
+            // A k=1 base jumps to depth 3 (the first rung); every other step
+            // climbs one depth at a time.
+            let next = if best == 1 { d == 3 } else { d == best + 1 };
+            if !next {
+                break;
+            }
             if self.measured[slot] {
                 let rate = measured(d);
-                if d == best + 1 && rate > best_rate * (1.0 + Self::PROBE_MARGIN) {
+                if rate > best_rate * (1.0 + Self::PROBE_MARGIN) {
                     best = d;
                     best_rate = rate;
                 } else {
                     break;
                 }
-            } else if d == best + 1
+            } else if base_k >= 2
                 && self.last_full
                 && optimistic(d) > best_rate * (1.0 + Self::PROBE_MARGIN)
             {
@@ -541,6 +553,44 @@ impl AdaptiveDepth {
             }
         }
         best
+    }
+}
+
+/// The realized-ids measurements the depth ladder keeps across requests of one
+/// prompt: per depth `1..=MTP_K_MAX`, the EMA of the ids a round at that depth
+/// emitted, and whether that depth has run at all. [`AdaptiveDepth`]'s rolling
+/// per-index acceptance stays per request (a fresh request starts from its
+/// prior); only what the windows *actually emitted* on this prompt carries
+/// over, so a probe that failed on this text is not paid again by the next
+/// request of the same prompt.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LadderSeed {
+    realized: [f64; crate::engine::mtp::MTP_K_MAX],
+    measured: [bool; crate::engine::mtp::MTP_K_MAX],
+}
+
+impl AdaptiveDepth {
+    /// The realized table this tracker holds, for the engine's prompt-scoped
+    /// memory.
+    pub fn ladder_seed(&self) -> LadderSeed {
+        LadderSeed {
+            realized: self.realized,
+            measured: self.measured,
+        }
+    }
+
+    /// The same tracker seeded with a prompt's realized table (its alphas and
+    /// `last_full` are untouched: those are the request's own rolling state).
+    pub fn with_ladder_seed(mut self, seed: LadderSeed) -> Self {
+        self.realized = seed.realized;
+        self.measured = seed.measured;
+        self
+    }
+
+    /// The realized ids one depth emitted, when it has been measured.
+    pub fn realized_ids(&self, depth: u32) -> Option<f64> {
+        let slot = usize::try_from(depth - 1).expect("a depth");
+        self.measured[slot].then_some(self.realized[slot])
     }
 }
 
@@ -1053,6 +1103,54 @@ mod tests {
             fresh.planned_depth(&RoundCost::SERVED, &RoundCost::CURRENT, 2),
             1
         );
+    }
+
+    /// A measured deep window can override a k=1 base, but only after a full
+    /// round and only when its realized rate beats k=1's best possible round:
+    /// a cold start or a run of misses keeps the base rule.
+    #[test]
+    fn a_measured_deeper_depth_overrides_a_k1_base_only_after_a_full_round() {
+        let plan = |t: &AdaptiveDepth| t.planned_depth(&RoundCost::SERVED, &RoundCost::CURRENT, 8);
+        let mut tracker = AdaptiveDepth::new(8);
+        tracker.realized[2] = 4.0;
+        tracker.measured[2] = true;
+        assert_eq!(plan(&tracker), 1, "a cold start takes the base rule's k=1");
+        tracker.observe(1, 0);
+        assert_eq!(plan(&tracker), 1, "a miss keeps the base rule's k=1");
+        tracker.observe(1, 1);
+        assert_eq!(plan(&tracker), 3, "a full k=1 round with a measured k=3");
+        // A weak measured k=3 (two ids for four rows) does not override a k=1
+        // base that a full round reached.
+        let mut weak = AdaptiveDepth::new(8);
+        weak.realized[2] = 2.0;
+        weak.measured[2] = true;
+        weak.observe(1, 0);
+        weak.observe(1, 1);
+        assert_eq!(plan(&weak), 1);
+        // No probes start from a k=1 base: an unmeasured k=3 is not tried even
+        // after a full round.
+        let mut unmeasured = AdaptiveDepth::new(8);
+        unmeasured.observe(1, 0);
+        unmeasured.observe(1, 1);
+        assert_eq!(plan(&unmeasured), 1);
+    }
+
+    /// The ladder seed carries the realized table only: the alphas stay the
+    /// request's own.
+    #[test]
+    fn a_ladder_seed_carries_measurements_not_alphas() {
+        let mut first = AdaptiveDepth::new(8);
+        first.observe(3, 3);
+        let seed = first.ladder_seed();
+        let second = AdaptiveDepth::new(8).with_ladder_seed(seed);
+        assert_eq!(second.realized_ids(3), Some(4.0));
+        assert_eq!(second.realized_ids(2), None);
+        assert_eq!(
+            second.alpha(0),
+            0.5,
+            "the fresh request starts from the prior"
+        );
+        assert_eq!(first.realized_ids(3), Some(4.0));
     }
 
     /// The served rule over the measured A trace preserves the trunk's ten-round
