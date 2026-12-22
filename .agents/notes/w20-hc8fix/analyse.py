@@ -137,9 +137,9 @@ def main():
     arms = ("off", "fixed k=2", "adaptive", "auto")
     tables = {}
     for tag, prefix in (
-        ("ctl", "fix-ctl"),
-        ("tdown", "fix-tdown"),
-        ("dd", "fix-dd"),
+        ("ctl", "m-ctl"),
+        ("tdown", "m-tdown"),
+        ("dd", "m-dd"),
     ):
         p = os.path.join(out, prefix, "harness.log")
         if not os.path.exists(p):
@@ -201,9 +201,9 @@ def main():
 
     # ------------------------------------------------------------- k=4 walls
     print("== paired mtp_verify k=4 verify walls (medians of the 4 ranks) ==")
-    for prefix, label in (("", "pre-fix"), ("fix", "post-fix")):
+    for prefix, label in (("", "pre-fix"), ("merged", "merged trunk + draft hc8")):
         for pair in (1, 2, 3):
-            stem = "k4wall" if prefix == "" else "k4fix"
+            stem = "k4wall" if prefix == "" else "k4m"
             ctl = os.path.join(out, "logs", "%s-p%d-ctl.log" % (stem, pair))
             down = os.path.join(out, "logs", "%s-p%d-down.log" % (stem, pair))
             if not (os.path.exists(ctl) and os.path.exists(down)):
