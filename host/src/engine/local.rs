@@ -96,13 +96,26 @@
 //! [`EngineToken`] each, so the transport emits one SSE delta a token and never
 //! one a round. The portfolio (`DrafterPortfolio`) holds the history, the
 //! drafter choice and the request's rolling acceptance for an adaptive depth;
-//! the seed is the prompt's last row. Both refusals are the request's own
-//! properties ([`speculation_refusal`]): a sampled request runs unassisted (the
-//! accept rule is greedy), and so does a prompt that prefilled in more than one
-//! forward (the draft module's KV fill and the seed read the prompt's hidden
-//! rows, which only the last forward leaves in `state.hyper`). One more cost is
-//! the draft module's KV fill over the prompt — a draft step a prompt row,
-//! published as `inferno_gpu_local_spec_draft_prefill_ns` and paid in TTFT.
+//! the seed is the prompt's last row.
+//!
+//! **Sampled requests** (W20-SAMP) run the same loop with the target's per-row
+//! distributions as the rule (`engine::sampled`): the verify hands back each
+//! verified row's logits (the core's nullable `out_logits` on the verify and on
+//! the draft step), the sampler's narrow [`crate::sampling::Distribution`] is
+//! the target's `p` and the drafter's `q`, and the round keeps a drawn draft
+//! with probability `min(1, p/q)` or draws the residual `max(p − q, 0)`. That
+//! is behind [`SAMPLED_SPEC_VARIABLE`] (`INFERNO_SAMPLED_SPEC`, **default
+//! off**) and only for a narrow mode; a request that fixed its own seed keeps
+//! the comparing rule instead (`engine::sampled`'s module doc), whose stream is
+//! the unassisted one id for id.
+//!
+//! The refusals are the request's own properties ([`speculation_refusal`]): a
+//! sampled request without the switch, a wide sampled mode, and a prompt that
+//! prefilled in more than one forward (the draft module's KV fill and the seed
+//! read the prompt's hidden rows, which only the last forward leaves in
+//! `state.hyper`). One more cost is the draft module's KV fill over the prompt
+//! — a draft step a prompt row, published as
+//! `inferno_gpu_local_spec_draft_prefill_ns` and paid in TTFT.
 //!
 //! **The core's row bound comes from the configuration.** `INFERNO_MTP_K` is
 //! what the core's plan and `exec.Model` read to place the draft module and to
@@ -1338,8 +1351,12 @@ enum RankCommand {
     DraftSeed { hidden_row: u32, position: u32 },
     /// One draft step of a sampled chain: the module pass and (unless
     /// `advance`, the round's first step) the banded head, with the drafter's
-    /// sample row on the host.
-    DraftRows { token: u32, advance: bool },
+    /// sample row on the host when `gather` is set.
+    DraftRows {
+        token: u32,
+        advance: bool,
+        gather: bool,
+    },
     /// The MTP module's `k` drafts from a seed, without the verify
     /// ([`crate::engine::mtp::run_mtp_drafts`]): the portfolio chooses between
     /// these drafts and a suffix proposal before verifying.
@@ -1883,7 +1900,11 @@ fn answer_command(
                 },
             }
         }
-        RankCommand::DraftRows { token, advance } => {
+        RankCommand::DraftRows {
+            token,
+            advance,
+            gather,
+        } => {
             let Some(state) = open.as_mut() else {
                 return RankReply::Failed {
                     rank,
@@ -1905,11 +1926,22 @@ fn answer_command(
                     },
                 }
             } else {
-                match state.sequence.draft_step_logits(token) {
-                    Ok((greedy, logits, report)) => RankReply::DraftRowed {
+                let step = if gather {
+                    state
+                        .sequence
+                        .draft_step_logits(token)
+                        .map(|(greedy, logits, report)| (greedy, vec![logits], report))
+                } else {
+                    state
+                        .sequence
+                        .draft_step(token)
+                        .map(|(greedy, report)| (greedy, Vec::new(), report))
+                };
+                match step {
+                    Ok((greedy, rows, report)) => RankReply::DraftRowed {
                         rank,
                         greedy,
-                        rows: if tail { vec![logits] } else { Vec::new() },
+                        rows: if tail { rows } else { Vec::new() },
                         draft_ns: report.draft_ns,
                         band_ns: report.band_ns,
                     },
@@ -2486,7 +2518,7 @@ impl SampledDevice for ClusterRounds<'_> {
     }
 
     fn draft_advance(&mut self, token: u32) -> Result<(u64, u64), RoundError> {
-        match draft_rows_on_ranks(self.cluster, token, true) {
+        match draft_rows_on_ranks(self.cluster, token, true, false) {
             Ok(step) => Ok((step.draft_ns, step.band_ns)),
             Err(failure) => {
                 let message = failure.message.clone();
@@ -2496,8 +2528,8 @@ impl SampledDevice for ClusterRounds<'_> {
         }
     }
 
-    fn draft_step_rows(&mut self, token: u32) -> Result<DraftStepRows, RoundError> {
-        match draft_rows_on_ranks(self.cluster, token, false) {
+    fn draft_step_rows(&mut self, token: u32, gather: bool) -> Result<DraftStepRows, RoundError> {
+        match draft_rows_on_ranks(self.cluster, token, false, gather) {
             Ok(step) => Ok(step),
             Err(failure) => {
                 let message = failure.message.clone();
@@ -3564,6 +3596,11 @@ fn round_rows_on_ranks(
         ));
     };
     for (rank, answer) in answers.iter().enumerate() {
+        // The tail's reply is this round's own (it was taken above): the peers
+        // are the other three.
+        if rank == tail {
+            continue;
+        }
         let Some(peer) = answer else {
             return Err(ServeFailure::lost(format!(
                 "rank {rank} answered no sampled round"
@@ -3708,8 +3745,13 @@ fn draft_rows_on_ranks(
     cluster: &RankCluster,
     token: u32,
     advance: bool,
+    gather: bool,
 ) -> Result<DraftStepRows, ServeFailure> {
-    cluster.broadcast(RankCommand::DraftRows { token, advance });
+    cluster.broadcast(RankCommand::DraftRows {
+        token,
+        advance,
+        gather,
+    });
     let tail = cluster.tail();
     let mut answers: Vec<Option<SampledDraftReply>> =
         (0..cluster.parties()).map(|_| None).collect();
@@ -3757,6 +3799,11 @@ fn draft_rows_on_ranks(
         ));
     };
     for (rank, answer) in answers.iter().enumerate() {
+        // The tail's reply is this step's own (it was taken above): the peers
+        // are the other three.
+        if rank == tail {
+            continue;
+        }
         let Some(peer) = answer else {
             return Err(ServeFailure::lost(format!(
                 "rank {rank} answered no draft row step"
@@ -3769,7 +3816,11 @@ fn draft_rows_on_ranks(
             )));
         }
     }
-    assert!(advance == tail_reply.rows.is_empty());
+    // The advance samples nothing and a comparing round asks for no row; a
+    // drawn round's step carries exactly one.
+    assert!(!advance || tail_reply.rows.is_empty());
+    assert!(advance || !gather || tail_reply.rows.len() == 1);
+    assert!(gather || tail_reply.rows.is_empty());
     Ok(DraftStepRows {
         greedy: tail_reply.greedy,
         logits: tail_reply.rows.into_iter().next().unwrap_or_default(),

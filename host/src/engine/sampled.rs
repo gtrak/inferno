@@ -168,9 +168,11 @@ pub trait SampledDevice {
     /// module pass's wall and the skipped band's (`0`).
     fn draft_advance(&mut self, token: u32) -> Result<(u64, u64), RoundError>;
 
-    /// One draft step: the module pass, the banded head, and the drafter's
-    /// sample row on the host.
-    fn draft_step_rows(&mut self, token: u32) -> Result<DraftStepRows, RoundError>;
+    /// One draft step: the module pass, the banded head, and — when `gather`
+    /// is set — the drafter's sample row on the host. A comparing round wants
+    /// the id alone (`gather` false: no band gather, no row transfer), a drawn
+    /// one asks for the row its `q` is computed from.
+    fn draft_step_rows(&mut self, token: u32, gather: bool) -> Result<DraftStepRows, RoundError>;
 
     /// The sequence's position after the last round: the next free row.
     fn position(&self) -> u32;
@@ -367,7 +369,7 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
                     band_ns.push(band);
                     token = pending;
                 } else if drawn {
-                    let step = device.draft_step_rows(token)?;
+                    let step = device.draft_step_rows(token, true)?;
                     draft_ns.push(step.draft_ns);
                     band_ns.push(step.band_ns);
                     let q = sampler.distribution(&step.logits)?;
@@ -379,7 +381,7 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
                     });
                     token = chosen_token;
                 } else {
-                    let step = device.draft_step_rows(token)?;
+                    let step = device.draft_step_rows(token, false)?;
                     draft_ns.push(step.draft_ns);
                     band_ns.push(step.band_ns);
                     drafts.push(step.greedy);
@@ -620,7 +622,11 @@ mod tests {
             Ok((10, 0))
         }
 
-        fn draft_step_rows(&mut self, token: u32) -> Result<DraftStepRows, RoundError> {
+        fn draft_step_rows(
+            &mut self,
+            token: u32,
+            _gather: bool,
+        ) -> Result<DraftStepRows, RoundError> {
             // The fake drafter's row follows the prefix the chain has so far
             // (the sequence plus the token the step consumes).
             let mut prefix = self.stream.clone();

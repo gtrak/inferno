@@ -66,13 +66,25 @@
 //!
 //! **Where it plugs in.** [`crate::engine::generate::Generator`] owns one
 //! [`Sampler`] per request and feeds it the row `Sequence::step_logits` copied
-//! to the host; the id it returns is the id appended for the next step. That
-//! wiring (I-050) deliberately keeps the full-width host draw: at today's
-//! measured ~5.5 s forward the 18 ms sort is 0.3 % of the step, so a device-side
-//! top-k is a decode-speed lever for later, not a correctness change here. Do
-//! not move the sort to the device in this lane: [`Sampler::sample`] takes a
-//! full row and returns an index into it, so a truncated path also needs a row
-//! type that carries its token ids, and it must be measured first.
+//! to the host; the id it returns is the id appended for the next step.
+//!
+//! **The narrow kept set** (`Mode::narrow`, W20-SAMP): a sampled mode with a
+//! `top_k` inside [``SAMPLED_NARROW_MAX``] takes one insertion pass for its
+//! top-k instead of ranking the whole row — 241 us against 16.6 ms at the real
+//! 248,320-token vocabulary — and [`Sampler::distribution`] returns that kept
+//! set as a [`Distribution`]. That type is what a sampled speculative round
+//! compares (`crate::engine::sampled`): the target's `p` and the drafter's `q`
+//! are both distributions over a narrow list, which is why the bound exists.
+//! The narrow path sums the row's mass in token-id order (a ranking-independent
+//! order) and the wide path in ranked order; the two definitions agree to fp
+//! rounding, and the narrow one is shared by the unassisted and the assisted
+//! paths so a round's `p` is bit-identical to the row of a plain step.
+//!
+//! **Three RNG streams, one seed.** The draw stream is the unassisted one
+//! ([`SplitMix64::new`] on the request's seed); the accept stream (`min(1, p/q)`
+//! tests) and the draft stream (a drawn proposal from `q`) are seeded from the
+//! same seed under a purpose tag, so an accept test can never share a uniform
+//! with the residual draw it decides.
 
 use std::cmp::Ordering;
 
