@@ -2482,3 +2482,22 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   design with file/function seams in `.agents/tasks/w20-vision-2026-12-21.md` §4.
 - Merged (ff). Note: W20-SAMP (slot-18), W20-DRAFTER (slot-20), W20-HC8FIX (slot-15), W20-HYPERTILE
   (slot-16) still in flight.
+
+## 03:25 (12-22) — W20-HYPERTILE merged (0b2c7f8): hyper rows tiles (up/down/hc8-down) — Δverify k=2 −0.457, k=4 −2.105; B 105.0 → 106.79 projected
+
+- Landed (bit-identical, `f9adfcd` + `315368b`): `ew_hyper_up_bf16_rows{2,3,5}_streams4` (w_up 4×4 in
+  shared via LDG.128, 4*kRows-lane parallel epilogue; 56 regs 0 spills, 9 blk/SM; bench 19.73→16.59 /
+  21.74→17.20 / 30.96→18.91 µs), `ew_hyper_down_bf16_rows{2,3,5}` (full unroll + 3*kRows-lane
+  epilogue; 206–255 regs 0 spills; 18.19→17.15 / 19.25→17.49 / 21.93→18.94), `ew_hyper_down_hc8_rows{2,3,5}`
+  (36 blk × 3 warps, cp.async activation double buffer, 2048-B row slots, two-tile pipeline, inject row
+  staged — first build +0.81/+1.23 ms, fixed `315368b`).
+- Norm-launch fold **not taken** (can't reproduce the 256-thread block-sum tree inside a down block
+  without redundant reads; ≥3,840 extra instr/warp) → note §1.4 + REFUTED.
+- **Measured (default hc8 off)**: family rows 3 up −0.831, down −0.321; rows 2 up −0.804, down −0.136;
+  rows 5 up −3.627. Walls: **k=2 median −0.457 (3 pairs), k=1 −0.462, k=4 median −2.105**. With
+  `INFERNO_HYPER_HC8=down`: down family rows 3 −0.726, rows 5 −1.580; walls k=2 −0.667, k=4 −2.459.
+  Decode burst unchanged (+0.0065).
+- Gates: shard 35/35, identity k=3 PASS, digest dc85c99fe0092e4d ×2, ids, test-cpu 0, host lib 215.
+- **Projected served: B adaptive/auto 105.01/105.02 → 106.79 (+1.78); A 89.0 → 90.62; structured auto
+  77.74 → 80.16; fixed k=2 B 101.17 → 102.81.** Merged; conflict warning: W20-HC8FIX's overlapping
+  `ew_hyper_down_hc8_rows3/5` (slot-15, uncommitted to trunk) will conflict — pick by measured numbers.
