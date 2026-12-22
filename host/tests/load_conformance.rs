@@ -121,6 +121,11 @@ const CHECKPOINT_MAPPING: u64 = 52_471_644_442;
 /// (897,862,112 + 2,698,026,496 = 3,595,888,608) and went red the moment main
 /// carried that commit: `totals.deferred_bytes` is the vision tower again.
 const CHECKPOINT_DEFERRED: u64 = 897_862_112;
+/// Bytes of the MTP draft module (3,101 `mtp.*` tensors), a role of its own
+/// since MTP-2 step 1 (`ecce1a2`). It is not in `deferred_bytes` and it is not
+/// in any rank's extents when `INFERNO_MTP_K` is off, so the union leftover
+/// check names it as its own term; this constant pins the module's size.
+const CHECKPOINT_MTP_BYTES: u64 = 2_698_026_496;
 const SLAB_BYTES: u64 = 2_764_824;
 const SLAB_COUNT: u32 = 6_144;
 
@@ -410,7 +415,20 @@ fn the_rust_parse_agrees_with_the_zig_walk_on_every_extent() {
         all_ranks.push((rank, plan, extents));
     }
     check_cross_rank_coverage(&all_ranks, &parsed);
-    check_union_leftover(&all_ranks, &parsed, payload, totals.deferred_bytes);
+    let mtp_bytes = parsed
+        .iter()
+        .flat_map(|file| file.header.tensors.iter())
+        .filter(|tensor| tensor.name.starts_with("mtp."))
+        .map(|tensor| tensor.byte_len)
+        .sum::<u64>();
+    assert_eq!(CHECKPOINT_MTP_BYTES, mtp_bytes);
+    check_union_leftover(
+        &all_ranks,
+        &parsed,
+        payload,
+        totals.deferred_bytes,
+        mtp_bytes,
+    );
 
     // The checkpoint total, derived from one rank's extents rather than
     // recorded. This is the assertion that was `CHECKPOINT_ON_DEVICE`
@@ -576,6 +594,7 @@ fn check_union_leftover(
     parsed: &[ParsedFile],
     payload: u64,
     deferred_bytes: u64,
+    mtp_bytes: u64,
 ) {
     let mut referenced: HashMap<(u32, u64), ()> = HashMap::new();
     let mut cold_bytes: u64 = 0;
@@ -602,13 +621,14 @@ fn check_union_leftover(
     let mapping = all_ranks[0].1.mapping_bytes;
     assert_eq!(
         never,
-        mapping + deferred_bytes + cold_bytes,
+        mapping + deferred_bytes + mtp_bytes + cold_bytes,
         "the parser counts {never} B no rank copies; the placement says {mapping} B mapping, \
-         {deferred_bytes} B deferred and {cold_bytes} B of cold slabs"
+         {deferred_bytes} B deferred, {mtp_bytes} B MTP and {cold_bytes} B of cold slabs"
     );
     eprintln!(
         "leftover: {never} B no rank copies = {mapping} B gathering from the mapping + \
-         {deferred_bytes} B deferred + {cold_bytes} B cold slabs in the tier"
+         {deferred_bytes} B deferred + {mtp_bytes} B MTP (not walked with MTP off) + \
+         {cold_bytes} B cold slabs in the tier"
     );
 }
 

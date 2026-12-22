@@ -94,6 +94,15 @@ RUN = ["load_conformance", "real_head_bands", "real_layers", "vision_encode"]
 #: minutes of measurement, and a gate that takes that long is a gate lanes route
 #: around (plan.md 7d). Naming them here is what stops them being invisible.
 NAMED_SKIP = {
+    "mtp_draft": "MTP draft pass identity gate (four-rank load, teacher-forced "
+    "draft steps against tools/mtp/mtp_acceptance.py); run by hand when the "
+    "MTP draft path changes",
+    "mtp_measure": "MTP speculative decoding measurement driver (MTP off vs "
+    "k = 1/2/3 or adaptive on the loaded model); minutes per run, run by hand",
+    "prefix_cache_identity": "SRV-5 prefix-cache identity gate on the real "
+    "checkpoint (four-rank load); run by hand when the prefix cache changes",
+    "suffix_measure": "suffix-drafter measurement driver on the registered "
+    "prompts (W9-SUFFIX); minutes per run, run by hand",
     "load_real": "I-038: repeats the load pipeline's byte-for-byte baseline; "
     "run by hand when the load path changes",
     "real_decode": "I-045: an 8+8-step decode plus the TP=4 gather "
