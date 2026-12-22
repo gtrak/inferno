@@ -2585,3 +2585,22 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   (mean −0.098), k=4 −0.433; decode unchanged. **Projected B +0.35 t/s (~106.9).**
 - Gates: digest dc85c99fe0092e4d ×2, ids, identity k=3 PASS, test-gemm-gemv 0 (new identity tests),
   test-cpu 0, host lib 255. Merged.
+
+## 07:10 (12-22) — W21-SERVED6 merged (ab35e5a): MEASURED served on the merged 12-22 trunk — adaptive B 106.94, **auto A 99.19 / B 107.24 / structured 89.18**; off 55.0
+
+| arm | A | B | structured |
+| off | 55.05 | 55.01 | 52.35 |
+| mtp k=2 fixed | 84.92 | 105.26 | 70.85 |
+| **adaptive** | **90.68** | **106.94** | 70.89 |
+| **auto** | **99.19** | **107.24** | **89.18** |
+| off bracket | 55.04 | 54.93 | 52.38 |
+
+- vs W19-A2WARM (5ab5f46): fixed k=2 +2.56/+4.09/+1.28, adaptive +1.69/+1.93/+1.89, **auto +10.30/+2.22/+11.44**.
+- **B clears 100 by 5+ t/s on all three assisted arms** (adaptive 106.94, auto 107.24, fixed k=2 105.26).
+- **A (auto) 99.19 — 0.23 ms/round short of 100.** structured auto 89.18. Controls green (≤0.25 %).
+- Trunk build repair `8e2125a`: `host/src/config.rs` FOREIGN_VARIABLES declared 72 with 74 entries
+  (E0308) — two merges (SAMP, MMATILE) each added an entry and both kept 72; fixed to 74 (distinct).
+- Progression (served B prose, adaptive/auto): 95.89 (12-20 13:00) → 99.18 → 100.35 → 103.57 → 105.01
+  → **106.94 / 107.24**; A 82.6 → 87.5 → **90.7 adaptive / 99.2 auto**; structured auto 72.0 → 77.7 → 89.2.
+- Note: 6 of 9 rows inside the pre-run prediction range; misses explained by DRAFTER's budget-aware
+  round trace changes + fixed-k=2-B verify improvement.
