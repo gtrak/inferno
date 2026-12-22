@@ -19,12 +19,13 @@
 //! `INFERNO_SHARD_LOAD` gate and runs it in the merge check: the tower needs no
 //! GPU, only the checkpoint on disk.
 //!
-//! **The tolerance** is stated in `reference.json` and asserted here: the
-//! encode is a 27-layer f32 forward whose GEMMs sum in a different order from
-//! torch's, so the two agree to f32 accumulation noise, not bit-identically.
-//! Every stage watermark (sum, sum of squares, 32 sampled values) must agree
-//! within `WATERMARK_RTOL`, and the final `[tokens, 2560]` rows within
-//! `EMBEDDING_RMS_RTOL` relative RMS and `EMBEDDING_MAX_ABS` absolute.
+//! **The tolerance** is the constants below: the encode is a 27-layer f32
+//! forward whose GEMMs sum in a different order from torch's, so the two agree
+//! to f32 accumulation noise, not bit-identically. Every stage watermark (sum,
+//! sum of squares, 32 sampled values) must agree within `WATERMARK_RTOL`, and
+//! the final `[tokens, 2560]` rows within `EMBEDDING_RMS_RTOL` relative RMS and
+//! `EMBEDDING_MAX_ABS` absolute. Observed at W20-VISION: worst watermark 2e-5
+//! relative, final rel RMS 2.16e-5, max abs 1.80e-5.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
