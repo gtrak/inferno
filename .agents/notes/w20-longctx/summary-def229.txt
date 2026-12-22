@@ -1,0 +1,21 @@
+== /tmp/w20-longctx/logs/def229.log
+chunk  context  tokens   median_ms     t/s   n
+    1    16384   16384     4880.1   3357   8
+    2    32768   16384     3786.1   4327   8
+    3    49152   16384     3776.2   4339   8
+    4    65536   16384     3787.3   4326   8
+    5    81920   16384     3765.0   4352   8
+    6    98304   16384     3822.7   4286   8
+    7   114688   16384     3827.8   4280   8
+    8   131072   16384     3843.3   4263   8
+    9   147456   16384     3926.3   4173   8
+   10   163840   16384     4002.7   4093   8
+   11   180224   16384     3991.7   4105   8
+   12   196608   16384     4034.3   4061   8
+   13   212992   16384     4113.3   3983   8
+   14   229376   16384     4176.2   3923   8
+  deep chunk per-rank medians (last chunk index seen):
+   rank 0: fwd   4174.8 moe   2624.0 hop      0.0 (wait      0.0) compute   4174.8 fetches        7     0.0 GB at  1.33 GB/s span     14.5 exposed     1.9 assemble     1.4
+   rank 1: fwd   4172.9 moe   3102.8 hop    351.6 (wait    351.5) compute   3821.2 fetches     1652     4.6 GB at  3.38 GB/s span   1352.2 exposed   387.6 assemble   178.7
+   rank 2: fwd   4171.9 moe   2557.3 hop   1155.5 (wait   1155.3) compute   3017.7 fetches      832     2.3 GB at  2.50 GB/s span    918.4 exposed   197.2 assemble   107.8
+   rank 3: fwd   4172.8 moe   2540.3 hop   1475.8 (wait   1473.9) compute   2694.2 fetches      316     0.9 GB at  1.49 GB/s span    585.1 exposed    89.8 assemble    48.6

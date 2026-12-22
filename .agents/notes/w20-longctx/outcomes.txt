@@ -1,0 +1,9 @@
+stream: outcome=Void code=fingerprint-changed: fingerprint changed: load_average.one changed: 2.410 -> 3.270
+stream: outcome=Void code=fingerprint-changed: fingerprint changed: load_average.one changed: 4.630 -> 4.030
+stream: outcome=Void code=fingerprint-changed: fingerprint changed: load_average.five changed: 2.930 -> 3.670
+forward: median 3530.206 ms, p10 3527.747 ms, p90 3536.226 ms over 6 samples
+forward: outcome=Void code=fingerprint-changed: fingerprint changed: load_average.one changed: 1.410 -> 2.190
+stream: outcome=Void code=fingerprint-changed: fingerprint changed: load_average.one changed: 2.590 -> 3.320
+stream: median 14797.000 ms, p10 14779.069 ms, p90 14806.966 ms over 6 samples
+stream: outcome=Void code=fingerprint-changed: fingerprint changed: load_average.one changed: 2.810 -> 3.700
+stream: outcome=Void code=fingerprint-changed: fingerprint changed: load_average.one changed: 1.960 -> 2.580

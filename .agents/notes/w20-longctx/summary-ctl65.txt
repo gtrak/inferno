@@ -1,0 +1,11 @@
+== /tmp/w20-longctx/logs/ctl65.log
+chunk  context  tokens   median_ms     t/s   n
+    1    16384   16384     4100.7   3995   7
+    2    32768   16384     3599.1   4552   7
+    3    49152   16384     3552.0   4613   7
+    4    65536   16384     3552.6   4612   7
+  deep chunk per-rank medians (last chunk index seen):
+   rank 0: fwd   3550.2 moe   2402.0 hop      0.0 (wait      0.0) compute   3550.2 fetches        0     0.0 GB at  0.00 GB/s span      0.0 exposed     0.0 assemble     0.0
+   rank 1: fwd   3549.1 moe   2336.9 hop    465.6 (wait    465.4) compute   3083.9 fetches      338     0.9 GB at  1.73 GB/s span    541.1 exposed    96.4 assemble    39.8
+   rank 2: fwd   3549.2 moe   2194.4 hop    915.3 (wait    915.1) compute   2632.1 fetches      299     0.8 GB at  1.45 GB/s span    568.9 exposed    77.8 assemble    36.7
+   rank 3: fwd   3549.1 moe   2300.0 hop   1103.1 (wait   1102.9) compute   2446.2 fetches      123     0.3 GB at  1.07 GB/s span    318.4 exposed    34.3 assemble    17.9
