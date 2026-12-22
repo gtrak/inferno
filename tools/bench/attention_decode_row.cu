@@ -558,6 +558,47 @@ int main(int argc, char** argv) {
         kHeads, decode_warps * 32, production_ms * 1000.0 / iterations, production_differing,
         query_elems, production_worst);
 
+    // The scored-and-folded row the engine ships at this geometry: the block
+    // scores residue classes of the selection with the streaming kernel's dot
+    // product, then `decode_row_passes` warps fold the list in slot order with
+    // the streaming kernel's online softmax. Same arithmetic, so the bytes must
+    // match; what it removes is the score's warp reduction from the fold's
+    // serial chain.
+    attn_prefill_row_fold<<<dim3(kHeads, 1, 1), row_fold_warps * 32>>>(
+        queries_d, k_d, v_d, index_d, positions_d, out_d, kHeads, kKvHeads, count,
+        scale, violations_d);
+    CHECK(cudaGetLastError());
+    CHECK(cudaDeviceSynchronize());
+    CHECK(cudaMemcpy(out_arm.data(), out_d, query_elems * sizeof(__nv_bfloat16),
+                     cudaMemcpyDeviceToHost));
+    size_t fold_differing = 0;
+    double fold_worst = 0.0;
+    for (size_t index = 0; index < query_elems; ++index) {
+        if (std::memcmp(&out_shipped[index], &out_arm[index], sizeof(__nv_bfloat16)) !=
+            0) {
+            ++fold_differing;
+            const double delta = std::fabs(
+                __bfloat162float(out_shipped[index]) - __bfloat162float(out_arm[index]));
+            if (delta > fold_worst) fold_worst = delta;
+        }
+    }
+    CHECK(cudaEventRecord(start, nullptr));
+    for (int iteration = 0; iteration < iterations; ++iteration) {
+        attn_prefill_row_fold<<<dim3(kHeads, 1, 1), row_fold_warps * 32>>>(
+            queries_d, k_d, v_d, index_d, positions_d, out_d, kHeads, kKvHeads,
+            count, scale, violations_d);
+    }
+    CHECK(cudaEventRecord(stop, nullptr));
+    CHECK(cudaEventSynchronize(stop));
+    float fold_ms = 0.0f;
+    CHECK(cudaEventElapsedTime(&fold_ms, start, stop));
+    std::printf(
+        "arm fold attn_prefill_row_fold (grid %d x %d threads): %.1f us (%016llx) "
+        "differ %zu/%zu worst %.3e\n",
+        kHeads, row_fold_warps * 32, fold_ms * 1000.0 / iterations,
+        static_cast<unsigned long long>(fnv1a64(out_arm.data(), query_elems * 2)),
+        fold_differing, query_elems, fold_worst);
+
     // The same pair on a selection with two `-1` slots and two slots past the
     // position: the streaming reference is re-run on the masked list because its
     // output is the comparison, not the plain list's.
@@ -606,6 +647,36 @@ int main(int argc, char** argv) {
         "arm production attn_decode_row masked list: differ %zu/%zu worst %.3e "
         "violations %d (expected 2)\n",
         masked_differing, query_elems, masked_worst, masked_violations);
+
+    // The fold on the same masked list, against the streaming reference on it.
+    CHECK(cudaMemset(out_d, 0, query_elems * sizeof(__nv_bfloat16)));
+    CHECK(cudaMemset(violations_d, 0, sizeof(int)));
+    attn_prefill_row_fold<<<dim3(kHeads, 1, 1), row_fold_warps * 32>>>(
+        queries_d, k_d, v_d, index_d, positions_d, out_d, kHeads, kKvHeads, count,
+        scale, violations_d);
+    CHECK(cudaGetLastError());
+    CHECK(cudaDeviceSynchronize());
+    int fold_violations = 0;
+    CHECK(cudaMemcpy(&fold_violations, violations_d, sizeof(int),
+                     cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(out_arm.data(), out_d, query_elems * sizeof(__nv_bfloat16),
+                     cudaMemcpyDeviceToHost));
+    size_t fold_masked_differing = 0;
+    double fold_masked_worst = 0.0;
+    for (size_t index = 0; index < query_elems; ++index) {
+        if (std::memcmp(&out_masked_shipped[index], &out_arm[index],
+                        sizeof(__nv_bfloat16)) != 0) {
+            ++fold_masked_differing;
+            const double delta = std::fabs(
+                __bfloat162float(out_masked_shipped[index]) -
+                __bfloat162float(out_arm[index]));
+            if (delta > fold_masked_worst) fold_masked_worst = delta;
+        }
+    }
+    std::printf(
+        "arm fold attn_prefill_row_fold masked list: differ %zu/%zu worst %.3e "
+        "violations %d (expected 2)\n",
+        fold_masked_differing, query_elems, fold_masked_worst, fold_violations);
 
     CHECK(cudaEventDestroy(start));
     CHECK(cudaEventDestroy(stop));

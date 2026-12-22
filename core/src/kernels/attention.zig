@@ -41,6 +41,14 @@ const prefill_warps: u32 = 4;
 /// Warps one decode block spreads the selection over.
 const decode_warps: u32 = 32;
 
+/// Warps one fold block spreads the decode row's scores over; matches
+/// `row_fold_warps` in the device file. The first `decode_row_passes` of them
+/// fold the score list back in slot order.
+const row_fold_warps: u32 = 32;
+
+/// Warps the fold keeps: one per `lane_dim` pass of the row geometry.
+const row_fold_passes: u32 = decode_row_head_dim / (32 * 2);
+
 /// bf16 dims one decode lane covers with one 16-byte load.
 const decode_dims_per_lane: u32 = 8;
 
@@ -543,6 +551,8 @@ pub const Kernels = struct {
     attn_prefill_f16: kernel.Function,
     attn_prefill_row: kernel.Function,
     attn_prefill_row_f16: kernel.Function,
+    attn_prefill_row_fold: kernel.Function,
+    attn_prefill_row_fold_f16: kernel.Function,
     attn_prefill_mma: kernel.Function,
     attn_prefill_mma_f16: kernel.Function,
     attn_prefill_mma_lists: kernel.Function,
@@ -592,6 +602,12 @@ pub const Kernels = struct {
             .attn_prefill_row = try module.function("attn_prefill_row"),
             .attn_prefill_row_f16 = try module.function(
                 "attn_prefill_row_f16",
+            ),
+            .attn_prefill_row_fold = try module.function(
+                "attn_prefill_row_fold",
+            ),
+            .attn_prefill_row_fold_f16 = try module.function(
+                "attn_prefill_row_fold_f16",
             ),
             .attn_prefill_mma = try module.function("attn_prefill_mma"),
             .attn_prefill_mma_f16 = try module.function("attn_prefill_mma_f16"),
@@ -1660,12 +1676,15 @@ pub const Attention = struct {
         assert(args.rows > 0);
         // The decode step's single query row over its QSA selection is the
         // context-scaling term: 1.89 ms a launch at `past` 4,000 against 30 us
-        // at `past` 16, three launches a rank. `prefillScalarRow` is that same
-        // arithmetic with the head dim a compile-time constant, and it takes
-        // the launch whenever the geometry is one it was compiled for and there
-        // is no per-row selection mask to apply. `prefillScalarSplit` is the
-        // same row and the same geometry reduced across 32 warps a head instead
-        // of streamed by one (`INFERNO_ATTN_DECODE_SPLIT`).
+        // at `past` 16, three launches a rank. `prefillScalarFold` is that same
+        // arithmetic with the scores spread over a block of warps and the fold
+        // kept in slot order (byte-identical to `prefillScalarRow`, which is
+        // the one-warp streaming form the tests hold as the reference), and it
+        // takes the launch whenever the geometry is one it was compiled for and
+        // there is no per-row selection mask to apply. `prefillScalarSplit` is
+        // the same row and the same geometry reduced across 32 warps a head
+        // instead of streamed by one (`INFERNO_ATTN_DECODE_SPLIT`), which is a
+        // different summation order and therefore an arithmetic arm.
         if (args.rows == 1 and
             args.shapes.head_dim == decode_row_head_dim and
             args.selection_mask == null)
@@ -1673,7 +1692,7 @@ pub const Attention = struct {
             if (self.decode_split) {
                 try self.prefillScalarSplit(args);
             } else {
-                try self.prefillScalarRow(args);
+                try self.prefillScalarFold(args);
             }
             return;
         }
@@ -1782,6 +1801,62 @@ pub const Attention = struct {
         try decode_row_kernel.launch(
             .{ columns, 1, 1 },
             .{ prefill_warps * 32, 1, 1 },
+            0,
+            self.stream.handle,
+            arguments[0..],
+        );
+    }
+
+    /// The same single query row, **scored** by the block and folded in slot
+    /// order (`attn_prefill_row_fold` in the device file).
+    ///
+    /// One block a head of `row_fold_warps` warps: every warp scores a residue
+    /// class of the selection into shared memory with `prefillScalarRow`'s dot
+    /// product, then warps `0 .. row_fold_passes - 1` fold that list one
+    /// `lane_dim` pass each with the same online max/rescale/accumulate
+    /// sequence in the same slot order. The two kernels are the same arithmetic
+    /// and the same launch arguments, so this one's output is byte-identical to
+    /// `prefillScalarRow`'s - asserted by the `rows == 1` cross-check in this
+    /// file's tests, like that kernel's own identity to the general one.
+    fn prefillScalarFold(self: *const Attention, args: PrefillArgs) !void {
+        assert(args.rows == 1);
+        assert(args.selection_mask == null);
+        assert(args.shapes.head_dim == decode_row_head_dim);
+        assert(args.count <= selected_slots_max);
+        assert(row_fold_warps >= row_fold_passes);
+
+        const shapes = args.shapes;
+        var queries = args.queries;
+        var gathered_k = args.gathered_k;
+        var gathered_v = args.gathered_v;
+        var gather_index = args.gather_index;
+        var positions = args.positions;
+        var out = args.out;
+        var heads: u32 = shapes.heads;
+        var kv_heads: u32 = shapes.kv_heads;
+        var count: u32 = args.count;
+        var scale: f32 = attentionScale(shapes);
+        var violations: cuda_driver.DevicePtr = args.violations orelse 0;
+        const arguments = [_]?*anyopaque{
+            @ptrCast(&queries),
+            @ptrCast(&gathered_k),
+            @ptrCast(&gathered_v),
+            @ptrCast(&gather_index),
+            @ptrCast(&positions),
+            @ptrCast(&out),
+            @ptrCast(&heads),
+            @ptrCast(&kv_heads),
+            @ptrCast(&count),
+            @ptrCast(&scale),
+            @ptrCast(&violations),
+        };
+        const fold_kernel = if (self.kv_fp16)
+            self.kernels.attn_prefill_row_fold_f16
+        else
+            self.kernels.attn_prefill_row_fold;
+        try fold_kernel.launch(
+            .{ shapes.heads, 1, 1 },
+            .{ row_fold_warps * 32, 1, 1 },
             0,
             self.stream.handle,
             arguments[0..],
@@ -6459,12 +6534,16 @@ test "the decode row kernel is byte-identical to the warp-scalar prefill" {
     defer allocator.free(row_bytes);
     const general_bytes = try allocator.alloc(u8, bytes);
     defer allocator.free(general_bytes);
+    const fold_bytes = try allocator.alloc(u8, bytes);
+    defer allocator.free(fold_bytes);
     for (lists, expected_violations, 0..) |indices, expected, which| {
         const gather_index = try harness.uploadI32(indices);
         const row_out = try harness.allocate(@as(u64, bytes));
         const general_out = try harness.allocate(@as(u64, bytes));
+        const fold_out = try harness.allocate(@as(u64, bytes));
         const row_violations = try harness.uploadI32(&[_]i32{0});
         const general_violations = try harness.uploadI32(&[_]i32{0});
+        const fold_violations = try harness.uploadI32(&[_]i32{0});
         const row_args = PrefillArgs{
             .queries = queries,
             .gathered_k = gathered_k,
@@ -6482,27 +6561,43 @@ test "the decode row kernel is byte-identical to the warp-scalar prefill" {
         general_args.out = general_out;
         general_args.violations = general_violations;
         // The streaming row is launched by name, not through the dispatch: the
-        // dispatch sends `rows == 1` at this head dim either here or to the
+        // dispatch sends `rows == 1` at this head dim either here (the fold,
+        // which is what this test holds to the streaming row) or to the
         // split-K reduction (`INFERNO_ATTN_DECODE_SPLIT`), and what this test
         // holds is the streaming row's arithmetic. The control side is the
         // general launch named explicitly.
         try harness.attention.prefillScalarGeneral(general_args);
+        // The fold is the shipped dispatch at this geometry: the same scores,
+        // the same slot order, the same online max/rescale sequence, with the
+        // block's warps doing the scoring instead of one warp a head.
+        var fold_args = row_args;
+        fold_args.out = fold_out;
+        fold_args.violations = fold_violations;
+        try harness.attention.prefillScalarFold(fold_args);
         try harness.download(row_out, row_bytes);
         try harness.download(general_out, general_bytes);
+        try harness.download(fold_out, fold_bytes);
         var differing: usize = 0;
-        for (row_bytes, general_bytes) |a, b| {
+        var fold_differing: usize = 0;
+        for (row_bytes, general_bytes, fold_bytes) |a, b, c| {
             if (a != b) differing += 1;
+            if (a != c) fold_differing += 1;
         }
         std.debug.print(
-            "decode row vs warp-scalar prefill, list {d}: {d} of {d} bytes differ\n",
-            .{ which, differing, bytes },
+            "decode row vs warp-scalar prefill, list {d}: {d} of {d} bytes differ; " ++
+                "the fold vs the streaming row: {d} differ\n",
+            .{ which, differing, bytes, fold_differing },
         );
         try std.testing.expectEqual(@as(usize, 0), differing);
+        try std.testing.expectEqual(@as(usize, 0), fold_differing);
         var row_count = [_]i32{0};
         var general_count = [_]i32{0};
+        var fold_count = [_]i32{0};
         try harness.downloadI32(row_violations, row_count[0..]);
         try harness.downloadI32(general_violations, general_count[0..]);
+        try harness.downloadI32(fold_violations, fold_count[0..]);
         try std.testing.expectEqual(general_count[0], row_count[0]);
+        try std.testing.expectEqual(fold_count[0], row_count[0]);
         try std.testing.expectEqual(expected, row_count[0]);
     }
 }
