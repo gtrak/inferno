@@ -2621,3 +2621,23 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   (so every future served table is like-for-like); (2) fix whatever the measurement exposes;
   (3) continue the campaign — queue: W20-LONGCTX (262k prefill cliff, dispatched), the vision splice
   (core splice ABI + server wiring), sampled-spec default + full-support check, cleanup P1→P2.
+
+## 13:15 (12-22) — W21-LIKEFORLIKE merged (4ccd3ae): served comparison was cross-prompt; on basalt's own fixtures our decode is **23.7–28.2 t/s** (2.2–2.4× slower than their raw 60, 0.16–0.27× their spec 8)
+
+- New harness `server/tests/mtp_fixture_throughput.rs`: basalt's `data/bench/{conv,prose,struct}.ids`
+  fed verbatim to LocalEngine at their lengths/sampling (conv/prose 1,200 tokens T 0.6 top_p .95
+  top_k 20; struct 8,192 greedy; seed 42).
+- **Table**: off/raw conv 25.67 / prose 27.81 / struct 25.68; off/sampled 23.72 / 27.95 / —; auto+
+  sampled_spec 25.24 / — / 25.56; adaptive+sampled_spec 27.30 / 28.20 / 25.47. Basalt: raw 60.3–61.3;
+  spec 8 104.52 / 102.72 / 161.05.
+- **Cause = context scaling of the 1-row step**: 18.2 ms/token at past 16→80 (perfbench; 0 slabs)
+  vs **35.96–39.01 ms** over the fixtures' positions (38→1,092 / 7,327). W3-E's term: 98 % in
+  `attn_prefill_row` (QSA decode attention, rows==1) — 1 warp/head, 24 warps in 6 blocks on 36 SMs,
+  serial streaming softmax over ~2,049 selected keys from an 8,803-key union (rule 39: 83 % zeros).
+  Marginal verify row at that context c = 33.7 ms (vs 6.2 at past<60) → T 3.755 buys 1.06×.
+- **Consequence**: every served table so far (24–32-token replies off ≤100-token prompts) lived in
+  the past<60 regime; the "structured 89 vs 161" was not a prompt artefact. The fixture harness is
+  now merged as the like-for-like standard.
+- **W21-ATTNDECCTX dispatched** (slot-16, `241bf5db`): fix the decode-attention context term
+  (compacted selection + dense attend, split-K / 6→36 SMs), target 39 → ~18–22 ms at 1k–7.3k past.
+  W20-LONGCTX (slot-20) still running the 262k prefill cliff.
