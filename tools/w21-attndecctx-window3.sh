@@ -62,7 +62,7 @@ served_audit() { # $1 name, $2 skip
     echo "served audit $1: OVERSHOOT GUARD: no kernel audit dump; SKIP=$2 did not reach a recorded forward"
     return 1
   fi
-  if ! tail -n "+$((audit_line + 1))" "$LOGS/served-$1.log" | grep -q 'FIXTURE'; then
+  if ! awk -v start="$audit_line" 'NR > start && /FIXTURE/ { found = 1 } END { exit(found ? 0 : 1) }' "$LOGS/served-$1.log"; then
     echo "served audit $1: OVERSHOOT GUARD: no FIXTURE line after audit dump at line $audit_line; SKIP=$2 is too high for this fixture"
     return 1
   fi
