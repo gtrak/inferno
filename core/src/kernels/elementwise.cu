@@ -5244,9 +5244,13 @@ ew_hyper_down_hc8_rows(const float *__restrict__ normed,
 //    register slots) so a tile's DRAM latency is covered by two tiles of
 //    compute.
 //  * the four bf16 injection rows are slot 2 of four warps placed one per
-//    block (group 8, 44, 80, 107), read straight from `inject_weight` in the
-//    same j loop, so the code path never branches per element and the four
-//    heavier warps sit in four different blocks.
+//    block (group 8, 44, 80, 107), staged through the same two-tile pipeline
+//    into the same shared row slot the code rows use (four 16-byte chunks a
+//    lane), so the code path never branches per element, the mixed warps sit
+//    in four different blocks, and every warp has the same memory access
+//    pattern behind the block's per-tile barriers.  A mixed path that read
+//    the inject row straight from global in the j loop measured 24.0 us a
+//    launch in situ (block-35 tail) against 16.0 us inject-free.
 // Every per-row accumulation order is the one-token kernel's own (`lane +
 // 32 * j` ascending per 1024-element tile, tiles ascending, `ew_warp_sum`,
 // then the stream divide and activation), so every output word is
@@ -5262,6 +5266,7 @@ static constexpr int ew_hyper_hc8_rows_hidden = 2560;
 static constexpr int ew_hyper_hc8_rows_hyper =
     ew_hyper_hc8_rows_streams * ew_hyper_hc8_rows_hidden;
 static constexpr int ew_hyper_hc8_rows_tile = 1024;
+static constexpr int ew_hyper_hc8_rows_slot = 2048;
 static constexpr int ew_hyper_hc8_rows_tiles =
     ew_hyper_hc8_rows_hyper / ew_hyper_hc8_rows_tile;
 
@@ -5324,12 +5329,12 @@ __device__ __forceinline__ void ew_hc8_rows_tile_code(
     const float *__restrict__ cur, const int8_t *code_row[3],
     const __half *scale_row[3], float (&sums)[3][kRows],
     int8_t *__restrict__ wcbuf, __half *__restrict__ wsbuf,
-    uint4 (&slot)[3][2], int h, int lane) {
+    uint4 (&slot)[3][4], int h, int lane) {
     const int at = h * ew_hyper_hc8_rows_tile;
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
         uint4 *dst =
-            reinterpret_cast<uint4 *>(wcbuf + i * ew_hyper_hc8_rows_tile);
+            reinterpret_cast<uint4 *>(wcbuf + i * ew_hyper_hc8_rows_slot);
         dst[lane] = slot[i][0];
         dst[ew_warp + lane] = slot[i][1];
         wsbuf[i * 32 + lane] = scale_row[i][(at >> 5) + lane];
@@ -5349,9 +5354,9 @@ __device__ __forceinline__ void ew_hc8_rows_tile_code(
         float weight[3];
 #pragma unroll
         for (int i = 0; i < 3; ++i) {
-            weight[i] =
-                static_cast<float>(wcbuf[i * ew_hyper_hc8_rows_tile + offset]) *
-                __half2float(wsbuf[i * 32 + j]);
+            weight[i] = static_cast<float>(
+                            wcbuf[i * ew_hyper_hc8_rows_slot + offset]) *
+                        __half2float(wsbuf[i * 32 + j]);
         }
         float value[kRows];
 #pragma unroll
@@ -5374,15 +5379,28 @@ __device__ __forceinline__ void ew_hc8_rows_tile_mixed(
     const float *__restrict__ cur, const int8_t *code_row[3],
     const __half *scale_row[3], const __nv_bfloat16 *__restrict__ inject_row,
     float (&sums)[3][kRows], int8_t *__restrict__ wcbuf,
-    __half *__restrict__ wsbuf, uint4 (&slot)[3][2], int h, int lane) {
+    __half *__restrict__ wsbuf, uint4 (&slot)[3][4], int h, int lane) {
     const int at = h * ew_hyper_hc8_rows_tile;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         uint4 *dst =
-            reinterpret_cast<uint4 *>(wcbuf + i * ew_hyper_hc8_rows_tile);
+            reinterpret_cast<uint4 *>(wcbuf + i * ew_hyper_hc8_rows_slot);
         dst[lane] = slot[i][0];
         dst[ew_warp + lane] = slot[i][1];
         wsbuf[i * 32 + lane] = scale_row[i][(at >> 5) + lane];
+    }
+    {
+        // Slot 2 carries the bf16 injection row: four 16-byte chunks a lane
+        // staged into the same shared row slot the code rows use, so the
+        // mixed warp has a code row's memory access pattern rather than a
+        // single-warp global stream behind the block's tile barriers.
+        __nv_bfloat16 *tile2 =
+            reinterpret_cast<__nv_bfloat16 *>(wcbuf +
+                                              2 * ew_hyper_hc8_rows_slot);
+#pragma unroll
+        for (int v = 0; v < ew_chain_vectors; ++v) {
+            reinterpret_cast<uint4 *>(tile2)[lane + 32 * v] = slot[2][v];
+        }
     }
     __syncwarp();
     if (h + 2 < ew_hyper_hc8_rows_tiles) {
@@ -5392,6 +5410,8 @@ __device__ __forceinline__ void ew_hc8_rows_tile_mixed(
                               at + 2 * ew_hyper_hc8_rows_tile, lane,
                               slot[i]);
         }
+        ew_chain_load(inject_row, at + 2 * ew_hyper_hc8_rows_tile, lane,
+                      slot[2]);
     }
 #pragma unroll
     for (int j = 0; j < ew_hyper_hc8_rows_tile / ew_warp; ++j) {
@@ -5399,11 +5419,13 @@ __device__ __forceinline__ void ew_hc8_rows_tile_mixed(
         float weight[3];
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            weight[i] =
-                static_cast<float>(wcbuf[i * ew_hyper_hc8_rows_tile + offset]) *
-                __half2float(wsbuf[i * 32 + j]);
+            weight[i] = static_cast<float>(
+                            wcbuf[i * ew_hyper_hc8_rows_slot + offset]) *
+                        __half2float(wsbuf[i * 32 + j]);
         }
-        weight[2] = __bfloat162float(inject_row[at + offset]);
+        weight[2] = __bfloat162float(
+            reinterpret_cast<const __nv_bfloat16 *>(
+                wcbuf + 2 * ew_hyper_hc8_rows_slot)[offset]);
         float value[kRows];
 #pragma unroll
         for (int r = 0; r < kRows; ++r) {
@@ -5480,22 +5502,32 @@ __device__ __forceinline__ void ew_hyper_down_hc8_rows_pipeline(
     int8_t *cbuf = reinterpret_cast<int8_t *>(
         act + 2 * kRows * ew_hyper_hc8_rows_tile);
     __half *sbuf = reinterpret_cast<__half *>(
-        cbuf + ew_hyper_hc8_rows_warps * 3 * ew_hyper_hc8_rows_tile);
+        cbuf + ew_hyper_hc8_rows_warps * 3 * ew_hyper_hc8_rows_slot);
     ew_hc8_rows_stage_act<kRows>(normed, act, 0, hyper);
     ew_cp_commit();
     ew_hc8_rows_stage_act<kRows>(normed, act + kRows * ew_hyper_hc8_rows_tile,
                                  ew_hyper_hc8_rows_tile, hyper);
     ew_cp_commit();
-    uint4 slot_a[3][2];
-    uint4 slot_b[3][2];
+    uint4 slot_a[3][4];
+    uint4 slot_b[3][4];
+    if (mixed) {
 #pragma unroll
-    for (int i = 0; i < 3; ++i) {
-        if (mixed && i == 2) continue;
-        ew_chain_load_hc8(code_row[i], 0, lane, slot_a[i]);
-        ew_chain_load_hc8(code_row[i], ew_hyper_hc8_rows_tile, lane,
-                          slot_b[i]);
+        for (int i = 0; i < 2; ++i) {
+            ew_chain_load_hc8(code_row[i], 0, lane, slot_a[i]);
+            ew_chain_load_hc8(code_row[i], ew_hyper_hc8_rows_tile, lane,
+                              slot_b[i]);
+        }
+        ew_chain_load(inject_row, 0, lane, slot_a[2]);
+        ew_chain_load(inject_row, ew_hyper_hc8_rows_tile, lane, slot_b[2]);
+    } else {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            ew_chain_load_hc8(code_row[i], 0, lane, slot_a[i]);
+            ew_chain_load_hc8(code_row[i], ew_hyper_hc8_rows_tile, lane,
+                              slot_b[i]);
+        }
     }
-    int8_t *wcbuf = cbuf + warp * 3 * ew_hyper_hc8_rows_tile;
+    int8_t *wcbuf = cbuf + warp * 3 * ew_hyper_hc8_rows_slot;
     __half *wsbuf = sbuf + warp * 3 * 32;
 #pragma unroll 1
     for (int pair = 0; pair < ew_hyper_hc8_rows_tiles / 2; ++pair) {

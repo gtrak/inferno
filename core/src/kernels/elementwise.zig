@@ -575,9 +575,10 @@ pub const Kernels = struct {
         try kernels.hyper_mma_single_fused_pf_bf16.setDynamicSharedBytes(
             maxHyperMmaSingleLayoutSharedBytes(),
         );
-        // The staged hc8 `down` rows entry at five rows needs 50,752 B of
-        // dynamic shared (activation double buffer, raw code tiles, scales);
-        // the 2- and 3-row entries stay under the 48 KiB default.
+        // The staged hc8 `down` rows entry at five rows needs 59,968 B of
+        // dynamic shared (activation double buffer, row slots, scales);
+        // the 2-row entry stays under the 48 KiB default (the 3-row one is
+        // 43,584 B).
         try kernels.hyper_down_hc8_rows5.setDynamicSharedBytes(
             hyperDownHc8RowsSharedBytes(5),
         );
@@ -818,18 +819,25 @@ const hyper_hc8_rows_threads: u32 = hyper_hc8_rows_warps * 32;
 const hyper_hc8_rows_blocks: u32 = 36;
 const hyper_hc8_rows_tile: u32 = 1024;
 
+/// Bytes one warp's row slot in the staged hc8 `down` rows kernel occupies in
+/// shared: `ew_hyper_hc8_rows_slot` in `elementwise.cu`, 2,048 B, so a row's
+/// slot holds either 1,024 int8 codes or the 1,024 bf16 words of an injection
+/// row.
+const hyper_hc8_rows_slot: u32 = 2048;
+
 /// Bytes of dynamic shared memory one staged hc8 `down` rows block needs at
 /// `tokens` rows: the cp.async activation double buffer (`2 * tokens * 1024`
-/// f32), the three warps' raw code tiles (`3 * 3 * 1024` int8) and their
-/// per-tile scales (`3 * 3 * 32` fp16). 26,176 / 34,368 / 50,752 B at
+/// f32), the three warps' three row slots (`3 * 3 * 2048` B) and their
+/// per-tile scales (`3 * 3 * 32` fp16). 35,392 / 43,584 / 59,968 B at
 /// tokens 2 / 3 / 5; the five-row entry is opted in at load.
 fn hyperDownHc8RowsSharedBytes(tokens: u32) u32 {
     assert(tokens >= 2);
     assert(tokens <= 5);
     const act_bytes = 2 * tokens * hyper_hc8_rows_tile * @sizeOf(f32);
-    const code_bytes = hyper_hc8_rows_warps * 3 * hyper_hc8_rows_tile;
+    const slot_bytes =
+        hyper_hc8_rows_warps * 3 * hyper_hc8_rows_slot;
     const scale_bytes = hyper_hc8_rows_warps * 3 * 32 * @sizeOf(u16);
-    const bytes = act_bytes + code_bytes + scale_bytes;
+    const bytes = act_bytes + slot_bytes + scale_bytes;
     assert(bytes <= dynamic_shared_bytes_max);
     return bytes;
 }
