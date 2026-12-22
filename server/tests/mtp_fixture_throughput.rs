@@ -41,6 +41,9 @@
 //!
 //! `INFERNO_FIXTURE_DIR` names the directory holding `conv.ids`,
 //! `struct.ids` and `prose.ids` (default: basalt's own `data/bench`).
+//! `INFERNO_FIXTURE_ARMS` and `INFERNO_FIXTURE_ONLY` narrow the window to a
+//! comma-separated arm or fixture list, so a second lock session can run what a
+//! cut-off window did not reach.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -82,6 +85,7 @@ const PROMPT_A: [u32; 16] = [
 ];
 
 /// One decode fixture from basalt's bench (`kDecode[]`).
+#[derive(Clone, Copy)]
 struct Fixture {
     /// The name basalt's result rows carry.
     name: &'static str,
@@ -253,6 +257,55 @@ fn arms() -> Vec<Arm> {
             long: true,
         },
     ]
+}
+
+/// The arms this window runs: `INFERNO_FIXTURE_ARMS` is a comma-separated list
+/// of labels (default: every arm), so a second lock session can run only the
+/// arm a cut-off window did not reach.
+fn selected_arms() -> Vec<Arm> {
+    let all = arms();
+    let Ok(wanted) = std::env::var("INFERNO_FIXTURE_ARMS") else {
+        return all;
+    };
+    let labels: Vec<&str> = wanted
+        .split(',')
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .collect();
+    let picked: Vec<Arm> = all
+        .into_iter()
+        .filter(|arm| labels.contains(&arm.label))
+        .collect();
+    assert_eq!(
+        picked.len(),
+        labels.len(),
+        "INFERNO_FIXTURE_ARMS names an arm this harness does not have: {wanted}"
+    );
+    picked
+}
+
+/// The fixtures this window runs: `INFERNO_FIXTURE_ONLY` is a comma-separated
+/// fixture list (default: all three), for a short control run.
+fn selected_fixtures() -> Vec<Fixture> {
+    let all: Vec<Fixture> = FIXTURES.to_vec();
+    let Ok(wanted) = std::env::var("INFERNO_FIXTURE_ONLY") else {
+        return all;
+    };
+    let names: Vec<&str> = wanted
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    let picked: Vec<Fixture> = all
+        .into_iter()
+        .filter(|fixture| names.contains(&fixture.name))
+        .collect();
+    assert_eq!(
+        picked.len(),
+        names.len(),
+        "INFERNO_FIXTURE_ONLY names a fixture this harness does not have: {wanted}"
+    );
+    picked
 }
 
 /// One generation's measurement.
@@ -554,11 +607,12 @@ async fn the_basalt_fixtures_measure_like_for_like() {
          top_p {TOP_P}, top_k {TOP_K})",
         fixtures_dir.display()
     );
-    let prompts: HashMap<&'static str, Vec<u32>> = FIXTURES
+    let fixtures = selected_fixtures();
+    let prompts: HashMap<&'static str, Vec<u32>> = fixtures
         .iter()
         .map(|fixture| (fixture.name, read_ids(&fixtures_dir, fixture.file)))
         .collect();
-    for fixture in &FIXTURES {
+    for fixture in &fixtures {
         eprintln!(
             "  fixture {}: {} ids, max_new {}, temperature {}",
             fixture.name,
@@ -575,7 +629,7 @@ async fn the_basalt_fixtures_measure_like_for_like() {
     // Per-arm non-vacuity: rounds the arm ran, summed over its fixtures.
     let mut arm_rounds: HashMap<&'static str, f64> = HashMap::new();
 
-    for arm in arms() {
+    for arm in selected_arms() {
         // SAFETY: the test binary owns the process's environment and runs one
         // engine at a time, sequentially.
         unsafe {
@@ -595,7 +649,7 @@ async fn the_basalt_fixtures_measure_like_for_like() {
             load_average()
         );
         let mut rounds_total = 0.0;
-        for fixture in &FIXTURES {
+        for fixture in &fixtures {
             let long = fixture.max_new >= LONG_FIXTURE;
             if long && !arm.long {
                 eprintln!(
