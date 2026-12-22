@@ -283,7 +283,7 @@ include!(concat!(env!("OUT_DIR"), "/core_variables.rs"));
 /// The generated half above cannot take a name away from this one, so the
 /// hand-maintained list shrinks only when a name's reader stops being spelled
 /// as a bare `getenv` call in `core/src`.
-const FOREIGN_VARIABLES: [(&str, &str); 72] = [
+const FOREIGN_VARIABLES: [(&str, &str); 74] = [
     (
         "layer_gaps",
         "core/src/hw/kernel_family.zig: the W13-GAP inter-launch gap census (default off)",
