@@ -25,3 +25,4 @@ pub mod stop;
 pub mod telemetry;
 pub mod template;
 pub mod tokenizer;
+pub mod vision;

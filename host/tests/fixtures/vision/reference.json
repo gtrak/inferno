@@ -1,0 +1,15 @@
+{
+  "grid_thw": [
+    1,
+    16,
+    16
+  ],
+  "patches": 256,
+  "tokens": 64,
+  "hidden": 2560,
+  "torch": "2.15.0+cpu",
+  "transformers": "5.24.0.dev0",
+  "oracle": "Qwen3VLVisionModel in float32 on the checkpoint's model.visual.* weights",
+  "embeddings_abs_max": 0.3801480829715729,
+  "embeddings_rms": 0.0445377750477235
+}
