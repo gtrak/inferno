@@ -2501,3 +2501,22 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
 - **Projected served: B adaptive/auto 105.01/105.02 → 106.79 (+1.78); A 89.0 → 90.62; structured auto
   77.74 → 80.16; fixed k=2 B 101.17 → 102.81.** Merged; conflict warning: W20-HC8FIX's overlapping
   `ew_hyper_down_hc8_rows3/5` (slot-15, uncommitted to trunk) will conflict — pick by measured numbers.
+
+## 03:55 (12-22) — W20-DRAFTER merged (5335469): basalt-style suffix gate + draft policy + realized-ids depth ladder — A 88.84→97.87 (+10.2 %), structured 69.67→88.01 (+26.3 %), B flat 104.74
+
+- What basalt does differently (read): 8-gram long suffix table + gate `sbuf[0] == drafts[0]` (the module's
+  own draft must agree before a lookup preempts it) + `DraftPolicy` per-window measured cost/acceptance
+  + MTP drafts made ahead of the window choice.
+- Landed (host only; no Zig/kernel change): `suffix.rs` 8-gram long table + `short_match=2` fallback +
+  agreeing-occurrence field; `drafter.rs` corroboration gate, `SuffixAcceptance` (decay .97, prior .75);
+  `speculate.rs` `RoundCost::CURRENT`, realized-ids depth ladder + `planned_depth` probe; `mtp.rs`/`local.rs`
+  `run_mtp_drafts`/`MtpDrafts` chain.
+- **Served (clean window 4): auto A 97.87 (was 88.84, +10.2 %; 10→8 rounds, T 2.300→2.875), structured
+  88.01 (was 69.67 adaptive / 77.74 trunk auto, +26.3 %/+13.2 %; 12→10 rounds, T 2.583→3.100, accept
+  .655→.840), B 104.74 (flat, -0.11 %). Targets: A ≥ 95 ✓; structured ≥ 110 ✗ (remaining wall: MTP
+  head's first-draft misses on novel values).**
+- Gates: digest dc85c99fe0092e4d ×2, ids, identity k=3 PASS, host lib 228, test-cpu 0, fmt/clippy,
+  harness byte-identity. **Residual: `prefix_cache_engine` FAILED (`cache_hits >= 2` metrics assertion,
+  possibly a publish race; flagged for triage on clean trunk).**
+- Merged (5335469). Merged-so-far tonight: DEBT, VISION, HYPERTILE, DRAFTER + trunk repairs.
+  Still in flight: W20-HC8FIX, W20-SAMP, W21-CLEANUP-INVENTORY.
