@@ -183,10 +183,10 @@ Two things follow, both measured rather than inferred:
 
 * **Identity (streams)**: with `seed_given` the drafted sampled arms run the
   comparing rule, so their stream must be the unassisted one. Measured: conv
-  `09…` — `off/sampled` `a334d2cd0a31ae72`, `auto` `a334d2cd0a31ae72`,
-  `adaptive` `a334d2cd0a31ae72` (1,117 ids each); prose `6efc57bffdc557e4`
-  (`off/sampled`, `adaptive`, 1,200 ids); struct greedy `9a04593e660a148f`
-  (`off/raw`, `auto`, `adaptive`, 7,229 ids). `auto`/conv printed the explicit
+  `a334d2cd0a31ae72` on all three arms that ran it (`off/sampled`, `auto`,
+  `adaptive`; 1,117 ids each); prose `6efc57bffdc557e4` (`off/sampled`,
+  `adaptive`; 1,200 ids); struct greedy `9a04593e660a148f` (`off/raw`, `auto`,
+  `adaptive`; 7,229 ids). `auto`/conv printed the explicit
   `FIXTURE-IDENTITY … IDENTICAL` line; the other cells were compared by
   fingerprint across the window files.
 * **Non-vacuity**: both `off` arms ran 0 drafted rounds; `auto` and `adaptive`
