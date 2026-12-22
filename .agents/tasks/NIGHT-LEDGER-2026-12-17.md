@@ -2571,3 +2571,17 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   test-cpu; digest dc85c99fe0092e4d ×2; ids; mtp_verify k=3 PASS; mtp_server_identity PASS.
 - Caveat: default chat (temp 1.0, top_p 1.0, no top_k) is wide → unassisted; support check after the
   row is the follow-up. `DrafterPortfolio::choose()` still used for sampled rows (DRAFTER design kept).
+
+## 06:45 (12-22) — W20-MMATILE merged: the small-N int8 MMA tile REFUTED (0.36–0.79×), but a bit-identical grid fix wins the same room (−0.107 ms at rows 3, walls k=2 −0.098 mean)
+
+- Refuted: `gemv_q8_rows_mma32_small*` (16 token rows × 8 out rows a warp, inline Q8_1, 62 regs 0 spills;
+  identity 0 diffs) is 0.36–0.79× of the FFMA rows forms on every shape — latency-bound at n/8 warps =
+  8.9/SM, staging + 2 barriers per 4-block stage, a Q8_1 plane would add ~192 launches ≈ 0.55 ms. Kept
+  behind `INFERNO_Q8_ROWS_MMA` default OFF; REFUTED row added.
+- Landed bit-identical: `gemv_q8_rows_f32x_shared_rows2_8{,_f16}` — the shipped weight-once shared-band
+  rows body at 1 warp / 8 output rows a block (320 blocks at n=2560 vs 40 blocks on 36 SMs): bench
+  o_proj rows 2/3/5 1.05/1.08/1.18×, shared down 1.22/1.25/1.28×; rows-3 family 1.425→1.318 ms
+  (−0.107); whole verify forward 27.467→27.353 (−0.114); walls k=1 −0.029, k=2 −0.057/−0.045/−0.191
+  (mean −0.098), k=4 −0.433; decode unchanged. **Projected B +0.35 t/s (~106.9).**
+- Gates: digest dc85c99fe0092e4d ×2, ids, identity k=3 PASS, test-gemm-gemv 0 (new identity tests),
+  test-cpu 0, host lib 255. Merged.
