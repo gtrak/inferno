@@ -283,7 +283,7 @@ include!(concat!(env!("OUT_DIR"), "/core_variables.rs"));
 /// The generated half above cannot take a name away from this one, so the
 /// hand-maintained list shrinks only when a name's reader stops being spelled
 /// as a bare `getenv` call in `core/src`.
-const FOREIGN_VARIABLES: [(&str, &str); 71] = [
+const FOREIGN_VARIABLES: [(&str, &str); 72] = [
     (
         "layer_gaps",
         "core/src/hw/kernel_family.zig: the W13-GAP inter-launch gap census (default off)",
@@ -501,6 +501,12 @@ const FOREIGN_VARIABLES: [(&str, &str); 71] = [
         "suffix_min_match",
         "host/src/engine/drafter.rs: the shortest suffix match that earns a \\
          proposal (`INFERNO_SUFFIX_MIN_MATCH`, default 3, W9-SUFFIX)",
+    ),
+    (
+        "sampled_spec",
+        "host/src/engine/local.rs: the sampled drafted loop's switch \\
+         (`INFERNO_SAMPLED_SPEC`, default off; `1`/`on`/`true` admits a narrow \\
+         sampled request to the drafted loop, W20-SAMP)",
     ),
     ("tp4", "host/tests/real_decode.rs input"),
 ];

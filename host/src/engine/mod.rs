@@ -15,6 +15,7 @@ pub mod local;
 mod mock;
 pub mod mtp;
 pub mod probe;
+pub mod sampled;
 pub mod speculate;
 pub mod suffix;
 mod zig;
@@ -98,6 +99,13 @@ pub struct GenerateRequest {
     pub min_p: f32,
     /// Sampling seed.
     pub seed: u64,
+    /// True when the client supplied the seed itself.
+    ///
+    /// A request that fixes its seed asks for a reply that does not depend on
+    /// how the decode loop chose its windows, so a sampled speculative round
+    /// compares the drafter's ids against the row's own draw instead of drawing
+    /// them from the drafter's distribution (`engine::sampled`).
+    pub seed_given: bool,
     /// Token ids that end the generation.
     pub stop_token_ids: Vec<u32>,
     /// Strings that end the generation when they appear in the decoded text.
@@ -133,6 +141,7 @@ impl GenerateRequest {
             "top_k": self.top_k,
             "min_p": self.min_p,
             "seed": self.seed,
+            "seed_given": self.seed_given,
             "stop_token_ids": self.stop_token_ids,
             "stop_strings": self.stop_strings,
             "stream": self.stream,
@@ -155,6 +164,7 @@ impl std::fmt::Debug for GenerateRequest {
             .field("top_k", &self.top_k)
             .field("min_p", &self.min_p)
             .field("seed", &self.seed)
+            .field("seed_given", &self.seed_given)
             .field("stop_token_ids", &self.stop_token_ids)
             .field("stop_strings", &self.stop_strings.len())
             .field("stream", &self.stream)

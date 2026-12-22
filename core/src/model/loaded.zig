@@ -9030,6 +9030,7 @@ pub const Model = struct {
         slot: *SequenceSlot,
         ids: []const u32,
         out_tokens: []u32,
+        logits_out: ?[]f32,
     ) !SequenceVerifyReport {
         assert(slot.model == self);
         assert(self.sequence_open);
@@ -9051,6 +9052,20 @@ pub const Model = struct {
             return BindError.OutOfRange;
         } else {
             assert(out_tokens.len == ids.len);
+        }
+        // A sampled round's `p` rows: the caller asks for every verified row's
+        // whole logits vector (`ids.len * vocab` floats). `runForwardIds`
+        // gathers each window row across the four bands, which every stage
+        // takes part in, so the flag must be the same on all four (`ids` is).
+        if (logits_out) |logits| {
+            const wanted = @as(u64, ids.len) * self.vocab;
+            if (logits.len < wanted) {
+                return BindError.OutOfRange;
+            } else {
+                assert(logits.len >= wanted);
+            }
+        } else {
+            assert(logits_out == null);
         }
         if (self.exec_model.state.length != slot.position) {
             self.invalidateSequence(slot);
@@ -9075,7 +9090,7 @@ pub const Model = struct {
             assert(rows_expected == 1);
         }
         defer self.exec_model.row_capture = null;
-        self.runForwardIds(ids, &forward, false) catch |err| {
+        self.runForwardIds(ids, &forward, logits_out != null) catch |err| {
             self.invalidateSequence(slot);
             return err;
         };
@@ -9099,6 +9114,30 @@ pub const Model = struct {
             const pair = self.exec_model.head_rows[row];
             if (pair.index >= self.vocab) return BindError.OutOfRange;
             token.* = pair.index;
+        }
+        // The rows the forward left in `state.logits`: after the banded head's
+        // gather every stage holds the window's full rows, and only the tail's
+        // copy is the one the host reads (a peer's is the same bytes and would
+        // be a second copy of the same transfer).
+        if (logits_out) |logits| {
+            if (rankOwnsTail(self.planMode(), self.rank)) {
+                for (0..rows) |row| {
+                    const view = rowView(self.exec_model.state.logits, @intCast(row), self.vocab);
+                    const offset = row * self.vocab;
+                    self.exec_model.state.downloadF32(
+                        &view,
+                        logits[offset..][0..self.vocab],
+                    ) catch |err| {
+                        std.debug.print("loaded: verify row: {s}\n", .{@errorName(err)});
+                        self.invalidateSequence(slot);
+                        return BindError.Driver;
+                    };
+                }
+            } else {
+                assert(!rankOwnsTail(self.planMode(), self.rank));
+            }
+        } else {
+            assert(logits_out == null);
         }
         slot.position = position + rows;
         slot.kv_rows_valid = @max(slot.kv_rows_valid, slot.position);
@@ -9179,11 +9218,18 @@ pub const Model = struct {
     /// The shell of a speculative round: `host/src/engine/mtp.rs` chains
     /// `k + 1` of these from the seeded row and hands the last `k` ids to
     /// `run_round` as the drafts.
+    ///
+    /// **`logits_out` asks for the sample row itself** (`vocab` floats): the
+    /// banded head gathers the four bands and the tail copies the row to the
+    /// host, which is what a sampled round's proposal distribution `q` is
+    /// computed from (the four ranks' bands are the same bytes; only the
+    /// tail's is downloaded). It runs the band even when `out_token` is null.
     pub fn draftStep(
         self: *Model,
         slot: *SequenceSlot,
         token: u32,
         out_token: ?*u32,
+        logits_out: ?[]f32,
     ) !SequenceDraftReport {
         assert(slot.model == self);
         assert(self.sequence_open);
@@ -9195,6 +9241,15 @@ pub const Model = struct {
             assert(self.exec_model.state.length == slot.position);
         }
         if (token >= self.vocab) return BindError.OutOfRange;
+        if (logits_out) |logits| {
+            if (logits.len < self.vocab) {
+                return BindError.OutOfRange;
+            } else {
+                assert(logits.len >= self.vocab);
+            }
+        } else {
+            assert(logits_out == null);
+        }
         try setCurrent(self.session);
         var timer = try std.time.Timer.start();
         var report: SequenceDraftReport = .{
@@ -9207,13 +9262,16 @@ pub const Model = struct {
         };
         // The module lives on the tail alone (`placement.rankHoldsDraft`); the
         // other three ranks hold no draft state and go straight to the band.
+        // The final mixer and sample cast are dead weight only when neither an
+        // id nor a row is asked for (the round's advance).
+        const want_band = out_token != null or logits_out != null;
         if (self.exec_model.draft_scratch != null) {
             report.position = self.exec_model.draft_cursor;
             report.next_position = report.position + 1;
-            // `out_token == null` is the round's advance (`draft_advance`):
+            // `want_band == false` is the round's advance (`draft_advance`):
             // the band is skipped and its sample row is never read, so the
             // module skips the dead final mixer and sample cast too.
-            self.exec_model.draftStep(token, out_token != null) catch |err| {
+            self.exec_model.draftStep(token, want_band) catch |err| {
                 self.invalidateSequence(slot);
                 return switch (err) {
                     error.DraftNotBound, error.DraftNotCached => BindError.MissingTensor,
@@ -9231,18 +9289,22 @@ pub const Model = struct {
         } else {
             assert(self.exec_model.draft_cursor == 0);
         }
-        const target = out_token orelse {
+        if (!want_band) {
             // Module pass only: no band, and no id to report.
             assert(report.band_ns == 0 and report.next_token == 0);
+            assert(out_token == null and logits_out == null);
             report.elapsed_ns = report.draft_ns;
             return report;
-        };
+        } else {
+            assert(want_band);
+        }
         const loaded = self.exec_model.loadedSource() orelse
             return BindError.MissingTensor;
         // The sample row is the tail's `stream_bf16` row 0; the band is the
-        // generation case the decode step runs, `window = 1` and no logits
-        // gather — only the reduced id crosses to the host.
-        self.exec_model.forwardHeadBandSplit(loaded, 1, 1, false) catch |err| {
+        // generation case the decode step runs, `window = 1`, and it gathers
+        // the four bands into `state.logits` only when the caller asked for
+        // the row itself.
+        self.exec_model.forwardHeadBandSplit(loaded, 1, 1, logits_out != null) catch |err| {
             self.invalidateSequence(slot);
             return err;
         };
@@ -9255,8 +9317,25 @@ pub const Model = struct {
         }
         const pair = self.exec_model.head_rows[0];
         if (pair.index >= self.vocab) return BindError.OutOfRange;
-        target.* = pair.index;
+        if (out_token) |target| target.* = pair.index;
         report.next_token = pair.index;
+        if (logits_out) |logits| {
+            if (rankOwnsTail(self.planMode(), self.rank)) {
+                const view = rowView(self.exec_model.state.logits, 0, self.vocab);
+                self.exec_model.state.downloadF32(
+                    &view,
+                    logits[0..self.vocab],
+                ) catch |err| {
+                    std.debug.print("loaded: draft row: {s}\n", .{@errorName(err)});
+                    self.invalidateSequence(slot);
+                    return BindError.Driver;
+                };
+            } else {
+                assert(!rankOwnsTail(self.planMode(), self.rank));
+            }
+        } else {
+            assert(logits_out == null);
+        }
         report.elapsed_ns = report.draft_ns + report.band_ns;
         return report;
     }
@@ -15129,11 +15208,19 @@ pub export fn inferno_model_sequence_step_loaded(
 /// row's id from the banded head's own per-row reduce. The accept rule lives in
 /// Rust (`host/src/engine/speculate.rs`); a rejection is undone by the
 /// snapshot/restore pair below.
+///
+/// `out_logits` (`count * vocab` floats, a `capacity` in bytes refused when
+/// short) is the sampled round's half: the banded head gathers every verified
+/// row whole and the tail rank — the only copy the host reads — downloads each
+/// row, which is what the target distributions `p` are computed from
+/// (`host/src/engine/sampled.rs`). A null buffer leaves them on the device.
 pub export fn inferno_model_sequence_verify_loaded(
     sequence: ?*Sequence,
     ids: ?[*]const u32,
     count: u32,
     out_tokens: ?[*]u32,
+    out_logits: ?[*]f32,
+    capacity: u64,
     report: ?*SequenceVerifyReport,
 ) i32 {
     const handle = sequence orelse return code_invalid_argument;
@@ -15147,17 +15234,40 @@ pub export fn inferno_model_sequence_verify_loaded(
     } else {
         assert(count > 0);
     }
-    summary.* = self.verifySequence(
-        slot,
-        source[0..@intCast(count)],
-        target[0..@intCast(count)],
-    ) catch |err| {
-        std.debug.print(
-            "inferno_model_sequence_verify_loaded: {s}\n",
-            .{@errorName(err)},
-        );
-        return codeFor(err);
-    };
+    const wanted = @as(u64, count) * self.vocab * @sizeOf(f32);
+    if (out_logits) |logits| {
+        if (capacity < wanted) {
+            return code_out_of_range;
+        } else {
+            assert(capacity >= wanted);
+        }
+        const values: []f32 = logits[0..@intCast(@as(u64, count) * self.vocab)];
+        summary.* = self.verifySequence(
+            slot,
+            source[0..@intCast(count)],
+            target[0..@intCast(count)],
+            values,
+        ) catch |err| {
+            std.debug.print(
+                "inferno_model_sequence_verify_loaded: {s}\n",
+                .{@errorName(err)},
+            );
+            return codeFor(err);
+        };
+    } else {
+        summary.* = self.verifySequence(
+            slot,
+            source[0..@intCast(count)],
+            target[0..@intCast(count)],
+            null,
+        ) catch |err| {
+            std.debug.print(
+                "inferno_model_sequence_verify_loaded: {s}\n",
+                .{@errorName(err)},
+            );
+            return codeFor(err);
+        };
+    }
     return code_ok;
 }
 
@@ -15185,10 +15295,17 @@ pub export fn inferno_model_sequence_draft_seed_loaded(
 /// One MTP draft step: the module's arithmetic on the tail and the four-rank
 /// band rendezvous over its sample row. Every rank calls it with the same
 /// `token`; every rank receives the same reduced id.
+///
+/// `out_logits` (`vocab` floats, a `capacity` in bytes refused when short) asks
+/// for the drafter's sample row itself — a sampled round's proposal
+/// distribution `q` — which runs the band's gather and downloads the row on the
+/// tail rank; a null buffer leaves it on the device.
 pub export fn inferno_model_sequence_draft_loaded(
     sequence: ?*Sequence,
     token: u32,
     out_token: ?*u32,
+    out_logits: ?[*]f32,
+    capacity: u64,
     report: ?*SequenceDraftReport,
 ) i32 {
     const handle = sequence orelse return code_invalid_argument;
@@ -15196,13 +15313,30 @@ pub export fn inferno_model_sequence_draft_loaded(
     const summary = report orelse return code_invalid_argument;
     const slot = liveSequence(handle) catch |err| return codeFor(err);
     const self = slot.model orelse return code_model_closed;
-    summary.* = self.draftStep(slot, token, target) catch |err| {
-        std.debug.print(
-            "inferno_model_sequence_draft_loaded: {s}\n",
-            .{@errorName(err)},
-        );
-        return codeFor(err);
-    };
+    const wanted = @as(u64, self.vocab) * @sizeOf(f32);
+    if (out_logits) |logits| {
+        if (capacity < wanted) {
+            return code_out_of_range;
+        } else {
+            assert(capacity >= wanted);
+        }
+        const values: []f32 = logits[0..@intCast(self.vocab)];
+        summary.* = self.draftStep(slot, token, target, values) catch |err| {
+            std.debug.print(
+                "inferno_model_sequence_draft_loaded: {s}\n",
+                .{@errorName(err)},
+            );
+            return codeFor(err);
+        };
+    } else {
+        summary.* = self.draftStep(slot, token, target, null) catch |err| {
+            std.debug.print(
+                "inferno_model_sequence_draft_loaded: {s}\n",
+                .{@errorName(err)},
+            );
+            return codeFor(err);
+        };
+    }
     return code_ok;
 }
 
@@ -15219,7 +15353,7 @@ pub export fn inferno_model_sequence_draft_advance_loaded(
     const summary = report orelse return code_invalid_argument;
     const slot = liveSequence(handle) catch |err| return codeFor(err);
     const self = slot.model orelse return code_model_closed;
-    summary.* = self.draftStep(slot, token, null) catch |err| {
+    summary.* = self.draftStep(slot, token, null, null) catch |err| {
         std.debug.print(
             "inferno_model_sequence_draft_advance_loaded: {s}\n",
             .{@errorName(err)},

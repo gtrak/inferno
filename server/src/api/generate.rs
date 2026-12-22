@@ -31,6 +31,9 @@ pub struct SamplingParams {
     pub min_p: f32,
     /// Sampling seed.
     pub seed: u64,
+    /// True when the request supplied the seed itself (the API's `seed` is
+    /// optional; the server fills `0` when it is absent).
+    pub seed_given: bool,
 }
 
 /// The response header carrying the id [`crate::api::cancel`] names.
@@ -189,6 +192,7 @@ fn generation_stream(
             top_k: plan.sampling.top_k,
             min_p: plan.sampling.min_p,
             seed: plan.sampling.seed,
+            seed_given: plan.sampling.seed_given,
             stop_token_ids: plan.stop_token_ids.clone(),
             stop_strings: plan.stop_strings.clone(),
             stream: plan.stream,

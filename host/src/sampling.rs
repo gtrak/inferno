@@ -76,6 +76,16 @@
 
 use std::cmp::Ordering;
 
+/// The widest sampled support [`Mode::narrow`] admits: the most tokens a
+/// sampled round's `p` and `q` distributions can hold.
+///
+/// 64 is basalt's `kSamplerNarrowMax`, and the bound exists for the same
+/// reason here as there: a sampled speculative round compares the target's
+/// distribution `p` against the drafter's `q` entry by entry, so both have to
+/// be narrow lists rather than the whole vocabulary. A request whose mode is
+/// wide (no `top_k`, or one past the bound) keeps the unassisted sampled path.
+pub const SAMPLED_NARROW_MAX: u32 = 64;
+
 /// The four sampling knobs, composed rather than exclusive.
 ///
 /// **The order is temperature, `top_k`, `top_p`, `min_p`** — the order the
@@ -187,6 +197,18 @@ impl Mode {
         self.temperature == 0.0
     }
 
+    /// True when the mode samples and its kept set has a **proven** bound of at
+    /// most [`SAMPLED_NARROW_MAX`] tokens: `top_k` is set inside the bound.
+    ///
+    /// `top_p` and `min_p` only shorten the prefix `top_k` names, so a `top_k`
+    /// inside the bound bounds the kept set whatever the row; without `top_k`
+    /// the support is the whole vocabulary — wide — even when a `top_p`
+    /// usually cuts it. A narrow mode is the only one a sampled speculative
+    /// round can carry (`crate::engine::sampled`).
+    pub fn narrow(self) -> bool {
+        !self.is_greedy() && matches!(self.top_k, Some(top_k) if top_k <= SAMPLED_NARROW_MAX)
+    }
+
     /// Refuses a parameter that has no meaning. Called once, by
     /// [`Sampler::new`], so no [`Sampler`] can hold an invalid mode.
     fn validate(self) -> Result<(), Refusal> {
@@ -263,11 +285,94 @@ pub enum Refusal {
     VocabularyTooLarge,
 }
 
-/// One request's sampler: the mode, and the RNG state its draws advance.
+/// A sampled draw's support: the mode's kept tokens of one logits row, in
+/// ranked order (logit descending, token id ascending), with the probabilities
+/// the draw is taken over — renormalised so they sum to one.
+///
+/// This is what a sampled speculative round compares: the target's `p` and the
+/// drafter's `q` are both one of these (`crate::engine::sampled`), which is why
+/// [`Mode::narrow`] bounds its length. A greedy row is the point mass on the
+/// argmax, which is the id [`Sampler::sample`] answers for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Distribution {
+    ids: Vec<u32>,
+    probs: Vec<f32>,
+}
+
+impl Distribution {
+    /// The kept token ids, in ranked order.
+    pub fn ids(&self) -> &[u32] {
+        &self.ids
+    }
+
+    /// The probabilities over [`Self::ids`], summing to one.
+    pub fn probs(&self) -> &[f32] {
+        &self.probs
+    }
+
+    /// How many tokens the support holds.
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// True for an empty support, which no distribution this module builds is.
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// The token's probability under this distribution, `0.0` when the token is
+    /// outside the support. The linear scan is right for the narrow lists this
+    /// type carries (at most [`SAMPLED_NARROW_MAX`] entries).
+    pub fn probability_of(&self, token: u32) -> f32 {
+        assert!(!self.is_empty());
+        assert_eq!(self.ids.len(), self.probs.len());
+        self.ids
+            .iter()
+            .position(|id| *id == token)
+            .map_or(0.0, |at| self.probs[at])
+    }
+
+    /// The one-token distribution: a greedy row, or a sampled row with no
+    /// usable mass (which the sampler answers with the argmax).
+    fn point_mass(token: u32) -> Self {
+        Self {
+            ids: vec![token],
+            probs: vec![1.0],
+        }
+    }
+}
+
+/// One request's sampler: the mode, and the RNG streams its draws advance.
+///
+/// **Three streams, one seed.** The draw stream is the unassisted one
+/// ([`SplitMix64::new`] on the request's seed): one uniform per token, so a
+/// speculative round that draws each position's token from it emits exactly
+/// the unassisted stream (`crate::engine::sampled`'s compare mode). A sampled
+/// round with a drawn drafter also needs an accept test and a draft draw per
+/// position; those take streams of their own, seeded from the same seed under
+/// a purpose tag, so an accept test can never be correlated with the residual
+/// uniform the same position draws on rejection.
 #[derive(Debug)]
 pub struct Sampler {
     mode: Mode,
+    /// The draw stream: the unassisted one, one uniform a token.
     rng: SplitMix64,
+    /// The accept-test stream of a drawn draft (`min(1, p/q)`).
+    keep: SplitMix64,
+    /// The stream a drawn draft's proposal is drawn with.
+    draft: SplitMix64,
+}
+
+/// The purpose tags the two extra streams are seeded under: `"keepspec"` and
+/// `"draftspe"`. A tag is xor-ed into the request's seed and the pair is mixed
+/// once, so two purposes never share a stream and no stream is the draw one.
+const KEEP_STREAM: u64 = 0x6b65_6570_7370_6563;
+const DRAFT_STREAM: u64 = 0x6472_6166_7473_7065;
+
+/// The seed of one purpose stream of a request.
+fn purpose_seed(seed: u64, purpose: u64) -> u64 {
+    assert!(purpose != 0, "a stream has a purpose tag");
+    SplitMix64::new(seed ^ purpose).next_u64()
 }
 
 impl Sampler {
@@ -281,6 +386,8 @@ impl Sampler {
         Ok(Self {
             mode,
             rng: SplitMix64::new(seed),
+            keep: SplitMix64::new(purpose_seed(seed, KEEP_STREAM)),
+            draft: SplitMix64::new(purpose_seed(seed, DRAFT_STREAM)),
         })
     }
 
@@ -294,7 +401,8 @@ impl Sampler {
     /// The row is ranked by logit descending with the token id breaking ties,
     /// truncated according to [`Sampler::mode`], renormalised, and drawn from
     /// with one uniform from the sampler's RNG. `temperature = 0` (in any mode)
-    /// is the argmax of the raw values and consumes no randomness.
+    /// is the argmax of the raw values and consumes no randomness — and so is a
+    /// sampled row with no usable mass.
     pub fn sample(&mut self, logits: &[f32]) -> Result<u32, Refusal> {
         if logits.is_empty() {
             return Err(Refusal::EmptyLogits);
@@ -303,35 +411,236 @@ impl Sampler {
         if u32::try_from(logits.len()).is_err() {
             return Err(Refusal::VocabularyTooLarge);
         }
-        let temperature = self.mode.temperature;
-        if temperature == 0.0 {
+        if self.mode.temperature == 0.0 {
             // Greedy: the raw comparison, no RNG, no arithmetic, so the answer
             // is bit-identical to any argmax over the same IEEE 754 values.
             return Ok(argmax(logits));
         }
-
-        let ranked = ranked(logits);
-        let Some(probabilities) = probabilities(&ranked, temperature) else {
+        let Some(dist) = self.kept_distribution(logits) else {
             // No usable mass: every entry `-inf`/`NaN`, or a `+inf` maximum.
             // The argmax is the only deterministic answer, and it is the one
             // the greedy path gives on the same row.
             return Ok(argmax(logits));
         };
+        Ok(self.draw(&dist))
+    }
 
-        let keep = self.mode.keep(&probabilities);
-        let kept_total: f32 = probabilities[..keep].iter().sum();
+    /// The mode's kept set and probabilities on one logits row: what
+    /// [`Self::sample`] draws from, and what a sampled round's `p` is.
+    ///
+    /// A narrow mode takes the one-pass top-k ([`narrow_distribution`]); a wide
+    /// one ranks the whole row. Greedy is the point mass on the argmax, and a
+    /// row with no usable mass is the same point mass: both are the id
+    /// [`Self::sample`] answers without consuming a uniform.
+    pub fn distribution(&self, logits: &[f32]) -> Result<Distribution, Refusal> {
+        if logits.is_empty() {
+            return Err(Refusal::EmptyLogits);
+        }
+        if u32::try_from(logits.len()).is_err() {
+            return Err(Refusal::VocabularyTooLarge);
+        }
+        if self.mode.temperature == 0.0 {
+            return Ok(Distribution::point_mass(argmax(logits)));
+        }
+        match self.kept_distribution(logits) {
+            Some(dist) => Ok(dist),
+            None => Ok(Distribution::point_mass(argmax(logits))),
+        }
+    }
+
+    /// The kept distribution, or `None` when the row has no usable mass.
+    fn kept_distribution(&self, logits: &[f32]) -> Option<Distribution> {
+        if self.mode.narrow() {
+            narrow_distribution(logits, self.mode)
+        } else {
+            wide_distribution(logits, self.mode)
+        }
+    }
+
+    /// One draw from `dist`, with one uniform from the draw stream.
+    pub fn draw(&mut self, dist: &Distribution) -> u32 {
+        assert!(!dist.is_empty());
+        assert_eq!(dist.ids.len(), dist.probs.len());
         let draw = self.rng.uniform();
-        let mut cumulative = 0.0f32;
-        for (rank, probability) in probabilities[..keep].iter().enumerate() {
-            cumulative += probability / kept_total;
-            if draw < cumulative {
-                return Ok(ranked[rank].0);
+        pick_from(dist.ids(), dist.probs(), draw)
+    }
+
+    /// One uniform from the **accept stream**: the test `min(1, p/q)` of a
+    /// drawn draft compares against.
+    pub fn accept_uniform(&mut self) -> f32 {
+        self.keep.uniform()
+    }
+
+    /// One uniform from the **draw stream**: the residual draw of a rejected
+    /// position, and any draw over a distribution the round builds itself.
+    pub fn draw_uniform(&mut self) -> f32 {
+        self.rng.uniform()
+    }
+
+    /// One draft proposal drawn from the drafter's distribution `q`, with one
+    /// uniform from the **draft stream**.
+    pub fn draft_draw(&mut self, q: &Distribution) -> u32 {
+        assert!(!q.is_empty());
+        assert_eq!(q.ids.len(), q.probs.len());
+        let uniform = self.draft.uniform();
+        pick_from(q.ids(), q.probs(), uniform)
+    }
+}
+
+/// The categorical draw from one support and its probabilities, with the
+/// uniform `[0, 1)` already drawn.
+///
+/// The last token takes the interval fp32 rounding leaves below 1.0, which is
+/// the same rule the sampler has always used. Public because a sampled round's
+/// residual draw (`engine::sampled`) is a categorical over a weight vector it
+/// builds itself.
+pub fn pick_from(ids: &[u32], probs: &[f32], draw: f32) -> u32 {
+    assert!(!ids.is_empty());
+    assert_eq!(ids.len(), probs.len());
+    assert!((0.0..1.0).contains(&draw));
+    let mut cumulative = 0.0f32;
+    for (at, probability) in probs.iter().enumerate() {
+        cumulative += probability;
+        if draw < cumulative {
+            return ids[at];
+        }
+    }
+    ids[ids.len() - 1]
+}
+
+/// The narrow mode's kept distribution: the top-`top_k` logits taken in one
+/// insertion pass, then the mode's truncations over that prefix.
+///
+/// **Same definition as the wide path, a different cost.** The kept set is a
+/// prefix of the row's ranked order, so the top-`top_k` logits hold everything
+/// the mode keeps; the probabilities are the same `exp((logit − max)/T)` divided
+/// by the row's total mass and renormalised over the kept set. The row's mass
+/// is summed **in token-id order** here (a ranking-independent order, so a
+/// round's target rows cost one pass and no sort) and in ranked order on the
+/// wide path; that is the only arithmetic difference, and it is why the
+/// sampled speculative path and the unassisted narrow path share this function
+/// — the two must compute bit-identical `p`.
+///
+/// The row's mass is only summed when `top_p` or `min_p` reads it: `top_k`
+/// alone keeps a prefix and renormalises within it, so the total cancels.
+fn narrow_distribution(logits: &[f32], mode: Mode) -> Option<Distribution> {
+    let top_k = mode.top_k?;
+    let width = top_k as usize;
+    assert!(width >= 1 && width <= SAMPLED_NARROW_MAX as usize);
+    assert!(!logits.is_empty());
+    let keep_width = width.min(logits.len());
+    let best = top_k_ranked(logits, keep_width);
+    let max = best[0].1;
+    if !max.is_finite() {
+        // A `+inf` maximum (its subtraction is NaN) or a row of `-inf`/`NaN`:
+        // no usable mass, which the caller answers with the argmax.
+        return None;
+    }
+    let temperature = mode.temperature;
+    let weights: Vec<f32> = best
+        .iter()
+        .map(|(_, logit)| {
+            let shifted = (logit - max) / temperature;
+            if shifted.is_nan() { 0.0 } else { shifted.exp() }
+        })
+        .collect();
+    let total = if mode.top_p.is_some() || mode.min_p.is_some() {
+        row_mass(logits, max, temperature)
+    } else {
+        weights.iter().sum()
+    };
+    if !total.is_finite() || total <= 0.0 {
+        return None;
+    }
+    let probabilities: Vec<f32> = weights.iter().map(|weight| weight / total).collect();
+    let keep = mode.keep(&probabilities);
+    let kept_total: f32 = probabilities[..keep].iter().sum();
+    if !kept_total.is_finite() || kept_total <= 0.0 {
+        return None;
+    }
+    let ids: Vec<u32> = best[..keep].iter().map(|(token, _)| *token).collect();
+    let probs: Vec<f32> = probabilities[..keep]
+        .iter()
+        .map(|probability| probability / kept_total)
+        .collect();
+    assert!(!ids.is_empty() && ids.len() == probs.len());
+    Some(Distribution { ids, probs })
+}
+
+/// The `width` best `(token id, logit)` pairs of `logits` in ranked order
+/// (logit descending, token id ascending), by one insertion pass.
+///
+/// A candidate that does not outrank the current worst kept pair is rejected
+/// by one comparison — the common case for 248,320 entries against a list of at
+/// most [`SAMPLED_NARROW_MAX`] — so the cost is one scan plus ~`width` small
+/// shifts, not a sort: measured 0.21 ms at top_k 20 against the full rank's
+/// 16.6 ms.
+fn top_k_ranked(logits: &[f32], width: usize) -> Vec<(u32, f32)> {
+    assert!(width >= 1 && width <= logits.len());
+    let mut best: Vec<(u32, f32)> = Vec::with_capacity(width);
+    for (token, &raw) in logits.iter().enumerate() {
+        let logit = if raw.is_nan() { f32::NEG_INFINITY } else { raw };
+        let id = token as u32;
+        if best.len() == width {
+            let (worst_id, worst) = best[width - 1];
+            if !(logit > worst || (logit == worst && id < worst_id)) {
+                continue;
             }
         }
-        // fp32 rounding leaves the last cumulative a hair below 1.0; the rest of
-        // the interval belongs to the last kept token.
-        Ok(ranked[keep - 1].0)
+        // The first kept pair this one outranks: the list is in rank order, so
+        // the insertion point is found from the tail.
+        let mut at = best.len();
+        while at > 0 {
+            let (other_id, other) = best[at - 1];
+            if logit > other || (logit == other && id < other_id) {
+                at -= 1;
+            } else {
+                break;
+            }
+        }
+        if best.len() < width {
+            best.push((id, logit));
+        }
+        let mut shift = best.len() - 1;
+        while shift > at {
+            best[shift] = best[shift - 1];
+            shift -= 1;
+        }
+        best[at] = (id, logit);
     }
+    assert_eq!(best.len(), width);
+    best
+}
+
+/// The row's whole probability mass, `sum exp((logit − max)/T)` over every
+/// entry, summed in token-id order.
+fn row_mass(logits: &[f32], max: f32, temperature: f32) -> f32 {
+    assert!(max.is_finite());
+    assert!(temperature > 0.0);
+    let mut total = 0.0f32;
+    for &raw in logits {
+        let logit = if raw.is_nan() { f32::NEG_INFINITY } else { raw };
+        let shifted = (logit - max) / temperature;
+        let weight = if shifted.is_nan() { 0.0 } else { shifted.exp() };
+        total += weight;
+    }
+    total
+}
+
+/// The wide mode's kept distribution: the whole row ranked by [`ranked`], the
+/// probabilities of [`probabilities`], the mode's truncations, renormalised.
+fn wide_distribution(logits: &[f32], mode: Mode) -> Option<Distribution> {
+    let ranked = ranked(logits);
+    let probabilities = probabilities(&ranked, mode.temperature)?;
+    let keep = mode.keep(&probabilities);
+    let kept_total: f32 = probabilities[..keep].iter().sum();
+    let ids: Vec<u32> = ranked[..keep].iter().map(|(token, _)| *token).collect();
+    let probs: Vec<f32> = probabilities[..keep]
+        .iter()
+        .map(|probability| probability / kept_total)
+        .collect();
+    assert!(!ids.is_empty() && ids.len() == probs.len());
+    Some(Distribution { ids, probs })
 }
 
 /// The row's tokens by logit descending, token id ascending on a tie.
@@ -1072,5 +1381,188 @@ mod tests {
         }
         let sorted = start.elapsed() / 8;
         eprintln!("row cost at {WIDTH} tokens: greedy {greedy:?}, top-p {sorted:?}");
+    }
+
+    /// `top_k_ranked` is the ranked order's own prefix: the same ids, in the
+    /// same order, as a full descending sort — ties to the lower id, `NaN` at
+    /// `-inf`, and a row shorter than `top_k`.
+    #[test]
+    fn the_narrow_top_k_is_the_ranked_order_s_prefix() {
+        // A row with a tie, a NaN, a -inf and a distinct maximum.
+        let row = vec![
+            1.0f32,
+            3.0,
+            2.0,
+            3.0,
+            f32::NAN,
+            2.0,
+            f32::NEG_INFINITY,
+            4.0,
+            0.5,
+            3.0,
+        ];
+        let reference = ranked(&row);
+        for width in 1..=row.len() {
+            let got = top_k_ranked(&row, width);
+            assert_eq!(got.len(), width);
+            assert_eq!(
+                got.as_slice(),
+                &reference[..width],
+                "width {width}: the narrow top-k must be the ranked order's prefix"
+            );
+        }
+        // A width at the bound on a wide row, over a hostile pattern.
+        let wide: Vec<f32> = (0..4_096)
+            .map(|token| ((token * 2_654_435_761u32) % 97) as f32 / 7.0)
+            .collect();
+        let reference = ranked(&wide);
+        let got = top_k_ranked(&wide, SAMPLED_NARROW_MAX as usize);
+        assert_eq!(got.as_slice(), &reference[..SAMPLED_NARROW_MAX as usize]);
+    }
+
+    /// `sample` is `distribution` + `draw` on the same stream: one uniform a
+    /// token, the same ids — which is what lets a sampled speculative round
+    /// reproduce the unassisted stream (`engine::sampled`).
+    #[test]
+    fn sampling_is_the_distribution_then_one_draw_on_the_same_stream() {
+        let logits: Vec<f32> = (0..48).map(|token| 3.0 - token as f32 * 0.07).collect();
+        for mode in [
+            Mode::temperature(0.8),
+            Mode::top_k(0.8, 8),
+            Mode::top_p(0.9, 0.95),
+            Mode::top_k(0.8, 12),
+            Mode::composed(0.7, 20, 0.9, 0.05),
+        ] {
+            let mut direct = Sampler::new(mode, SEED).expect("a valid mode");
+            let mut split = Sampler::new(mode, SEED).expect("a valid mode");
+            for draw in 0..64 {
+                let expected = direct.sample(&logits).expect("a valid row");
+                let dist = split.distribution(&logits).expect("a valid row");
+                let got = split.draw(&dist);
+                assert_eq!(got, expected, "{mode:?} at draw {draw}");
+            }
+        }
+    }
+
+    /// The narrow distribution keeps the mode's kept set and its probabilities:
+    /// over a row of 64 tokens the whole-row reference (`ranked` +
+    /// `probabilities`) agrees with the narrow path on every id, and on every
+    /// probability to fp rounding.
+    #[test]
+    fn the_narrow_distribution_is_the_whole_rows_over_the_kept_set() {
+        let logits: Vec<f32> = (0..64).map(|token| 2.5 - token as f32 * 0.05).collect();
+        let modes = [
+            Mode::top_k(1.0, 8),
+            Mode::top_k(0.8, 20),
+            Mode::composed(1.0, 16, 0.9, 0.0),
+            Mode::composed(0.7, 12, 0.95, 0.02),
+        ];
+        for mode in modes {
+            let sampler = Sampler::new(mode, SEED).expect("a valid mode");
+            let narrow = sampler.distribution(&logits).expect("a valid row");
+            // The reference: the whole row ranked and truncated.
+            let reference = ranked(&logits);
+            let probabilities = probabilities(&reference, mode.temperature).expect("mass");
+            let keep = mode.keep(&probabilities);
+            let kept_total: f32 = probabilities[..keep].iter().sum();
+            let ids: Vec<u32> = reference[..keep].iter().map(|(token, _)| *token).collect();
+            assert_eq!(narrow.ids(), ids.as_slice(), "{mode:?}: kept set differs");
+            assert_eq!(narrow.ids().len(), keep);
+            for (at, probability) in probabilities[..keep].iter().enumerate() {
+                let want = probability / kept_total;
+                let got = narrow.probs()[at];
+                assert!(
+                    (got - want).abs() <= 1e-5 * want.max(1e-3),
+                    "{mode:?} token {}: {got} against {want}",
+                    ids[at]
+                );
+            }
+            let total: f32 = narrow.probs().iter().sum();
+            assert!(
+                (total - 1.0).abs() < 1e-5,
+                "{mode:?}: probabilities sum to {total}"
+            );
+        }
+    }
+
+    /// A narrow mode's draw is the kept distribution: 20,000 draws over a
+    /// top-2 row land at the renormalised probabilities, not the row's own.
+    #[test]
+    fn a_narrow_mode_draws_its_kept_set_at_its_own_probabilities() {
+        const DRAWS: usize = 20_000;
+        const BAND: f32 = 0.012;
+        // The row's own probabilities are [0.5, 0.25, 0.125, 0.125]; `top_k = 2`
+        // renormalises the kept two to 2/3 and 1/3.
+        let logits = row_with(&[0.5, 0.25, 0.125, 0.125]);
+        let mode = Mode::top_k(1.0, 2);
+        let mut sampler = Sampler::new(mode, SEED).expect("a valid mode");
+        let mut counts = [0usize; 4];
+        for _ in 0..DRAWS {
+            let token = sampler.sample(&logits).expect("a valid row");
+            counts[token as usize] += 1;
+        }
+        assert_eq!(counts[2], 0, "a token outside the kept set was drawn");
+        assert_eq!(counts[3], 0, "a token outside the kept set was drawn");
+        for (token, want) in [2.0f32 / 3.0, 1.0 / 3.0].iter().enumerate() {
+            let got = counts[token] as f32 / DRAWS as f32;
+            assert!(
+                (got - want).abs() <= BAND,
+                "token {token}: {got}, expected {want}"
+            );
+        }
+    }
+
+    /// The narrow path over the real vocabulary is a scan, not a sort: the
+    /// same 248,320-token row a wide top-p draw sorts in ~17 ms is a top-k
+    /// distribution in a few hundred microseconds. A loose ceiling, so a
+    /// loaded box cannot fail it with a correct implementation.
+    #[test]
+    fn the_narrow_row_cost_at_the_real_vocabulary_is_a_scan() {
+        const WIDTH: usize = 248_320;
+        const CEILING: std::time::Duration = std::time::Duration::from_millis(20);
+        let logits: Vec<f32> = (0..WIDTH)
+            .map(|token| ((token * 2_654_435_761) % 10_007) as f32 / 1_000.0)
+            .collect();
+        let sampler = Sampler::new(Mode::top_k(0.8, 20), SEED).expect("a valid mode");
+        let start = std::time::Instant::now();
+        let mut dist = sampler.distribution(&logits).expect("a valid row");
+        let first = start.elapsed();
+        let start = std::time::Instant::now();
+        for _ in 0..8 {
+            dist = sampler.distribution(&logits).expect("a valid row");
+        }
+        let narrow = start.elapsed() / 8;
+        assert_eq!(dist.len(), 20);
+        assert!(
+            first < CEILING && narrow < CEILING,
+            "a narrow distribution over {WIDTH} tokens took {narrow:?} (first {first:?})"
+        );
+        eprintln!("narrow row cost at {WIDTH} tokens: top_k 20 {narrow:?}");
+    }
+
+    /// The purpose streams are not the draw stream and not each other: an
+    /// accept test or a draft draw never shares a uniform with the draw it
+    /// decides.
+    #[test]
+    fn the_purpose_streams_are_distinct() {
+        let mode = Mode::top_k(0.8, 4);
+        let seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut sampler = Sampler::new(mode, seed).expect("a valid mode");
+        let first = sampler.draw_uniform();
+        let keep = sampler.accept_uniform();
+        let draft = SplitMix64::new(purpose_seed(seed, DRAFT_STREAM)).uniform();
+        let second = sampler.draw_uniform();
+        assert_ne!(first, keep);
+        assert_ne!(first, draft);
+        assert_ne!(keep, draft);
+        assert_ne!(first, second);
+        // The draw stream is the unassisted one: `SplitMix64::new(seed)`.
+        let mut plain = SplitMix64::new(seed);
+        assert_eq!(first, plain.uniform());
+        assert_eq!(second, plain.uniform());
+        // A second sampler over the same seed replays all three streams.
+        let mut replay = Sampler::new(mode, seed).expect("a valid mode");
+        assert_eq!(replay.draw_uniform(), first);
+        assert_eq!(replay.accept_uniform(), keep);
     }
 }
