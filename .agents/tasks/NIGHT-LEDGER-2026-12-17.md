@@ -2520,3 +2520,23 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   possibly a publish race; flagged for triage on clean trunk).**
 - Merged (5335469). Merged-so-far tonight: DEBT, VISION, HYPERTILE, DRAFTER + trunk repairs.
   Still in flight: W20-HC8FIX, W20-SAMP, W21-CLEANUP-INVENTORY.
+
+## 04:05 (12-22) — W21-CLEANUP-INVENTORY merged (4c9d916): P0 inventory of the massive cleanup (957 lines)
+
+- `INFERNO_*`: 98 names (97 switches + 1 CUDA macro), 1 dead (`INFERNO_COLD_CACHE`); CORE_VARIABLES 71
+  entries/65 distinct; FOREIGN 71 with **38 provably redundant duplicates** (17 FOREIGN-only names are read
+  via `const X = "INFERNO_Y"; getenv(X)` so build.rs's literal scan can't see them; 16 host-only/test).
+- Arm probes 16 default-off (4 closed-negative: hyper_hc8, kv_fp16, qsa_attn_rows, prefetch_ring);
+  `route_speculative` and `q8_scales_f16` shipped ON. Dead `.cu` kernels: 267 entry points, 5 never
+  launched. Dead Zig: 5 decls (62 lines), 229 pub fns test-only, 17 % of Zig is test blocks (gemv 50 %,
+  elementwise 42 %). Probe surface: loaded.Model ≈3,770 lines, **17 of 25** model-level C exports probe-only
+  (BACKLOG said 16/26 — drifted); ref/ 8,150 lines imported in 17 files. **Dead Rust: the I-15 engine ABI
+  (`engine/zig.rs` + ffi.rs + ffi_absent.rs ≈440 lines + `EngineKind::Zig`) — core never exports
+  `inferno_core_*`.**
+- Branches: 104 local (81 merged / 21 unmerged), 38 worktrees (5 prunable); **174 `.agents/` files on 7
+  unmerged branches not on trunk** (w19-hc8flip 53, w13-buy 47); origin/main 1,589 commits behind.
+- Docs drift: plan/BASALT-COMPARISON call 17/11/9/11 shipped, code is 14/12/10/12; `INFERNO_PDL_ATTR`/
+  `INFERNO_WALK_GRAPH` cited in REFUTED as existing switches but live only on unmerged branches.
+- Ranked: 8 P1 commits (dead env/decls/kernels, drop 38 duplicates, teach build.rs the const spelling,
+  delete dead I-15 ABI, 3 doc-truth fixes) + 9 P2 (measureacy extraction → exec/loaded splits → ref move →
+  launcher hygiene → adapter seam) + P3 repo. **Queued after the optimisation wave.**
