@@ -205,7 +205,7 @@ against 0.4038 at past ~1,049 and 0.8174 at 2,049, i.e. the served audit's recor
 step sat at a **~140-key selection** (the kernel is linear in the selection). The
 same run's clean wall is 38.7–39.2 ms/token.
 
-**The eager route readback is refuted as the gap.** Same binary, same ids, `past`
+**The eager route readback alone is not the gap in perfbench.** Same binary, same ids, `past`
 ~1,049, one arm a process:
 
 | arm | median ms / 64 steps | ms/token |
@@ -214,7 +214,9 @@ same run's clean wall is 38.7–39.2 ms/token.
 | `INFERNO_ROUTE_SPECULATIVE=0` (eager per-layer readback) | 1,511.442 | 23.616 |
 
 **+0.43 ms/token**, against a served gap of ~15–19 ms. The 20–27 `route_ids`
-readbacks a step the served harness log prints are not the term.
+readbacks a step the served harness log prints are not the term by themselves.
+This was a perfbench comparison; it did not exercise the served fixture's A2
+snapshot/retry, which §8.3 tests directly.
 
 **The step is a plateau, not stalls.** An instrumented copy of the fixture harness
 (the only tree change in this window; reverted after the run) prints the
@@ -235,11 +237,11 @@ host-blocked copy waits (7.3 ms a step, deciles 7.7 → 5.9 ms, no growth), and
 the forward's own device work (the families above are identical to perfbench's).
 
 **Where that leaves the term:** it is served-path only, ~0 at a ~140-key
-selection and ~+16 ms on the plateau, and neither the row kernel, the route
-readback, the tier nor the copies. Window 3's script (`/tmp/w21-attndecctx/
-window3.sh`) names it: the step mean **by position decile** (where it grows) and
-a served kernel audit at `SKIP=1200/2000` (on the plateau, which the SKIP=400
-dump missed).
+selection and ~+16 ms on the plateau, and neither the row kernel, the tier nor
+the copies. The route-readback-only result above was perfbench-only. Window 3's
+script (`/tmp/w21-attndecctx/window3.sh`) takes the step mean **by position
+decile** (where it grows) and a served kernel audit at `SKIP=1200/2000`; §8.3
+then corrects the skip mapping and names the A2 retry term.
 
 ### 5.2 The fixture cells, second window (replication)
 
@@ -276,10 +278,13 @@ the next arm; the projection at `past` 4,000 is +3.88 → ~+1.0 ms/token.
 
 **The bigger open term is the served path, not attention.** §5.1 prices it at
 ~+16 ms a step on the plateau, served-only, absent from perfbench's forward,
-and refutes the three mechanisms that were on the list (row kernel, eager route
-readback, tier). It is now the largest single term in the like-for-like number:
-with the fold landed, conv is 35.9 ms/token against basalt's 16.3–21.3 raw,
-i.e. ~15 ms of the remaining gap is *this*, and ~20 ms is the forward itself.
+and refutes the row-kernel and tier mechanisms; route readback alone was only
+refuted in perfbench. Window 3 §8.3 names it: the default A2 route-speculative path
+takes a full eager retry after a route miss, doubling the audited walk;
+`INFERNO_ROUTE_SPECULATIVE=0` removes the ~16 ms term on the fixture. It remains
+the largest single term in the like-for-like number: with the fold landed, conv
+is 35.9 ms/token against basalt's 16.3–21.3 raw, i.e. ~15 ms of the remaining
+gap is *this*, and ~20 ms is the forward itself.
 
 ## 7. Files, reproduction
 
@@ -294,7 +299,7 @@ env INFERNO_SHARD_LOAD=1 cargo test --release -p inferno-server \
 # the windows, one lock each
 tools/gpu-lock.sh bash /tmp/w21-attndecctx/window.sh      # bench, audits, walls, gates, cells
 tools/gpu-lock.sh bash /tmp/w21-attndecctx/window2.sh     # served audit, step distribution, cells, gates
-tools/gpu-lock.sh bash /tmp/w21-attndecctx/window3.sh     # the served term (not yet run)
+tools/gpu-lock.sh bash /tmp/w21-attndecctx/window3.sh     # corrected plateau audits; §8.3 names the term
 ```
 
 Evidence: `/tmp/w21-attndecctx/logs*` (machine-local), the per-window scripts and
@@ -304,7 +309,7 @@ fixture-harness file, no kernel change) — delete it with
 `git worktree remove --force /tmp/w21-attndecctx/wt-base` once the lane is done.
 Slot caches cleared: `rm -rf target core/.zig-cache core/zig-out` in slot-16.
 
-## 8. Window 3 — partial evidence (corrected run pending)
+## 8. Window 3 — final attribution: A2 route-spec miss/retry
 
 The first window-3 lock session (19:20:13–19:43:13Z) completed the step curve and
 both requested audit invocations, but did **not** reach the intended plateau. The
@@ -328,8 +333,8 @@ had p50 39.364–39.649 ms and mean 35.575–36.348 ms, with the same stream id
 | 6 | 39.437 / 35.705 | 29.38/46.6 | 34.22/48.0 | 35.07/45.4 | 36.65/44.0 | 36.67/46.0 | 34.74/44.3 | 37.68/42.8 | 36.06/47.3 | 35.62/45.8 | 40.90/50.0 |
 
 The curve grows from the first decile to the last (about 29 → 41 ms in runs
-2–6), rather than being flat; this is evidence for the position term, not yet
-an attribution to a kernel or host seam.
+2–6), rather than being flat. This partial curve is retained as position
+evidence; §8.3 gives the final kernel/host-seam attribution.
 
 ### 8.2 Partial audits and why they are not the plateau
 
@@ -351,3 +356,65 @@ forward table; no family in these partial tables accounts for the served-only
 but aborted with `thread ... panic: reached unreachable code` (exit 134), so it
 is not a completed control. **No term is named by this partial run; the corrected
 plateau audit is still required.**
+
+### 8.3 Corrected plateau audits and the named term
+
+The corrected run used `SKIP=3800` and `SKIP=4100` (the four-rank counter maps
+these to past about 950 and 1,025), and both overshoot guards passed: each audit
+has a later `FIXTURE` line. The raw logs are
+`/tmp/w21-attndecctx/logs3/served-skip3800.log` and
+`served-skip4100.log`. The residual below is literally audited forward wall
+minus sampled device time; it is **not** automatically host work (the audit
+document excludes exposed fetch, route readback, hop and host wait).
+
+| audit | launches / coverage | device ms | forward wall ms | wall − device ms | `attn_prefill_row` |
+|---|---:|---:|---:|---:|---:|
+| default, `SKIP=3800` | 2,160 / 100 % | 48.3925 | 54.0964 | **5.7039** | 24 × 0.3983 = 9.5596 ms (19.75 %) |
+| default, `SKIP=4100` | 2,139 / 100 % | 49.1180 | 59.3548 | **10.2368** | 24 × 0.4285 = 10.2846 ms (20.94 %) |
+| `INFERNO_ROUTE_SPECULATIVE=0`, `SKIP=3800` | 1,086 / 100 % | 24.4621 | 31.6817 | **7.2196** | 12 × 0.3982 = 4.7786 ms (19.53 %) |
+
+The decisive control is the same fixture binary, same ids and same audit point,
+only with A2 route speculation off (`served-routeoff-audit-skip3800.log`). The
+default audit contains **two full walks**: `attn_prefill_row` is 24 launches
+against 12, `gemv_q8_rows_f16` 216 against 108, `moe_router_row_topk` 96 against
+48, and `gdn_decode_reg_state` 72 against 36. The per-launch family times are
+the perfbench §5.1/§4.2 families, not a new kernel family. The extra walk is the
+A2 speculative attempt followed by `retryRouteSpec` after a route-status miss;
+the host/route seam is `routeSpecArmed`/`routeTermsHold`, the end-of-step status
+read in `finishFiniteness`/`readRouteSpecStatus`, and the cross-rank retry in
+`forwardHeadBandSplit` (`core/src/model/exec.zig`). Tier logs around the audit
+show only 6.4–10.0 % of selections resident, consistent with the speculative
+walk missing and then rerunning eagerly.
+
+The fixture wall control agrees with the launch audit. In the paired audited
+runs, conv off/raw went from **38.811 ms/token, 25.77 t/s** (default) to
+**22.622 ms/token, 44.21 t/s** (`INFERNO_ROUTE_SPECULATIVE=0`), a **16.189
+ms/token** reduction; the uninstrumented routeoff control was **22.662 ms/token,
+44.13 t/s**, so this is not an audit-instrument artifact. All runs retained
+`streams_agree=true` and ids `0f2370ab54744dad`. The default snapshot audit's
+capture copies were only **71–442 µs per rank (mean 104 µs)**, so the snapshot
+copy itself is not the 16 ms term; the retry is.
+
+For the perfbench comparison, `logs/audit1k-base.log` records 2,136 launches,
+48.8110 ms device in a 56.5972 ms audited forward (residual 7.7862 ms), with
+24 row launches at 0.4038 ms; `logs/audit4k-base.log` records one walk, 1,071
+launches, 29.5740 ms device in 33.4965 ms (residual 3.9225 ms), with 12 row
+launches at 0.8174 ms. Thus the served default has the same two-walk kernel
+shape as the ~1k perfbench audit, while the served routeoff control has the
+one-walk shape. The earlier +0.43 ms route-readback comparison was a perfbench
+comparison, not a served-fixture A2 retry control, and does not refute this term.
+
+The standalone `INFERNO_HOST_GAP=1` debug run also completed (status 0) and gave
+one walk, 1,023 launches, 24.2670 ms device in 31.1695 ms (residual 6.9025 ms),
+and 22.853 ms/token. `routeTermsHold` excludes `host_gap`, so this arm disables
+A2 as well; it corroborates the route-spec attribution but is not used as the
+primary control. The original host-gap panic was not reproduced in that debug
+run; its `.maps` capture is retained, and no unproven symbol attribution is made.
+
+**Fixability:** this is a host/route-policy defect, not an attention-kernel
+arithmetic defect. `INFERNO_ROUTE_SPECULATIVE=0` is an immediate measured
+workaround on this fixture. A proper fix belongs at the A2 arming/miss-fallback
+seam (for example, do not commit to a speculative full walk when the tier cannot
+hold the selection, or avoid a full-token retry after a known miss); it requires
+a source change and the normal identity/KLD gates and was deliberately not
+landed in this measurement-only lane.
