@@ -303,3 +303,51 @@ Control tree: `/tmp/w21-attndecctx/wt-base` at `3e3379c` (trunk `c11f93c` + the
 fixture-harness file, no kernel change) — delete it with
 `git worktree remove --force /tmp/w21-attndecctx/wt-base` once the lane is done.
 Slot caches cleared: `rm -rf target core/.zig-cache core/zig-out` in slot-16.
+
+## 8. Window 3 — partial evidence (corrected run pending)
+
+The first window-3 lock session (19:20:13–19:43:13Z) completed the step curve and
+both requested audit invocations, but did **not** reach the intended plateau. The
+script is preserved as `tools/w21-attndecctx-window3.sh`; machine-local logs are
+`/tmp/w21-attndecctx/logs3/`.
+
+### 8.1 Step curve (instrumented fold arm, conv off/raw)
+
+Each row is one timed run; entries are decile mean/peak ms, first 10 % first.
+The discarded warm-up had p50 46.926 ms and mean 55.066 ms; the six timed runs
+had p50 39.364–39.649 ms and mean 35.575–36.348 ms, with the same stream id
+`0f2370ab54744dad`.
+
+| run | p50 / mean | [0] | [1] | [2] | [3] | [4] | [5] | [6] | [7] | [8] | [9] |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 39.649 / 36.348 | 31.25/45.2 | 33.66/48.6 | 37.08/49.1 | 37.31/49.7 | 36.51/48.9 | 35.97/49.8 | 38.31/52.6 | 36.58/53.7 | 36.03/57.4 | 40.74/60.5 |
+| 2 | 39.478 / 35.957 | 29.81/48.0 | 33.53/48.1 | 36.50/55.1 | 36.91/48.8 | 38.07/51.5 | 34.98/50.4 | 38.13/50.7 | 35.65/51.3 | 35.53/49.9 | 40.40/58.9 |
+| 3 | 39.364 / 35.938 | 29.54/48.6 | 34.40/48.1 | 35.58/47.0 | 36.67/47.4 | 37.73/54.5 | 35.16/44.7 | 37.74/49.8 | 35.79/47.5 | 35.75/54.0 | 40.95/52.9 |
+| 4 | 39.420 / 35.641 | 29.23/40.7 | 33.58/48.3 | 35.58/46.8 | 36.66/44.2 | 36.57/45.6 | 34.52/43.9 | 37.76/42.4 | 35.90/47.2 | 35.77/50.7 | 40.78/52.3 |
+| 5 | 39.374 / 35.575 | 28.72/41.0 | 33.84/48.3 | 35.85/46.5 | 36.67/43.6 | 35.99/45.7 | 35.08/44.5 | 37.62/42.9 | 36.07/50.1 | 35.15/45.3 | 40.70/49.9 |
+| 6 | 39.437 / 35.705 | 29.38/46.6 | 34.22/48.0 | 35.07/45.4 | 36.65/44.0 | 36.67/46.0 | 34.74/44.3 | 37.68/42.8 | 36.06/47.3 | 35.62/45.8 | 40.90/50.0 |
+
+The curve grows from the first decile to the last (about 29 → 41 ms in runs
+2–6), rather than being flat; this is evidence for the position term, not yet
+an attribution to a kernel or host seam.
+
+### 8.2 Partial audits and why they are not the plateau
+
+Both audit dumps appear before the first `FIXTURE` warm-up line in their logs.
+`INFERNO_KERNEL_AUDIT_SKIP` counts matching one-token forwards globally across
+the four ranks (about four per token), so `SKIP=1200/2000` maps to past about
+300/500, not past 1200/2000. The row-kernel times independently support that
+mapping (0.1376 and 0.2177 ms a launch, versus 0.0564 ms at the window-2
+~140-key step).
+
+| audit | launches / coverage | sampled device sum | audited forward wall | residual wall − sum | `attn_prefill_row` |
+|---|---:|---:|---:|---:|---:|
+| `SKIP=1200` | 2,154 / 100 % | 42.2546 ms | 61.4809 ms (68.7 %) | **19.2263 ms** | 24 launches, 3.3029 ms, 0.1376 ms each |
+| `SKIP=2000` | 2,139 / 100 % | 44.2709 ms | 49.7350 ms (89.0 %) | **5.4641 ms** | 24 launches, 5.2238 ms, 0.2177 ms each |
+
+The other large families are the same dense/hyper/GDN families as perfbench's
+forward table; no family in these partial tables accounts for the served-only
+~16 ms term. The `INFERNO_HOST_GAP=1` invocation produced partial host tables
+but aborted with `thread ... panic: reached unreachable code` (exit 134), so it
+is not a completed control. **No term is named by this partial run; the corrected
+plateau audit is still required.**
