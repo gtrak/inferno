@@ -1,0 +1,2 @@
+determinism: forward 57.964 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+determinism: forward 47.348 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
