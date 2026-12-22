@@ -115,6 +115,12 @@ mean; their pack/config, not ours):
 | prose | 16.44–16.55 ms (60.4–60.8) | **102.72** | 27.81 | 28.20 (adaptive) | **0.27×** | 0.46× |
 | struct | 16.57 ms (60.3) | **161.05** | 25.68 | 25.56 (auto) | **0.16×** | 0.43× |
 
+**Against its own unassisted control in the same window** (`off/sampled` for
+conv/prose, `off/raw` for struct): auto conv **+6.4 %**, auto struct **−0.5 %**,
+adaptive conv **+15.1 %**, adaptive prose **+0.9 %**, adaptive struct
+**−0.8 %**. One cell of the ten is a real gain (adaptive conv); the two struct
+cells are flat to slightly negative, which is the whole verdict.
+
 **Per-run spread** (noise floor): conv off/raw 24.94–25.86 t/s (1.8 %), prose
 26.94–29.51 (4 %), struct off/raw 24.64 / 26.71, auto 24.63 / 26.49, adaptive
 25.23 / 25.72. Every arm's stream is identical across its own runs
