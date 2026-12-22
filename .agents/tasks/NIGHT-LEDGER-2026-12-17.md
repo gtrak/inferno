@@ -2540,3 +2540,19 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
 - Ranked: 8 P1 commits (dead env/decls/kernels, drop 38 duplicates, teach build.rs the const spelling,
   delete dead I-15 ABI, 3 doc-truth fixes) + 9 P2 (measureacy extraction → exec/loaded splits → ref move →
   launcher hygiene → adapter seam) + P3 repo. **Queued after the optimisation wave.**
+
+## 05:20 (12-22) — W20-HC8FIX merged: draft-hc8 refuted; k=4 hc8 penalty attributed + fixed by trunk's HYPERTILE entries; **hc8 default stays OFF**
+
+- Landed: `INFERNO_HYPER_HC8_DRAFT` (default on; the draft MTP's three mixers join the hc8 claim: 100
+  tensors per half, 200 both) — its purpose (recover the acceptance loss) **refuted**: on the merged-tree
+  3-arm served matrix (ctl / tdown / dd) every acceptance/depth/round counter in dd is identical to tdown
+  (A fixed .462, adaptive .667 k1=78/k2=6; S fixed .567, adaptive .652; auto S .655 k1=18 k2=30 k4=24) —
+  the acceptance loss is the **target's** arithmetic, not the drafter's weight precision.
+- k=4 verify penalty attributed to one kernel: `ew_hyper_down_hc8_rows` 30.70 µs/launch vs bf16 25.31
+  (+0.523 ms in a 38.37 ms forward). Its own grouped hc8 body (52.2 / 34.9 µs) does not beat trunk's
+  W20-HYPERTILE staged-pipeline entries (22.62 µs) → branch took HYPERTILE's kernels (`c60132e`);
+  merged-tree paired k=4 wall +0.811/+0.427.
+- Gates: build 0, test-cpu 0 (whitelist 100/100/200 + 97 arm), host lib 242, elementwise shard 35/35,
+  identity k=3 PASS on the candidate arm. Note + 2 REFUTED rows.
+- **Recommendation accepted: `INFERNO_HYPER_HC8` remains default OFF** (raw +2.2 % not worth A −23 %).
+  Merged lane/w20-hc8fix.
