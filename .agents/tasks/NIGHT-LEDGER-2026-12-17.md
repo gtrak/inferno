@@ -2604,3 +2604,20 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   → **106.94 / 107.24**; A 82.6 → 87.5 → **90.7 adaptive / 99.2 auto**; structured auto 72.0 → 77.7 → 89.2.
 - Note: 6 of 9 rows inside the pre-run prediction range; misses explained by DRAFTER's budget-aware
   round trace changes + fixed-k=2-B verify improvement.
+
+## 11:15 (12-22) — operator: when the like-for-like comparison returns, fix what it exposes and continue the campaign
+
+- Finding (now recorded): the served comparison has been cross-prompt/cross-length. Our harness prompts
+  (PROMPT_A/B = 16-token system-prompt fragments; STRUCTURED = our 199-token ledger-row prompt) and
+  24/24/32-token greedy replies vs basalt's fixtures (`data/bench/{conv,prose,struct}.ids`: conv
+  B-tree/LSM 1,200 tok T=0.6 top_p .95 top_k 20; struct "JSON array of 200 objects" 7,230 tok greedy;
+  prose Odyssey 1,200 tok T=0.6). Their struct is 97 % suffix accept (T 7.74) on a periodic array;
+  ours is a 32-token reply with 14 novel value ids (T 3.1).
+- **Dispatched W21-LIKEFORLIKE** (`55ac3b3d`, slot-15): feed basalt's own prompt-id fixtures into our
+  engine with their lengths/sampling; compare vs their measured spec-8 (conv 104.5, struct 161.1,
+  prose 102.7) and raw spec 0 (16.3–16.6 ms/tok). Arm includes `INFERNO_SAMPLED_SPEC=1` for sampled
+  conv/prose (top_k 20 is narrow).
+- **Follow-up when it returns (operator):** (1) make basalt's fixtures the served harness standard
+  (so every future served table is like-for-like); (2) fix whatever the measurement exposes;
+  (3) continue the campaign — queue: W20-LONGCTX (262k prefill cliff, dispatched), the vision splice
+  (core splice ABI + server wiring), sampled-spec default + full-support check, cleanup P1→P2.
