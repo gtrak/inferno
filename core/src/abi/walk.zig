@@ -309,9 +309,9 @@ pub fn renderZig() []const u8 {
         \\const placement = @import("../mem/placement.zig");
         \\const typed_buffer = @import("../hw/typed_buffer.zig");
         \\
-        \\/// True when `name` is the field `spelling` says it is.
-        \\fn fieldIs(comptime T: type, comptime name: []const u8, comptime spelling: []const u8) bool {
-        \\    return std.mem.eql(u8, @typeName(@FieldType(T, name)), spelling);
+        \\/// True when field `name` of `T` sits at `offset` and has type `spelling`.
+        \\fn fieldAt(comptime T: type, comptime name: []const u8, comptime offset: u64, comptime spelling: []const u8) bool {
+        \\    return @offsetOf(T, name) == offset and std.mem.eql(u8, @typeName(@FieldType(T, name)), spelling);
         \\}
         \\
         \\/// True when `exported` takes the C calling convention.
@@ -360,13 +360,13 @@ pub fn renderZig() []const u8 {
         out.add("    assert(@sizeOf({s}) == {d});\n", .{ qualified, layout.size });
         out.add("    assert(@alignOf({s}) == {d});\n", .{ qualified, layout.alignment });
         for (layout.fields) |field| {
+            // One assertion per field, both checks: the offset and the type.
+            // Folding the pair onto one line is what keeps the rendered
+            // artifact under the ~112 KB Zig 0.14.1 `abi_main` segfault line
+            // (W20-SAMP) - the same checks, a smaller rendering.
             out.add(
-                "    assert(@offsetOf({s}, \"{s}\") == {d});\n",
-                .{ qualified, field.name, field.offset },
-            );
-            out.add(
-                "    assert(fieldIs({s}, \"{s}\", \"{s}\"));\n",
-                .{ qualified, field.name, @typeName(field.type) },
+                "    assert(fieldAt({s}, \"{s}\", {d}, \"{s}\"));\n",
+                .{ qualified, field.name, field.offset, @typeName(field.type) },
             );
         }
         out.add("\n", .{});

@@ -369,6 +369,7 @@ async fn direct(
             top_k: 0,
             min_p: 0.0,
             seed: 0,
+            seed_given: false,
             stop_token_ids: Vec::new(),
             stop_strings: Vec::new(),
             stream: false,

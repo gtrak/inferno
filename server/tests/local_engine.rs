@@ -101,6 +101,7 @@ impl RequestSpec {
                 top_k: self.top_k,
                 min_p: self.min_p,
                 seed: self.seed,
+                seed_given: false,
                 stop_token_ids: self.stop_token_ids,
                 stop_strings: self.stop_strings,
                 stream: false,

@@ -245,6 +245,8 @@ unsafe extern "C" {
         sequence: *mut inferno_loaded_sequence,
         token: u32,
         out_token: *mut u32,
+        out_logits: *mut f32,
+        capacity: u64,
         report: *mut DraftReport,
     ) -> i32;
     fn inferno_model_sequence_draft_advance_loaded(
@@ -257,6 +259,8 @@ unsafe extern "C" {
         ids: *const u32,
         count: u32,
         out_tokens: *mut u32,
+        out_logits: *mut f32,
+        capacity: u64,
         report: *mut VerifyReport,
     ) -> i32;
     fn inferno_model_sequence_restore_row_loaded(
@@ -409,6 +413,17 @@ impl LoadedModel {
     }
 }
 
+/// One verify forward's answer: the target's greedy id for each verified
+/// position, the rows' logits when they were asked for (`rows[i]` is row `i`'s
+/// whole vector; empty when the caller asked for ids alone) and the core's
+/// report.
+#[derive(Debug, Clone, Default)]
+pub struct VerifyAnswer {
+    pub ids: Vec<u32>,
+    pub rows: Vec<Vec<f32>>,
+    pub report: VerifyReport,
+}
+
 /// A loaded sequence: the model's KV rows `[0, p)`, its GDN recurrence, its
 /// mRoPE position and `p`, all owned until `close` or `Drop`.
 ///
@@ -496,25 +511,77 @@ impl Sequence<'_> {
     /// [`crate::engine::speculate::Round::accept`]; a rejection is undone with
     /// [`Self::restore`] and the accepted rows re-appended.
     pub fn verify(&mut self, ids: &[u32]) -> Result<(Vec<u32>, VerifyReport), LoadError> {
+        let (rows, _, report) = self.verify_rows_flat(ids, false)?;
+        Ok((rows, report))
+    }
+
+    /// The sampled round's verify: the same one forward and the same ids, plus
+    /// the **whole logits vector of every verified row** — the target
+    /// distributions `p` a sampled accept rule is written over
+    /// (`crate::engine::sampled`).
+    ///
+    /// The core gathers each verified row across the four vocabulary bands
+    /// (every rank takes part in the exchange) and the tail rank — the one
+    /// whose copy the host reads — downloads it; a peer's rows are empty, and
+    /// the engine never reads them.
+    pub fn verify_logits(&mut self, ids: &[u32]) -> Result<VerifyAnswer, LoadError> {
+        let (rows, flat, report) = self.verify_rows_flat(ids, true)?;
+        let vocab = self.prompt_logits.len();
+        assert_eq!(flat.len(), ids.len() * vocab);
+        let logits: Vec<Vec<f32>> = flat.chunks(vocab).map(<[f32]>::to_vec).collect();
+        assert_eq!(logits.len(), ids.len());
+        Ok(VerifyAnswer {
+            ids: rows,
+            rows: logits,
+            report,
+        })
+    }
+
+    /// One verify forward (`ids` rows) and, when `gather` is set, the rows'
+    /// logits as one flat `ids.len() * vocab` buffer (empty when `gather` is
+    /// clear): the ids, the buffer and the report.
+    fn verify_rows_flat(
+        &mut self,
+        ids: &[u32],
+        gather: bool,
+    ) -> Result<(Vec<u32>, Vec<f32>, VerifyReport), LoadError> {
+        let vocab = self.prompt_logits.len();
         let mut rows = vec![0u32; ids.len()];
+        let mut logits = if gather {
+            vec![0.0f32; ids.len() * vocab]
+        } else {
+            Vec::new()
+        };
         let mut report = VerifyReport::default();
         let count = u32::try_from(ids.len()).map_err(|_| LoadError::OutOfRange)?;
         let start = self.position;
-        // SAFETY: the handle is live (`&mut self`), `ids` holds `count` ids and
-        // `rows` holds `count` writable words; the core refuses a count outside
-        // the decode form's row bound by code.
+        // SAFETY: the handle is live (`&mut self`), `ids` holds `count` ids,
+        // `rows` holds `count` writable words and, when `gather` is set,
+        // `logits` holds `count * vocab` writable floats whose byte length is
+        // `capacity`; a null `logits` pointer with capacity 0 asks for no row.
         check(unsafe {
             inferno_model_sequence_verify_loaded(
                 self.raw,
                 ids.as_ptr(),
                 count,
                 rows.as_mut_ptr(),
+                if gather {
+                    logits.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                if gather {
+                    u64::try_from(size_of_val(logits.as_slice()))
+                        .map_err(|_| LoadError::OutOfRange)?
+                } else {
+                    0
+                },
                 &mut report,
             )
         })?;
         self.position = report.next_position;
         self.verify_start = start;
-        Ok((rows, report))
+        Ok((rows, logits, report))
     }
 
     /// Points the draft module at row `hidden_row` of this rank's
@@ -532,14 +599,58 @@ impl Sequence<'_> {
     /// four-rank band rendezvous over its sample row. Every rank calls it with
     /// the same `token` and every rank receives the same reduced id.
     pub fn draft_step(&mut self, token: u32) -> Result<(u32, DraftReport), LoadError> {
-        let mut id = 0u32;
-        let mut report = DraftReport::default();
-        // SAFETY: the handle is live (`&mut self`) and the core writes the id
-        // and the report through the pointers it is handed.
-        check(unsafe {
-            inferno_model_sequence_draft_loaded(self.raw, token, &mut id, &mut report)
-        })?;
+        let (id, _, report) = self.draft_step_rows(token, false)?;
         Ok((id, report))
+    }
+
+    /// One draft step that also hands back the drafter's **sample row**
+    /// (`vocab` floats): the proposal distribution `q` of a sampled round.
+    pub fn draft_step_logits(
+        &mut self,
+        token: u32,
+    ) -> Result<(u32, Vec<f32>, DraftReport), LoadError> {
+        self.draft_step_rows(token, true)
+    }
+
+    /// One draft step with the two shapes the ABI has: a null row buffer or a
+    /// sized one. The row is the tail rank's — a peer's stays zeroed, because
+    /// the four ranks hold the same gathered bytes.
+    fn draft_step_rows(
+        &mut self,
+        token: u32,
+        gather: bool,
+    ) -> Result<(u32, Vec<f32>, DraftReport), LoadError> {
+        let mut id = 0u32;
+        let mut logits = if gather {
+            vec![0.0f32; self.prompt_logits.len()]
+        } else {
+            Vec::new()
+        };
+        let mut report = DraftReport::default();
+        // SAFETY: the handle is live (`&mut self`), the core writes the id and
+        // the report through the pointers it is handed, and when `gather` is
+        // set `logits` holds `vocab` writable floats whose byte length is
+        // `capacity`; a null pointer with capacity 0 asks for no row.
+        check(unsafe {
+            inferno_model_sequence_draft_loaded(
+                self.raw,
+                token,
+                &mut id,
+                if gather {
+                    logits.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                if gather {
+                    u64::try_from(size_of_val(logits.as_slice()))
+                        .map_err(|_| LoadError::OutOfRange)?
+                } else {
+                    0
+                },
+                &mut report,
+            )
+        })?;
+        Ok((id, logits, report))
     }
 
     /// One draft step's **module pass alone**: the chain's hidden advances, the

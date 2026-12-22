@@ -96,13 +96,26 @@
 //! [`EngineToken`] each, so the transport emits one SSE delta a token and never
 //! one a round. The portfolio (`DrafterPortfolio`) holds the history, the
 //! drafter choice and the request's rolling acceptance for an adaptive depth;
-//! the seed is the prompt's last row. Both refusals are the request's own
-//! properties ([`speculation_refusal`]): a sampled request runs unassisted (the
-//! accept rule is greedy), and so does a prompt that prefilled in more than one
-//! forward (the draft module's KV fill and the seed read the prompt's hidden
-//! rows, which only the last forward leaves in `state.hyper`). One more cost is
-//! the draft module's KV fill over the prompt — a draft step a prompt row,
-//! published as `inferno_gpu_local_spec_draft_prefill_ns` and paid in TTFT.
+//! the seed is the prompt's last row.
+//!
+//! **Sampled requests** (W20-SAMP) run the same loop with the target's per-row
+//! distributions as the rule (`engine::sampled`): the verify hands back each
+//! verified row's logits (the core's nullable `out_logits` on the verify and on
+//! the draft step), the sampler's narrow [`crate::sampling::Distribution`] is
+//! the target's `p` and the drafter's `q`, and the round keeps a drawn draft
+//! with probability `min(1, p/q)` or draws the residual `max(p − q, 0)`. That
+//! is behind [`SAMPLED_SPEC_VARIABLE`] (`INFERNO_SAMPLED_SPEC`, **default
+//! off**) and only for a narrow mode; a request that fixed its own seed keeps
+//! the comparing rule instead (`engine::sampled`'s module doc), whose stream is
+//! the unassisted one id for id.
+//!
+//! The refusals are the request's own properties ([`speculation_refusal`]): a
+//! sampled request without the switch, a wide sampled mode, and a prompt that
+//! prefilled in more than one forward (the draft module's KV fill and the seed
+//! read the prompt's hidden rows, which only the last forward leaves in
+//! `state.hyper`). One more cost is the draft module's KV fill over the prompt
+//! — a draft step a prompt row, published as
+//! `inferno_gpu_local_spec_draft_prefill_ns` and paid in TTFT.
 //!
 //! **The core's row bound comes from the configuration.** `INFERNO_MTP_K` is
 //! what the core's plan and `exec.Model` read to place the draft module and to
@@ -128,6 +141,7 @@ use crate::engine::drafter::{
 };
 use crate::engine::loaded::{BlockBytes, Checkpoint, OpenReport, Sequence, StepReport};
 use crate::engine::mtp::{MTP_K_MAX, MtpDrafts, RoundError, RoundOutcome};
+use crate::engine::sampled::{DraftStepRows, RoundRows, SampledDevice, run_sampled_round};
 use crate::engine::{
     Engine, EngineError, EngineToken, GenerateRequest, TOKEN_FLAG_ERROR, TOKEN_FLAG_FINAL,
     TOKEN_FLAG_FIRST, TokenSink,
@@ -688,9 +702,27 @@ fn publish_cache_stats(inner: &Inner, cache: Option<&PrefixCache>) {
     }
 }
 
+/// `INFERNO_SAMPLED_SPEC`: whether a sampled request may run the drafted loop
+/// (W20-SAMP). Default **off** — unset, `0`, `off`, `false` — so a sampled
+/// request runs unassisted exactly as it did before the mechanism landed;
+/// `1`, `on` or `true` turns it on. Read once at engine start, like
+/// `INFERNO_MTP_K`.
+const SAMPLED_SPEC_VARIABLE: &str = "INFERNO_SAMPLED_SPEC";
+
+/// Whether the sampled drafted loop is switched on in this process.
+fn sampled_spec_enabled() -> bool {
+    match std::env::var(SAMPLED_SPEC_VARIABLE) {
+        Ok(value) => matches!(value.trim(), "1" | "on" | "true" | "yes"),
+        Err(_) => false,
+    }
+}
+
 /// Everything the engine handle and the engine thread share.
 struct Inner {
     config: LocalConfig,
+    /// `INFERNO_SAMPLED_SPEC`, read once at start: whether a sampled, narrow
+    /// request may run drafted rounds (`speculation_refusal`).
+    sampled_spec: bool,
     state: Mutex<State>,
     wake: Condvar,
     stats: Stats,
@@ -708,6 +740,7 @@ impl Inner {
     fn new(config: LocalConfig) -> Self {
         Self {
             config,
+            sampled_spec: sampled_spec_enabled(),
             state: Mutex::new(State {
                 phase: Phase::Loading,
                 queue: VecDeque::new(),
@@ -1306,6 +1339,24 @@ enum RankCommand {
     /// [`crate::engine::mtp::run_round`], the accept rule and the reject-free
     /// rollback included. An empty `drafts` is the plain one-row round.
     Round { pending: u32, drafts: Arc<[u32]> },
+    /// One sampled round's verify: `[pending, drafts..]` through
+    /// [`crate::engine::mtp::run_round_rows`] — the target's per-row ids and
+    /// logits, no accept rule and no rollback (the sampled policy owns both).
+    RoundRows { pending: u32, drafts: Arc<[u32]> },
+    /// The sampled round's rollback: the state after row `row` of the last
+    /// verify ([`Sequence::restore_row`]).
+    RestoreRow { row: u32 },
+    /// Point the draft module at the round's seed row and draft position
+    /// ([`Sequence::seed_draft`]).
+    DraftSeed { hidden_row: u32, position: u32 },
+    /// One draft step of a sampled chain: the module pass and (unless
+    /// `advance`, the round's first step) the banded head, with the drafter's
+    /// sample row on the host when `gather` is set.
+    DraftRows {
+        token: u32,
+        advance: bool,
+        gather: bool,
+    },
     /// The MTP module's `k` drafts from a seed, without the verify
     /// ([`crate::engine::mtp::run_mtp_drafts`]): the portfolio chooses between
     /// these drafts and a suffix proposal before verifying.
@@ -1381,6 +1432,34 @@ enum RankReply {
     },
     /// The MTP module's draft chain alone: its `k` drafts from the seed.
     MtpDrafted { rank: u32, drafts: MtpDrafts },
+    /// A sampled round's verify: every verified row's greedy id, the target
+    /// rows (the tail's alone), and the forward's wall.
+    RoundedRows {
+        rank: u32,
+        verified: Vec<u32>,
+        rows: Vec<Vec<f32>>,
+        position: u32,
+        verify_ns: u64,
+        all_finite: bool,
+    },
+    /// The rollback to row `row` of the last verify: the position it left and
+    /// the copy's wall.
+    RowRestored {
+        rank: u32,
+        position: u32,
+        elapsed_ns: u64,
+    },
+    /// The draft module was seeded for a sampled chain.
+    DraftSeeded { rank: u32 },
+    /// One sampled draft step: the reduced greedy id, the drafter's sample row
+    /// (the tail's alone) and the step's two walls.
+    DraftRowed {
+        rank: u32,
+        greedy: u32,
+        rows: Vec<Vec<f32>>,
+        draft_ns: u64,
+        band_ns: u64,
+    },
     /// The draft module's KV was filled over the prompt.
     DraftPrefilled {
         rank: u32,
@@ -1761,6 +1840,118 @@ fn answer_command(
                 },
             }
         }
+        RankCommand::RoundRows { pending, drafts } => {
+            let Some(state) = open.as_mut() else {
+                return RankReply::Failed {
+                    rank,
+                    message: "a sampled round arrived with no sequence open".to_owned(),
+                };
+            };
+            match crate::engine::mtp::run_round_rows(&mut state.sequence, pending, &drafts) {
+                Ok(rows) => RankReply::RoundedRows {
+                    rank,
+                    verified: rows.verified,
+                    rows: if tail { rows.rows } else { Vec::new() },
+                    position: state.sequence.position(),
+                    verify_ns: rows.verify_ns,
+                    all_finite: rows.all_finite,
+                },
+                Err(error) => RankReply::Failed {
+                    rank,
+                    message: format!("the sampled round was refused: {error}"),
+                },
+            }
+        }
+        RankCommand::RestoreRow { row } => {
+            let Some(state) = open.as_mut() else {
+                return RankReply::Failed {
+                    rank,
+                    message: "a row restore arrived with no sequence open".to_owned(),
+                };
+            };
+            let started = Instant::now();
+            match state.sequence.restore_row(row) {
+                Ok(()) => RankReply::RowRestored {
+                    rank,
+                    position: state.sequence.position(),
+                    elapsed_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                },
+                Err(error) => RankReply::Failed {
+                    rank,
+                    message: format!("the row restore was refused: {error}"),
+                },
+            }
+        }
+        RankCommand::DraftSeed {
+            hidden_row,
+            position,
+        } => {
+            let Some(state) = open.as_mut() else {
+                return RankReply::Failed {
+                    rank,
+                    message: "a draft seed arrived with no sequence open".to_owned(),
+                };
+            };
+            match state.sequence.seed_draft(hidden_row, position) {
+                Ok(()) => RankReply::DraftSeeded { rank },
+                Err(error) => RankReply::Failed {
+                    rank,
+                    message: format!("the draft seed was refused: {error}"),
+                },
+            }
+        }
+        RankCommand::DraftRows {
+            token,
+            advance,
+            gather,
+        } => {
+            let Some(state) = open.as_mut() else {
+                return RankReply::Failed {
+                    rank,
+                    message: "a draft row step arrived with no sequence open".to_owned(),
+                };
+            };
+            if advance {
+                match state.sequence.draft_advance(token) {
+                    Ok(report) => RankReply::DraftRowed {
+                        rank,
+                        greedy: 0,
+                        rows: Vec::new(),
+                        draft_ns: report.draft_ns,
+                        band_ns: report.band_ns,
+                    },
+                    Err(error) => RankReply::Failed {
+                        rank,
+                        message: format!("the draft advance was refused: {error}"),
+                    },
+                }
+            } else {
+                let step = if gather {
+                    state
+                        .sequence
+                        .draft_step_logits(token)
+                        .map(|(greedy, logits, report)| (greedy, vec![logits], report))
+                } else {
+                    state
+                        .sequence
+                        .draft_step(token)
+                        .map(|(greedy, report)| (greedy, Vec::new(), report))
+                };
+                match step {
+                    Ok((greedy, rows, report)) => RankReply::DraftRowed {
+                        rank,
+                        greedy,
+                        rows: if tail { rows } else { Vec::new() },
+                        draft_ns: report.draft_ns,
+                        band_ns: report.band_ns,
+                    },
+                    Err(error) => RankReply::Failed {
+                        rank,
+                        message: format!("the draft row step was refused: {error}"),
+                    },
+                }
+            }
+        }
         RankCommand::MtpDrafts {
             pending,
             last_row,
@@ -2055,13 +2246,14 @@ fn run_open_sequence(
     // The drafted decode loop, when this request runs one. A request it cannot
     // serve (a sampled one, or a prompt that prefilled in more than one
     // forward) runs the unassisted loop below and says why in the log.
-    let mut drafted = match start_drafted(cluster, inner, mode, &prompt, &opened) {
-        Ok(drafted) => drafted,
-        Err(failure) => {
-            let _ = emit_error(sink, &failure.message);
-            return Err(failure);
-        }
-    };
+    let mut drafted =
+        match start_drafted(cluster, inner, mode, request.seed_given, &prompt, &opened) {
+            Ok(drafted) => drafted,
+            Err(failure) => {
+                let _ = emit_error(sink, &failure.message);
+                return Err(failure);
+            }
+        };
     let mut policy = StopPolicy::new(request, Arc::clone(&inner.config.tokenizer));
     let mut first = true;
     // The ids the loop has still to stream, each with the row it occupies. The
@@ -2113,14 +2305,30 @@ fn run_open_sequence(
                 let room = inner.config.context_tokens.saturating_sub(start);
                 let max_drafts = usize::try_from(room.saturating_sub(1)).unwrap_or(0);
                 let budget = policy.remaining();
-                let round = match run_drafted_round_budget(
-                    &mut loop_state.device,
-                    &mut loop_state.portfolio,
-                    pending,
-                    &mut loop_state.seed,
-                    max_drafts,
-                    budget,
-                ) {
+                let round = match if loop_state.sampled {
+                    // The sampled round's drafts honour the same remaining-token
+                    // budget the greedy loop's `run_drafted_round_budget` caps
+                    // them with: the round that crosses the end of the stream
+                    // verifies only the ids it emits.
+                    run_sampled_round(
+                        &mut loop_state.device,
+                        &mut loop_state.portfolio,
+                        sampler,
+                        loop_state.drawn,
+                        pending,
+                        &mut loop_state.seed,
+                        max_drafts.min(budget.saturating_sub(1)),
+                    )
+                } else {
+                    run_drafted_round_budget(
+                        &mut loop_state.device,
+                        &mut loop_state.portfolio,
+                        pending,
+                        &mut loop_state.seed,
+                        max_drafts,
+                        budget,
+                    )
+                } {
                     Ok(round) => round,
                     Err(error) => {
                         let failure = loop_state.device.take_failure().unwrap_or_else(|| {
@@ -2149,7 +2357,7 @@ fn run_open_sequence(
                     "spec round"
                 );
                 inner.stats.speculation.record(&round);
-                position = loop_state.device.position();
+                position = RoundDevice::position(&loop_state.device);
                 for (offset, id) in round.emitted.iter().enumerate() {
                     let at = start + 1 + u32::try_from(offset).unwrap_or(0);
                     queued.push_back((*id, at));
@@ -2199,6 +2407,14 @@ struct Drafted<'a> {
     portfolio: DrafterPortfolio,
     seed: Option<MtpSeed>,
     device: ClusterRounds<'a>,
+    /// True when this request samples: its round's rule is the target's
+    /// per-row distributions (`engine::sampled`) rather than its argmax.
+    sampled: bool,
+    /// True when a sampled round draws the MTP drafter's proposals from the
+    /// drafter's own distribution and accepts them with `min(1, p/q)`. False
+    /// when the request fixed its seed: that stream must stay the unassisted
+    /// one, which is the comparing rule's (`engine::sampled`'s module doc).
+    drawn: bool,
 }
 
 /// The four ranks as a drafted round's device ([`RoundDevice`]): one command
@@ -2258,25 +2474,111 @@ impl RoundDevice for ClusterRounds<'_> {
     }
 }
 
+impl SampledDevice for ClusterRounds<'_> {
+    fn verify_rows(&mut self, pending: u32, drafts: &[u32]) -> Result<RoundRows, RoundError> {
+        match round_rows_on_ranks(self.cluster, pending, drafts) {
+            Ok((rows, position)) => {
+                self.position = position;
+                Ok(rows)
+            }
+            Err(failure) => {
+                let message = failure.message.clone();
+                self.failure = Some(failure);
+                Err(RoundError::Cluster(message))
+            }
+        }
+    }
+
+    fn restore_row(&mut self, row: u32) -> Result<u64, RoundError> {
+        match restore_row_on_ranks(self.cluster, row) {
+            Ok((position, elapsed_ns)) => {
+                // The restore rewinds the sequence to the verify's start plus
+                // `row + 1`; the mirror moves with the tail's answer, because
+                // the round's next seed is read off it.
+                self.position = position;
+                Ok(elapsed_ns)
+            }
+            Err(failure) => {
+                let message = failure.message.clone();
+                self.failure = Some(failure);
+                Err(RoundError::Cluster(message))
+            }
+        }
+    }
+
+    fn seed_draft(&mut self, seed: MtpSeed) -> Result<(), RoundError> {
+        match draft_seed_on_ranks(self.cluster, seed) {
+            Ok(()) => Ok(()),
+            Err(failure) => {
+                let message = failure.message.clone();
+                self.failure = Some(failure);
+                Err(RoundError::Cluster(message))
+            }
+        }
+    }
+
+    fn draft_advance(&mut self, token: u32) -> Result<(u64, u64), RoundError> {
+        match draft_rows_on_ranks(self.cluster, token, true, false) {
+            Ok(step) => Ok((step.draft_ns, step.band_ns)),
+            Err(failure) => {
+                let message = failure.message.clone();
+                self.failure = Some(failure);
+                Err(RoundError::Cluster(message))
+            }
+        }
+    }
+
+    fn draft_step_rows(&mut self, token: u32, gather: bool) -> Result<DraftStepRows, RoundError> {
+        match draft_rows_on_ranks(self.cluster, token, false, gather) {
+            Ok(step) => Ok(step),
+            Err(failure) => {
+                let message = failure.message.clone();
+                self.failure = Some(failure);
+                Err(RoundError::Cluster(message))
+            }
+        }
+    }
+
+    fn position(&self) -> u32 {
+        self.position
+    }
+}
+
 /// Why a request cannot run drafted rounds, or `None` when it runs them.
 ///
-/// Two refusals, both a property of the request and neither a failure: the
-/// accept rule is a greedy rule (`engine::speculate::Round`), so a sampled
-/// request runs unassisted; and the draft module's KV fill and the round's seed
-/// are the prompt's hidden rows, which only the last forward leaves in
-/// `state.hyper` — so a prompt that prefilled in more than one forward runs
-/// unassisted too.
+/// Three refusals, each a property of the request and none a failure:
+///
+/// * a **sampled** request runs unassisted unless [`SAMPLED_SPEC_VARIABLE`]
+///   switched the sampled round on — the greedy rule
+///   (`engine::speculate::Round`) is a function of the argmax, and a sampled
+///   request's is of a distribution, so it needs `engine::sampled` and the
+///   target's per-row rows;
+/// * a sampled request whose mode is **wide** runs unassisted whatever the
+///   switch says: a sampled round compares the target's distribution `p`
+///   against the drafter's `q` over a narrow support
+///   (`Mode::narrow`, at most [`crate::sampling::SAMPLED_NARROW_MAX`] tokens),
+///   and without a `top_k` inside that bound the support is the whole
+///   vocabulary;
+/// * a prompt that prefilled in more than one forward runs unassisted: the
+///   draft module's KV fill and the round's seed read the prompt's hidden rows,
+///   which only the last forward leaves in `state.hyper`.
 fn speculation_refusal(
     mode: Mode,
     opened: &OpenAnswer,
     prompt_len: usize,
     enabled: bool,
+    sampled_spec: bool,
 ) -> Option<&'static str> {
     if !enabled {
         return Some("speculation is off");
     }
     if !mode.is_greedy() {
-        return Some("a sampled request runs unassisted");
+        if !sampled_spec {
+            return Some("a sampled request runs unassisted");
+        }
+        if !mode.narrow() {
+            return Some("a wide sampled list runs unassisted");
+        }
     }
     if opened.chunks != 1 || opened.prefilled_rows as usize != prompt_len {
         return Some("the prompt prefilled in more than one forward");
@@ -2297,11 +2599,18 @@ fn start_drafted<'a>(
     cluster: &'a RankCluster,
     inner: &'a Inner,
     mode: Mode,
+    seed_given: bool,
     prompt: &Arc<[u32]>,
     opened: &OpenAnswer,
 ) -> Result<Option<Drafted<'a>>, ServeFailure> {
     let settings = inner.config.speculation;
-    if let Some(reason) = speculation_refusal(mode, opened, prompt.len(), settings.enabled) {
+    if let Some(reason) = speculation_refusal(
+        mode,
+        opened,
+        prompt.len(),
+        settings.enabled,
+        inner.sampled_spec,
+    ) {
         if settings.enabled {
             tracing::info!(
                 reason,
@@ -2343,6 +2652,11 @@ fn start_drafted<'a>(
             position: opened.position,
             failure: None,
         },
+        // A sampled request admitted here is narrow and the switch is on
+        // (`speculation_refusal`); a request that fixed its seed keeps the
+        // comparing rule, whose stream is the unassisted one id for id.
+        sampled: !mode.is_greedy(),
+        drawn: !mode.is_greedy() && !seed_given,
     }))
 }
 
@@ -3215,6 +3529,306 @@ fn round_on_ranks(
     Ok((outcome, position))
 }
 
+/// One sampled round's verify on all four ranks: every rank runs the verify
+/// with the target rows gathered, and the tail's rows are the round's (the
+/// peers hold the same bytes after the banded head's gather and send none).
+///
+/// No accept rule runs here: the sampled policy on the engine thread owns it,
+/// and asks for [`restore_row_on_ranks`] when a draft did not stand.
+fn round_rows_on_ranks(
+    cluster: &RankCluster,
+    pending: u32,
+    drafts: &[u32],
+) -> Result<(RoundRows, u32), ServeFailure> {
+    cluster.broadcast(RankCommand::RoundRows {
+        pending,
+        drafts: Arc::from(drafts),
+    });
+    let tail = cluster.tail();
+    let mut answers: Vec<Option<SampledVerifyReply>> =
+        (0..cluster.parties()).map(|_| None).collect();
+    let mut refused: Option<String> = None;
+    for (rank, slot) in answers.iter_mut().enumerate() {
+        match receive_reply(cluster, rank)? {
+            RankReply::RoundedRows {
+                rank: from,
+                verified,
+                rows,
+                position,
+                verify_ns,
+                all_finite,
+            } => {
+                if from as usize != rank {
+                    return Err(ServeFailure::lost(format!(
+                        "rank {rank} answered as rank {from}"
+                    )));
+                }
+                if !all_finite {
+                    refused.get_or_insert(format!("rank {rank}'s round was not finite"));
+                }
+                *slot = Some(SampledVerifyReply {
+                    position,
+                    verified,
+                    rows,
+                    verify_ns,
+                    all_finite,
+                });
+            }
+            RankReply::Failed {
+                rank: from,
+                message,
+            } => {
+                refused.get_or_insert(format!("rank {from}: {message}"));
+            }
+            other => {
+                return Err(ServeFailure::lost(format!(
+                    "rank {rank} answered a sampled round with {other:?}"
+                )));
+            }
+        }
+    }
+    if let Some(message) = refused {
+        return Err(ServeFailure::request(message));
+    }
+    let Some(tail_reply) = answers.get_mut(tail).and_then(Option::take) else {
+        return Err(ServeFailure::lost(
+            "the tail rank answered no sampled round".to_owned(),
+        ));
+    };
+    for (rank, answer) in answers.iter().enumerate() {
+        // The tail's reply is this round's own (it was taken above): the peers
+        // are the other three.
+        if rank == tail {
+            continue;
+        }
+        let Some(peer) = answer else {
+            return Err(ServeFailure::lost(format!(
+                "rank {rank} answered no sampled round"
+            )));
+        };
+        if peer.verified != tail_reply.verified {
+            return Err(ServeFailure::lost(format!(
+                "rank {rank} verified {} ids, the tail {}: the ranks' sequences disagree",
+                peer.verified.len(),
+                tail_reply.verified.len()
+            )));
+        }
+    }
+    assert_eq!(tail_reply.rows.len(), drafts.len() + 1);
+    Ok((
+        RoundRows {
+            pending,
+            verified: tail_reply.verified,
+            rows: tail_reply.rows,
+            verify_ns: tail_reply.verify_ns,
+            all_finite: tail_reply.all_finite,
+        },
+        tail_reply.position,
+    ))
+}
+
+/// One rank's answer to [`RankCommand::RoundRows`], collected before the
+/// agreement check and the tail's rows are taken.
+struct SampledVerifyReply {
+    position: u32,
+    verified: Vec<u32>,
+    rows: Vec<Vec<f32>>,
+    verify_ns: u64,
+    all_finite: bool,
+}
+
+/// One rank's answer to [`RankCommand::DraftRows`].
+struct SampledDraftReply {
+    greedy: u32,
+    rows: Vec<Vec<f32>>,
+    draft_ns: u64,
+    band_ns: u64,
+}
+
+/// The sampled round's rollback on all four ranks; answers the position the
+/// sequence holds after it and the tail's wall.
+fn restore_row_on_ranks(cluster: &RankCluster, row: u32) -> Result<(u32, u64), ServeFailure> {
+    cluster.broadcast(RankCommand::RestoreRow { row });
+    let tail = cluster.tail();
+    let mut answers: Vec<Option<(u32, u64)>> = vec![None; cluster.parties()];
+    let mut refused: Option<String> = None;
+    for (rank, slot) in answers.iter_mut().enumerate() {
+        match receive_reply(cluster, rank)? {
+            RankReply::RowRestored {
+                rank: from,
+                position,
+                elapsed_ns,
+            } => {
+                if from as usize != rank {
+                    return Err(ServeFailure::lost(format!(
+                        "rank {rank} answered as rank {from}"
+                    )));
+                }
+                *slot = Some((position, elapsed_ns));
+            }
+            RankReply::Failed {
+                rank: from,
+                message,
+            } => {
+                refused.get_or_insert(format!("rank {from}: {message}"));
+            }
+            other => {
+                return Err(ServeFailure::lost(format!(
+                    "rank {rank} answered a row restore with {other:?}"
+                )));
+            }
+        }
+    }
+    if let Some(message) = refused {
+        return Err(ServeFailure::request(message));
+    }
+    let Some(Some((tail_position, elapsed_ns))) = answers.get(tail).copied() else {
+        return Err(ServeFailure::lost(
+            "the tail rank answered no row restore".to_owned(),
+        ));
+    };
+    for (rank, answer) in answers.iter().enumerate() {
+        let Some((position, _)) = answer else {
+            return Err(ServeFailure::lost(format!(
+                "rank {rank} answered no row restore"
+            )));
+        };
+        if *position != tail_position {
+            return Err(ServeFailure::lost(format!(
+                "rank {rank} restored to row {position}, the tail to {tail_position}: the \
+                 ranks' sequences disagree"
+            )));
+        }
+    }
+    Ok((tail_position, elapsed_ns))
+}
+
+/// Points the draft module at the round's seed on all four ranks.
+fn draft_seed_on_ranks(cluster: &RankCluster, seed: MtpSeed) -> Result<(), ServeFailure> {
+    cluster.broadcast(RankCommand::DraftSeed {
+        hidden_row: seed.last_row,
+        position: seed.last_position,
+    });
+    let mut refused: Option<String> = None;
+    for rank in 0..cluster.parties() {
+        match receive_reply(cluster, rank)? {
+            RankReply::DraftSeeded { rank: from } => {
+                if from as usize != rank {
+                    return Err(ServeFailure::lost(format!(
+                        "rank {rank} answered as rank {from}"
+                    )));
+                }
+            }
+            RankReply::Failed {
+                rank: from,
+                message,
+            } => {
+                refused.get_or_insert(format!("rank {from}: {message}"));
+            }
+            other => {
+                return Err(ServeFailure::lost(format!(
+                    "rank {rank} answered a draft seed with {other:?}"
+                )));
+            }
+        }
+    }
+    if let Some(message) = refused {
+        return Err(ServeFailure::request(message));
+    }
+    Ok(())
+}
+
+/// One sampled draft step on all four ranks: the module pass (and the banded
+/// head unless `advance`), with the tail's sample row coming back to the
+/// engine. The peers' greedy ids must agree with the tail's.
+fn draft_rows_on_ranks(
+    cluster: &RankCluster,
+    token: u32,
+    advance: bool,
+    gather: bool,
+) -> Result<DraftStepRows, ServeFailure> {
+    cluster.broadcast(RankCommand::DraftRows {
+        token,
+        advance,
+        gather,
+    });
+    let tail = cluster.tail();
+    let mut answers: Vec<Option<SampledDraftReply>> =
+        (0..cluster.parties()).map(|_| None).collect();
+    let mut refused: Option<String> = None;
+    for (rank, slot) in answers.iter_mut().enumerate() {
+        match receive_reply(cluster, rank)? {
+            RankReply::DraftRowed {
+                rank: from,
+                greedy,
+                rows,
+                draft_ns,
+                band_ns,
+            } => {
+                if from as usize != rank {
+                    return Err(ServeFailure::lost(format!(
+                        "rank {rank} answered as rank {from}"
+                    )));
+                }
+                *slot = Some(SampledDraftReply {
+                    greedy,
+                    rows,
+                    draft_ns,
+                    band_ns,
+                });
+            }
+            RankReply::Failed {
+                rank: from,
+                message,
+            } => {
+                refused.get_or_insert(format!("rank {from}: {message}"));
+            }
+            other => {
+                return Err(ServeFailure::lost(format!(
+                    "rank {rank} answered a draft row step with {other:?}"
+                )));
+            }
+        }
+    }
+    if let Some(message) = refused {
+        return Err(ServeFailure::request(message));
+    }
+    let Some(tail_reply) = answers.get_mut(tail).and_then(Option::take) else {
+        return Err(ServeFailure::lost(
+            "the tail rank answered no draft row step".to_owned(),
+        ));
+    };
+    for (rank, answer) in answers.iter().enumerate() {
+        // The tail's reply is this step's own (it was taken above): the peers
+        // are the other three.
+        if rank == tail {
+            continue;
+        }
+        let Some(peer) = answer else {
+            return Err(ServeFailure::lost(format!(
+                "rank {rank} answered no draft row step"
+            )));
+        };
+        if peer.greedy != tail_reply.greedy {
+            return Err(ServeFailure::lost(format!(
+                "rank {rank} reduced draft id {}, the tail {}: the ranks' sequences disagree",
+                peer.greedy, tail_reply.greedy
+            )));
+        }
+    }
+    // The advance samples nothing and a comparing round asks for no row; a
+    // drawn round's step carries exactly one.
+    assert!(!advance || tail_reply.rows.is_empty());
+    assert!(advance || !gather || tail_reply.rows.len() == 1);
+    assert!(gather || tail_reply.rows.is_empty());
+    Ok(DraftStepRows {
+        greedy: tail_reply.greedy,
+        logits: tail_reply.rows.into_iter().next().unwrap_or_default(),
+        draft_ns: tail_reply.draft_ns,
+        band_ns: tail_reply.band_ns,
+    })
+}
+
 /// One MTP draft chain on all four ranks (a four-rank band rendezvous a step),
 /// with no verify. The tail's drafts are the chain's; the peers' must have
 /// proposed the same ids.
@@ -3363,6 +3977,7 @@ mod tests {
             top_k: 0,
             min_p: 0.0,
             seed: 0,
+            seed_given: false,
             stop_token_ids: Vec::new(),
             stop_strings: Vec::new(),
             stream: false,
@@ -3618,38 +4233,84 @@ mod tests {
         }
     }
 
-    /// **The drafted loop's two refusals**: it is a greedy rule over the prompt
-    /// rows the last forward leaves in `state.hyper`, so a sampled request and a
-    /// prompt that prefilled in more than one forward both run the unassisted
-    /// loop — and the configuration's switch is the first answer.
+    /// **The drafted loop's refusals**: a greedy request's rule is the argmax
+    /// and a sampled one's is a distribution, the sampled round's support is a
+    /// narrow list, and the prompt's rows must be the last forward's — the
+    /// configuration's switch is the first answer and the sampled switch the
+    /// second.
     #[test]
     fn a_request_is_speculated_only_when_it_is_greedy_and_prefilled_in_one_forward() {
         let one_forward = open_answer(1, 16);
         assert_eq!(
-            speculation_refusal(Mode::greedy(), &one_forward, 16, true),
+            speculation_refusal(Mode::greedy(), &one_forward, 16, true, false),
             None,
             "a greedy request over a one-forward prompt runs drafted rounds"
         );
         assert_eq!(
-            speculation_refusal(Mode::greedy(), &one_forward, 16, false),
+            speculation_refusal(Mode::greedy(), &one_forward, 16, false, false),
             Some("speculation is off"),
             "the default configuration runs the decode loop it always ran"
         );
         assert_eq!(
-            speculation_refusal(Mode::temperature(0.8), &one_forward, 16, true),
+            speculation_refusal(Mode::temperature(0.8), &one_forward, 16, true, false),
             Some("a sampled request runs unassisted"),
-            "the accept rule is a greedy rule"
+            "without the sampled switch a sampled request runs the unassisted loop"
+        );
+        // With `INFERNO_SAMPLED_SPEC` on: a narrow sampled mode runs drafted
+        // rounds, a wide one does not — its support is the whole vocabulary.
+        let narrow = Mode::top_k(0.8, 20);
+        assert_eq!(
+            speculation_refusal(narrow, &one_forward, 16, true, true),
+            None,
+            "a narrow sampled mode runs drafted rounds with the sampled switch on"
+        );
+        assert_eq!(
+            speculation_refusal(Mode::temperature(0.8), &one_forward, 16, true, true),
+            Some("a wide sampled list runs unassisted"),
+            "a temperature-only mode has the whole vocabulary as its support"
+        );
+        assert_eq!(
+            speculation_refusal(Mode::top_p(0.8, 0.95), &one_forward, 16, true, true),
+            Some("a wide sampled list runs unassisted"),
+            "a nucleus cut is not a proven bound on the kept set"
+        );
+        assert_eq!(
+            speculation_refusal(
+                Mode::top_k(0.8, crate::sampling::SAMPLED_NARROW_MAX + 1),
+                &one_forward,
+                16,
+                true,
+                true
+            ),
+            Some("a wide sampled list runs unassisted"),
+            "a top_k past the bound is wide"
+        );
+        assert_eq!(
+            speculation_refusal(
+                Mode::top_k(0.8, crate::sampling::SAMPLED_NARROW_MAX),
+                &one_forward,
+                16,
+                true,
+                true
+            ),
+            None,
+            "top_k at the bound is still narrow"
         );
         // A prompt that took two forwards: only the last one's rows are in the
         // hidden state the seed and the draft KV fill read.
         assert_eq!(
-            speculation_refusal(Mode::greedy(), &open_answer(2, 16), 16, true),
+            speculation_refusal(Mode::greedy(), &open_answer(2, 16), 16, true, false),
             Some("the prompt prefilled in more than one forward")
+        );
+        assert_eq!(
+            speculation_refusal(narrow, &open_answer(2, 16), 16, true, true),
+            Some("the prompt prefilled in more than one forward"),
+            "a sampled request is refused by the same chunk rule"
         );
         // A single forward of a suffix (the prefix cache's pinned tail): the
         // forward holds the tail's rows, not the prompt's.
         assert_eq!(
-            speculation_refusal(Mode::greedy(), &open_answer(1, 2_048), 50_000, true),
+            speculation_refusal(Mode::greedy(), &open_answer(1, 2_048), 50_000, true, false),
             Some("the prompt prefilled in more than one forward")
         );
     }

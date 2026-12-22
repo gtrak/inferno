@@ -82,6 +82,11 @@ pub enum RoundError {
     /// that is the engine's fact, not this module's.
     #[error("the rank cluster refused the round: {0}")]
     Cluster(String),
+    /// A sampled round's sampler refused a row. The request's mode was
+    /// validated when its sampler was built, so a served request cannot reach
+    /// this; it is a named error rather than a panic.
+    #[error("the sampler refused a row: {0}")]
+    Sampled(#[from] crate::sampling::Refusal),
 }
 
 /// Runs one round: verify `[pending, drafts]`, accept the longest agreeing
@@ -142,6 +147,77 @@ pub fn run_round(
     }
     assert_eq!(outcome.emitted.len(), stood + 1);
     Ok(outcome)
+}
+
+/// What a verify round that hands its target rows back found: every verified
+/// position's greedy id and its whole logits row.
+///
+/// The sampled round's device half. Unlike [`RoundOutcome`] nothing is
+/// accepted and nothing is rolled back here: the accept rule
+/// (`engine::sampled::accept_sampled`) runs on the engine thread, which holds
+/// the request's [`crate::sampling::Sampler`], and asks for
+/// [`Sequence::restore_row`] on the first draft that does not stand.
+#[derive(Debug, Clone, Default)]
+pub struct RoundRows {
+    /// The pending id the round started from.
+    pub pending: u32,
+    /// The target's greedy id for each verified position: `drafts.len() + 1`
+    /// of them, the same on every rank.
+    pub verified: Vec<u32>,
+    /// The logits row of each verified position (empty on a rank that sends
+    /// none: only the tail's is the host's copy).
+    pub rows: Vec<Vec<f32>>,
+    /// Wall time of the verify forward, from the core's own timer.
+    pub verify_ns: u64,
+    /// True when every layer stayed finite through the forward.
+    pub all_finite: bool,
+}
+
+/// Verifies `[pending, drafts..]` in **one** forward and returns the target's
+/// per-row id and logits; no accept rule, no rollback.
+pub fn run_round_rows(
+    sequence: &mut Sequence<'_>,
+    pending: u32,
+    drafts: &[u32],
+) -> Result<RoundRows, RoundError> {
+    assert!(
+        drafts.len() <= MTP_K_MAX,
+        "a round drafts at most {MTP_K_MAX} ids ({} verified rows)",
+        MTP_K_MAX + 1
+    );
+    let mut rows = Vec::with_capacity(drafts.len() + 1);
+    rows.push(pending);
+    rows.extend_from_slice(drafts);
+    let answer = sequence.verify_logits(&rows)?;
+    assert_eq!(answer.ids.len(), rows.len());
+    assert_eq!(answer.rows.len(), rows.len());
+    Ok(RoundRows {
+        pending,
+        verified: answer.ids,
+        rows: answer.rows,
+        verify_ns: answer.report.elapsed_ns,
+        all_finite: answer.report.all_finite == 1,
+    })
+}
+
+/// One draft step whose drafter sample row comes back: the sampled round's
+/// proposal distribution `q` is computed from it.
+///
+/// The greedy id is the same on every rank (the band reduce runs on all four);
+/// the row is the tail's alone.
+pub fn draft_step_rows(
+    sequence: &mut Sequence<'_>,
+    token: u32,
+) -> Result<(DraftDownload, DraftReport), RoundError> {
+    let (id, logits, report) = sequence.draft_step_logits(token)?;
+    Ok((DraftDownload { greedy: id, logits }, report))
+}
+
+/// One draft step's download: the reduced greedy id and the drafter's row.
+#[derive(Debug, Clone, Default)]
+pub struct DraftDownload {
+    pub greedy: u32,
+    pub logits: Vec<f32>,
 }
 
 /// One speculative round driven by the MTP draft module: the draft chain, the

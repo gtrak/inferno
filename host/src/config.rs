@@ -507,6 +507,12 @@ const FOREIGN_VARIABLES: [(&str, &str); 72] = [
         "host/src/engine/drafter.rs: the shortest suffix match that earns a \\
          proposal (`INFERNO_SUFFIX_MIN_MATCH`, default 3, W9-SUFFIX)",
     ),
+    (
+        "sampled_spec",
+        "host/src/engine/local.rs: the sampled drafted loop's switch \\
+         (`INFERNO_SAMPLED_SPEC`, default off; `1`/`on`/`true` admits a narrow \\
+         sampled request to the drafted loop, W20-SAMP)",
+    ),
     ("tp4", "host/tests/real_decode.rs input"),
 ];
 

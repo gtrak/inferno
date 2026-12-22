@@ -208,6 +208,7 @@ fn build_plan(
             top_k: request.top_k.unwrap_or(0),
             min_p: request.min_p.unwrap_or(0.0),
             seed: request.seed.unwrap_or(0),
+            seed_given: request.seed.is_some(),
         },
         stop_strings: request
             .stop
