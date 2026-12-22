@@ -2377,20 +2377,23 @@ fn launchHyperDownPhase(
                 assert(parameters.len == 10);
                 // The k = 2 and k = 4 verify depths take the grouped entries
                 // (`hyper_down_rows_per_warp` output rows a warp, the
-                // activation rows read once for the group): on the rows form
+                // activation rows read once for the group) with the bf16
+                // injection rows one block each behind them: on the rows form
                 // the activation re-read is the phase's growth term and hc8
                 // leaves it untouched while halving the weight read, so the
                 // one-output-row hc8 body is slower than the grouped bf16 one
                 // it replaced (rows 5: 30.70 against 25.31 us a launch).
-                const down_groups = std.math.divCeil(
+                const lowrank_groups = std.math.divCeil(
                     u32,
-                    down_blocks,
+                    shape.lowrank,
                     hyper_down_rows_per_warp,
                 ) catch unreachable;
-                assert(down_groups > 0);
+                assert(lowrank_groups > 0);
+                const grouped_blocks = lowrank_groups + inject_rows;
+                assert(grouped_blocks >= lowrank_groups);
                 if (shape.tokens == 3) {
                     try kernels.hyper_down_hc8_rows3.launch(
-                        .{ down_groups, 1, 1 },
+                        .{ grouped_blocks, 1, 1 },
                         .{ hyper_warp, 1, 1 },
                         hyperDownRowsSharedBytes(),
                         stream,
@@ -2398,7 +2401,7 @@ fn launchHyperDownPhase(
                     );
                 } else if (shape.tokens == 5) {
                     try kernels.hyper_down_hc8_rows5.launch(
-                        .{ down_groups, 1, 1 },
+                        .{ grouped_blocks, 1, 1 },
                         .{ hyper_warp, 1, 1 },
                         hyperDownRowsSharedBytes(),
                         stream,

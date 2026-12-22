@@ -91,7 +91,7 @@ def main():
     # ------------------------------------------------------------ family probe
     print("== k=4 verify family probe (one recorded 5-row verify forward) ==")
     probes = {}
-    for tag in ("ctl", "down"):
+    for tag in ("ctl", "down", "downfix"):
         p = os.path.join(out, "logs", "probe-k4-%s.log" % tag)
         if not os.path.exists(p):
             print("  probe-%s: missing" % tag)
@@ -110,13 +110,14 @@ def main():
                     r["name"], r["family"], r["n"], r["brk"], r["net"],
                     r["mb"], r["gbs"],
                 ))
-    if "ctl" in probes and "down" in probes:
-        print("  --- family deltas (down - ctl), sorted by |net delta| ---")
-        names = sorted(set(probes["ctl"]) | set(probes["down"]))
+    for arm in ("down", "downfix"):
+      if "ctl" in probes and arm in probes:
+        print("  --- family deltas (%s - ctl), sorted by |net delta| ---" % arm)
+        names = sorted(set(probes["ctl"]) | set(probes[arm]))
         deltas = []
         for name in names:
             a = probes["ctl"].get(name)
-            b = probes["down"].get(name)
+            b = probes[arm].get(name)
             na = float(a["net"]) if a else 0.0
             nb = float(b["net"]) if b else 0.0
             la = int(a["n"]) if a else 0
@@ -135,10 +136,16 @@ def main():
     print("== served windows (5 arms x 3 prompts, 6 samples + 1 warm-up) ==")
     arms = ("off", "fixed k=2", "adaptive", "auto")
     tables = {}
-    for tag in ("ctl", "tdown", "dd"):
-        p = os.path.join(out, "served-%s" % tag, "harness.log")
+    for tag, prefix in (
+        ("ctl", "fix-ctl"),
+        ("tdown", "fix-tdown"),
+        ("dd", "fix-dd"),
+    ):
+        p = os.path.join(out, prefix, "harness.log")
         if not os.path.exists(p):
-            print("  served-%s: missing" % tag)
+            p = os.path.join(out, "served-%s" % tag, "harness.log")
+        if not os.path.exists(p):
+            print("  %s: missing" % tag)
             continue
         decodes, counters = parse_served(p)
         t = {}
@@ -194,10 +201,11 @@ def main():
 
     # ------------------------------------------------------------- k=4 walls
     print("== paired mtp_verify k=4 verify walls (medians of the 4 ranks) ==")
-    for prefix, label in (("", "pre-fix"),):
+    for prefix, label in (("", "pre-fix"), ("fix", "post-fix")):
         for pair in (1, 2, 3):
-            ctl = os.path.join(out, "logs", "k4wall-p%d-ctl.log" % pair)
-            down = os.path.join(out, "logs", "k4wall-p%d-down.log" % pair)
+            stem = "k4wall" if prefix == "" else "k4fix"
+            ctl = os.path.join(out, "logs", "%s-p%d-ctl.log" % (stem, pair))
+            down = os.path.join(out, "logs", "%s-p%d-down.log" % (stem, pair))
             if not (os.path.exists(ctl) and os.path.exists(down)):
                 continue
             a, b = parse_walls(ctl), parse_walls(down)

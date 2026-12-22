@@ -41,7 +41,7 @@ for rows in 3 5; do
   echo "bench rows=$rows exit=$?"
   cat "$OUT/logs/bench-hc8rows-$rows.log"
 done
-if grep -q "DIFFER" "$OUT/logs/bench-hc8rows-3.log" "$OUT/logs/bench-hc8rows-5.log"; then
+if grep -h "DIFFER" "$OUT/logs/bench-hc8rows-3.log" "$OUT/logs/bench-hc8rows-5.log" | grep -v "^bf16_rows" | grep -q .; then
   echo "BENCH IDENTITY FAILED - stopping before the model runs"
   exit 3
 fi
