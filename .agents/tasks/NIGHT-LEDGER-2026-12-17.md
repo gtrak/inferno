@@ -2688,3 +2688,16 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   `zig build test-cpu` + formatting passed. Old base routeoff control reproduced 22.588 (pre-fold);
   current fold-tree control ~20.93.
 - Like-for-like now: conv off/raw **47.77 t/s** (was 25.77 at LIKEFORLIKE) vs basalt raw ~60.3.
+
+## 23:10 (12-22) — trunk gate debt: real_checkpoint step was failing before running (`e80b415`)
+
+- `tools/gate.sh` on trunk failed at the last step: `real_checkpoint_gate.py` coverage —
+  4 host tests discovered but unlisted (mtp_draft, mtp_measure, prefix_cache_identity,
+  suffix_measure) → added to NAMED_SKIP with reasons. With that fixed, `load_conformance`
+  was red too: its union-leftover check missed the MTP module (3,101 tensors, 2,698,026,496 B,
+  a role of its own since MTP-2 `ecce1a2`, not in `deferred_bytes`) → added as its own term.
+- Verified under lock: `load_conformance` 4/4 ok (38.5 s), `real_head_bands` 1/1 ok (432.9 s),
+  `vision_encode` 3/3 ok (2.1 s). **`real_layers` remains the documented pre-existing red**
+  (`real_layers.rs:1373`, routed rel_rms 1.011e-2 > 2.0e-3; same failure at `574ef64^`, I-043
+  shape, identical with `INFERNO_ROUTE_SPECULATIVE=0`). All other gate steps (zig fmt/build/abi/
+  test w/ guard bands, cargo fmt/build/clippy/test) were green on the 22:36 run.
