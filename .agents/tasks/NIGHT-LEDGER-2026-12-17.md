@@ -2676,3 +2676,15 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
 
 - **W21-ATTNDECCTX** (`2c4263b`, merged): `attn_prefill_row_fold` bit-identical (conv 25.77 -> 27.9 t/s, struct off/raw 25.7 -> 31.1, struct auto 25.6 -> 36.9). **Window 3 named the served-path-only term**: the A2 route-speculative miss path runs a **second full walk** at long context — paired audits at SKIP=3800: default 2,160 launches / 48.3925 ms device (24 attn row launches) vs `INFERNO_ROUTE_SPECULATIVE=0` 1,086 launches / 24.4621 ms (12 launches); fixture wall **38.811 -> 22.622 ms/token (25.77 -> 44.21 t/s, -16.189 ms/token)**, ids identical, uninstrumented routeoff 22.662. Snapshot capture only 71-442 us/rank (not the term). Fix belongs at the A2 arming/miss-fallback seam (`routeSpecArmed`/`routeTermsHold`/`retryRouteSpec`, `core/src/model/exec.zig`) — NOT landed.
 - **W21-PREFILLREG** (`f6a007d` merge): `INFERNO_Q8_SCALES_F16=0` is 0.7 % SLOWER on ctl65 chunk 4 (3,581.2 vs 3,555.7 ms) — B-RN is NOT the 12-17 prefill gap; ~1 s/chunk sits outside device families. Candidates: host per-chunk cost added since 12-17, or the box's CPU governor being `powersave` at 1.73 GHz (same condition that voided W13/D1ROWS walls). Separating instrument (`INFERNO_LAYER_COST=1 INFERNO_LAYER_GAPS=1` at chunk 4, f16/f32) written but not run.
+
+## 22:45 (12-22) — W21-A2LONG merged (`6851bb6`): adaptive A2 arming — fixture conv off/raw 38.81 -> **20.93 ms/token (47.8 t/s)**
+
+- Mechanism: a speculative miss disarms A2; five consecutive all-hit eager steps re-arm it (eager
+  misses shared across layer-split ranks through the head barrier). `exec.zig` only (+99 lines).
+- Plateau audit is now one walk (1,080 launches / 12 attn row launches), matching A2-off.
+  Clean default vs A2-off pairs: **20.981 vs 20.925** and **20.934 vs 20.932 ms/token**, identical ids.
+- Short-context paired decode gain preserved: median **-0.4463 ms/token** (W19 -0.435).
+- Identity: digest `dc85c99fe0092e4d` both runs, zero differing logits, 64-step ids identical;
+  `zig build test-cpu` + formatting passed. Old base routeoff control reproduced 22.588 (pre-fold);
+  current fold-tree control ~20.93.
+- Like-for-like now: conv off/raw **47.77 t/s** (was 25.77 at LIKEFORLIKE) vs basalt raw ~60.3.
