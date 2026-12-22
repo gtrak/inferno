@@ -35,6 +35,8 @@ run_fam() {
     INFERNO_MTP_WARM=32 INFERNO_MTP_BURST=64 "$bin" --nocapture > "$LOGS/fam_${label}_k${k}.log" 2>&1
   echo "fam_${label}_k${k} exit=$?"
 }
+run_fam ctl $OUT/ctl/mtp_measure 2 18
+run_fam arm $OUT/arm/mtp_measure 2 18
 run_fam ctl $OUT/ctl/mtp_measure 0 40
 run_fam arm $OUT/arm/mtp_measure 0 40
 run_fam ctl $OUT/ctl/mtp_measure 1 22

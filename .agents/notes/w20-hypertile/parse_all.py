@@ -42,10 +42,11 @@ def family_tables():
                     all_files.append(os.path.join(d, f))
     for path in all_files:
         base = os.path.basename(path)
-        m = re.match(r"(fam|famdown)_(ctl|arm)_k(\d)\.log", base)
+        m = re.match(r"(fam|famdown)_(ctl|arm2?)_k(\d)\.log", base)
         if not m:
             continue
-        label = m.group(2) + ("_hc8down" if m.group(1) == "famdown" else "")
+        who = "arm" if m.group(2).startswith("arm") else "ctl"
+        label = who + ("_hc8down" if m.group(1) == "famdown" else "")
         k = int(m.group(3))
         text = read(path)
         fam = {}
@@ -90,19 +91,22 @@ def walls():
     for d in DIRS:
         if os.path.isdir(d):
             for f in sorted(os.listdir(d)):
-                if f.startswith("wall_") and f.endswith(".log"):
+                if (f.startswith("wall_") or f.startswith("wallhc8_")) and f.endswith(".log"):
                     logs.append(os.path.join(d, f))
     parsed = {}
+    hc8 = {}
     for path in logs:
         base = os.path.basename(path)
-        m = re.match(r"wall_(ctl|arm)_(f\d)_k(\d)\.log", base)
+        m = re.match(r"(wall|wallhc8)_(ctl|arm2?)_(f\d)_k(\d)\.log", base)
         if not m:
             continue
         ranks = {}
         for mm in VERIFY.finditer(read(path)):
             ranks[int(mm.group(1))] = float(mm.group(4))
         if ranks:
-            parsed[(m.group(3), m.group(2), m.group(1))] = ranks
+            who = "arm" if m.group(2).startswith("arm") else "ctl"
+            dest = hc8 if m.group(1) == "wallhc8" else parsed
+            dest[(m.group(4), m.group(3), who)] = ranks
     for k in ("1", "2", "4"):
         pairs = sorted(set(p for (kk, p, _) in parsed if kk == k))
         deltas = []
@@ -119,6 +123,19 @@ def walls():
         if deltas:
             print(f"  k={k} pairs {['%+.3f' % d for d in deltas]} mean {statistics.mean(deltas):+.3f} "
                   f"median {statistics.median(deltas):+.3f}")
+    if hc8:
+        print("\n== mtp_verify walls, INFERNO_HYPER_HC8=down ==")
+        for k in ("1", "2", "4"):
+            pairs = sorted(set(p for (kk, p, _) in hc8 if kk == k))
+            for p in pairs:
+                c = hc8.get((k, p, "ctl"))
+                a = hc8.get((k, p, "arm"))
+                if not c or not a:
+                    continue
+                cm = statistics.median(c.values())
+                am = statistics.median(a.values())
+                pr = " ".join(f"r{r}:{a[r]-c[r]:+.3f}" for r in sorted(c) if r in a)
+                print(f"hc8down k={k} {p}: ctl {cm:.3f} -> arm {am:.3f}  delta {am-cm:+.3f}  [{pr}]")
 
 
 def decode():

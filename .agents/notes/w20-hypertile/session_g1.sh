@@ -14,7 +14,7 @@ free -m | head -2
 nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader
 
 stamp "kernel bit-identity shard (arm, device 1)"
-CUDA_VISIBLE_DEVICES=1 timeout 900 $OUT/tests/test_elementwise_shard_arm --nocapture > "$LOGS/shard_arm.log" 2>&1
+CUDA_VISIBLE_DEVICES=1 timeout 900 $OUT/tests/test_elementwise_shard_arm > "$LOGS/shard_arm.log" 2>&1
 echo "shard arm exit=$?"
 tail -30 "$LOGS/shard_arm.log" | grep -E "hyper mix|hc8 rows|test result|FAIL|passed|failed" | tail -20
 
@@ -48,3 +48,8 @@ echo "fam_ctl_k2 exit=$?"
 stamp "session g1 close"
 free -m | head -2
 nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader
+
+stamp "bench_up re-run (fixed fmaf epilogue, 16 cold matrices, 30 reps)"
+CUDA_VISIBLE_DEVICES=0 timeout 120 /tmp/w20-hypertile/bench_up 30 > "$LOGS/bench_up_run.log" 2>&1
+echo "bench_up exit=$?"
+cat "$LOGS/bench_up_run.log" | tail -22

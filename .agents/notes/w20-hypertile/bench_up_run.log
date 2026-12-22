@@ -1,0 +1,20 @@
+device NVIDIA GeForce RTX 5060 Ti, 36 SMs, L2 33554432 B, shared/SM 102400 B, shared/block 49152 B, regs/SM 65536; up 6553600 B
+arm                us       GB/s identity
+ship_disp       22.70      288.7    equal
+ship_r3         17.34      378.0    equal
+par3_8          18.81      348.5    equal
+par3_9          18.53      353.6    equal
+par3_10         18.43      355.6    equal
+vec3_8          17.20      381.0    equal
+vec3_9          17.20      381.0    equal
+u3_3            19.49      336.3    equal
+u3_4            19.49      336.3    equal
+u3_5            16.96      386.3    equal
+rows 2: arm                us       GB/s identity
+rows 2: ship            19.80      331.0    equal
+rows 2: par2_9          16.62      394.3    equal
+rows 2: vec2_9          16.55      395.9    equal
+rows 5: arm                us       GB/s identity
+rows 5: ship            31.03      211.2    equal
+rows 5: par5_9          20.55      319.0    equal
+rows 5: vec5_9          18.94      345.9    equal
