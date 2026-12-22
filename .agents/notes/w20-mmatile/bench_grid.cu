@@ -61,7 +61,11 @@ __device__ __forceinline__ void shared_r2_grid(
     const float *__restrict__ x, float *__restrict__ y, int n, int k, int m,
     int y_row_stride, int y_first) {
     constexpr int kSpan = kWarps * gemv_rows_per_warp;
-    const RowSlot slot = row_slot_at(static_cast<int>(blockIdx.y), kSpan);
+    // `row_slot_at`'s second argument is the **block stride**, and a block covers
+    // two layers of `kSpan` rows (`row0` and `row0 + kSpan`), so the stride is
+    // twice the layer - the shipped kernel passes `gemv_rows_per_block * 2` for
+    // the same reason.
+    const RowSlot slot = row_slot_at(static_cast<int>(blockIdx.y), 2 * kSpan);
     if (slot.row >= n || m <= 0 || m > gemv_shared_tokens_max) return;
     const int units = k / 16;
     const int row0 = slot.row;

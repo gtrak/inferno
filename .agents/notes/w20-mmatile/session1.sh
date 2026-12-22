@@ -28,7 +28,7 @@ echo "bench_grid exit=$?"
 cat "$LOGS/bench_grid.log"
 
 stamp "gemm-gemv shard (kernels.gemv. incl. the small-tile word-identity test)"
-timeout 2400 /usr/lib/zig0.14/bin/zig build test-gemm-gemv > "$LOGS/gemv_shard.log" 2>&1
+(cd "$ROOT/core" && timeout 2400 /usr/lib/zig0.14/bin/zig build test-gemm-gemv) > "$LOGS/gemv_shard.log" 2>&1
 echo "shard exit=$?"
 grep -E '^All|passed|failed|error:|small int8' "$LOGS/gemv_shard.log" | tail -30
 stamp "session1 close"
