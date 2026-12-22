@@ -68,14 +68,20 @@ const name_hyper_up_bf16 = "ew_hyper_up_bf16";
 const name_hyper_up_bf16_streams4 = "ew_hyper_up_bf16_streams4";
 const name_hyper_norm_bf16_rows = "ew_hyper_norm_bf16_rows";
 const name_hyper_down_bf16_rows = "ew_hyper_down_bf16_rows";
+const name_hyper_down_bf16_rows2 = "ew_hyper_down_bf16_rows2";
 const name_hyper_down_bf16_rows3 = "ew_hyper_down_bf16_rows3";
 const name_hyper_down_bf16_rows5 = "ew_hyper_down_bf16_rows5";
 const name_hyper_up_bf16_rows = "ew_hyper_up_bf16_rows";
 const name_hyper_up_bf16_rows_streams4 = "ew_hyper_up_bf16_rows_streams4";
+const name_hyper_up_bf16_rows2_streams4 = "ew_hyper_up_bf16_rows2_streams4";
 const name_hyper_up_bf16_rows3_streams4 = "ew_hyper_up_bf16_rows3_streams4";
+const name_hyper_up_bf16_rows5_streams4 = "ew_hyper_up_bf16_rows5_streams4";
 const name_hyper_down_hc8 = "ew_hyper_down_hc8";
 const name_hyper_up_hc8 = "ew_hyper_up_hc8";
 const name_hyper_down_hc8_rows = "ew_hyper_down_hc8_rows";
+const name_hyper_down_hc8_rows2 = "ew_hyper_down_hc8_rows2";
+const name_hyper_down_hc8_rows3 = "ew_hyper_down_hc8_rows3";
+const name_hyper_down_hc8_rows5 = "ew_hyper_down_hc8_rows5";
 const name_hyper_up_hc8_rows = "ew_hyper_up_hc8_rows";
 const name_hyper_hc8_dequant_bf16 = "ew_hyper_hc8_dequant_bf16";
 const name_silu_mul = "ew_silu_mul";
@@ -447,24 +453,36 @@ pub const Kernels = struct {
     hyper_down_bf16_rows: kernel.Function,
     /// The grouped `down` rows entries, one per depth
     /// (`hyper_down_rows_per_warp` output rows a warp, the activation rows
-    /// read once for the group): the k = 2 verify's three rows and the k = 4
-    /// verify's five.
+    /// read once for the group, full `j` unroll and a `3 * kRows`-lane
+    /// epilogue): the k = 1 verify's two rows, the k = 2 verify's three and
+    /// the k = 4 verify's five.
+    hyper_down_bf16_rows2: kernel.Function,
     hyper_down_bf16_rows3: kernel.Function,
     hyper_down_bf16_rows5: kernel.Function,
     hyper_up_bf16_rows: kernel.Function,
     /// The same `up` rows launch bound to the four-stream shape, which is the
     /// checkpoint's `hc_count` (`hyper_up_streams`).
     hyper_up_bf16_rows_streams4: kernel.Function,
-    /// The exact three-row four-stream `up` rows entry: the `k = 2` verify's
-    /// depth, one single-tile body with nine blocks a SM (`__launch_bounds__
-    /// (128, 9)`), 56 registers, 0 spills.
+    /// The exact-depth four-stream `up` rows entries (`rows 2, 3, 5`): the
+    /// block's four columns' weights staged in shared through 16-byte loads
+    /// and a `4 * kRows`-lane epilogue, one single-tile body each
+    /// (`__launch_bounds__(128, 9)`, 56 registers, 0 spills).
+    hyper_up_bf16_rows2_streams4: kernel.Function,
     hyper_up_bf16_rows3_streams4: kernel.Function,
+    hyper_up_bf16_rows5_streams4: kernel.Function,
     /// The `hc8` (int8 codes + fp16 block scale) forms of the decode split's
     /// two weight-carrying phases, one-token and row-batched, plus the widen
-    /// the prefill forms read a converted mix matrix through.
+    /// the prefill forms read a converted mix matrix through. The three
+    /// `rows{2,3,5}` entries are the production-shape (2560 / 4 / 320)
+    /// pipelined kernels: 36 blocks of 3 warps, cp.async activation tiles,
+    /// raw code tiles two tiles ahead, four injection rows carried as slot 2
+    /// of four warps.
     hyper_down_hc8: kernel.Function,
     hyper_up_hc8: kernel.Function,
     hyper_down_hc8_rows: kernel.Function,
+    hyper_down_hc8_rows2: kernel.Function,
+    hyper_down_hc8_rows3: kernel.Function,
+    hyper_down_hc8_rows5: kernel.Function,
     hyper_up_hc8_rows: kernel.Function,
     hyper_hc8_dequant_bf16: kernel.Function,
     silu_mul: kernel.Function,
@@ -510,14 +528,20 @@ pub const Kernels = struct {
             .hyper_up_bf16_streams4 = entry.hyper_up_bf16_streams4,
             .hyper_norm_bf16_rows = entry.hyper_norm_bf16_rows,
             .hyper_down_bf16_rows = entry.hyper_down_bf16_rows,
+            .hyper_down_bf16_rows2 = entry.hyper_down_bf16_rows2,
             .hyper_down_bf16_rows3 = entry.hyper_down_bf16_rows3,
             .hyper_down_bf16_rows5 = entry.hyper_down_bf16_rows5,
             .hyper_up_bf16_rows = entry.hyper_up_bf16_rows,
             .hyper_up_bf16_rows_streams4 = entry.hyper_up_bf16_rows_streams4,
+            .hyper_up_bf16_rows2_streams4 = entry.hyper_up_bf16_rows2_streams4,
             .hyper_up_bf16_rows3_streams4 = entry.hyper_up_bf16_rows3_streams4,
+            .hyper_up_bf16_rows5_streams4 = entry.hyper_up_bf16_rows5_streams4,
             .hyper_down_hc8 = entry.hyper_down_hc8,
             .hyper_up_hc8 = entry.hyper_up_hc8,
             .hyper_down_hc8_rows = entry.hyper_down_hc8_rows,
+            .hyper_down_hc8_rows2 = entry.hyper_down_hc8_rows2,
+            .hyper_down_hc8_rows3 = entry.hyper_down_hc8_rows3,
+            .hyper_down_hc8_rows5 = entry.hyper_down_hc8_rows5,
             .hyper_up_hc8_rows = entry.hyper_up_hc8_rows,
             .hyper_hc8_dequant_bf16 = entry.hyper_hc8_dequant_bf16,
             .silu_mul = entry.silu_mul,
@@ -550,6 +574,12 @@ pub const Kernels = struct {
         );
         try kernels.hyper_mma_single_fused_pf_bf16.setDynamicSharedBytes(
             maxHyperMmaSingleLayoutSharedBytes(),
+        );
+        // The staged hc8 `down` rows entry at five rows needs 50,752 B of
+        // dynamic shared (activation double buffer, raw code tiles, scales);
+        // the 2- and 3-row entries stay under the 48 KiB default.
+        try kernels.hyper_down_hc8_rows5.setDynamicSharedBytes(
+            hyperDownHc8RowsSharedBytes(5),
         );
         assert(kernels.module.handle != null);
         return kernels;
@@ -589,14 +619,20 @@ const EntryPoints = struct {
     hyper_up_bf16_streams4: kernel.Function,
     hyper_norm_bf16_rows: kernel.Function,
     hyper_down_bf16_rows: kernel.Function,
+    hyper_down_bf16_rows2: kernel.Function,
     hyper_down_bf16_rows3: kernel.Function,
     hyper_down_bf16_rows5: kernel.Function,
     hyper_up_bf16_rows: kernel.Function,
     hyper_up_bf16_rows_streams4: kernel.Function,
+    hyper_up_bf16_rows2_streams4: kernel.Function,
     hyper_up_bf16_rows3_streams4: kernel.Function,
+    hyper_up_bf16_rows5_streams4: kernel.Function,
     hyper_down_hc8: kernel.Function,
     hyper_up_hc8: kernel.Function,
     hyper_down_hc8_rows: kernel.Function,
+    hyper_down_hc8_rows2: kernel.Function,
+    hyper_down_hc8_rows3: kernel.Function,
+    hyper_down_hc8_rows5: kernel.Function,
     hyper_up_hc8_rows: kernel.Function,
     hyper_hc8_dequant_bf16: kernel.Function,
     silu_mul: kernel.Function,
@@ -646,6 +682,9 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         ),
         .hyper_norm_bf16_rows = try module.function(name_hyper_norm_bf16_rows),
         .hyper_down_bf16_rows = try module.function(name_hyper_down_bf16_rows),
+        .hyper_down_bf16_rows2 = try module.function(
+            name_hyper_down_bf16_rows2,
+        ),
         .hyper_down_bf16_rows3 = try module.function(
             name_hyper_down_bf16_rows3,
         ),
@@ -656,12 +695,27 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         .hyper_up_bf16_rows_streams4 = try module.function(
             name_hyper_up_bf16_rows_streams4,
         ),
+        .hyper_up_bf16_rows2_streams4 = try module.function(
+            name_hyper_up_bf16_rows2_streams4,
+        ),
         .hyper_up_bf16_rows3_streams4 = try module.function(
             name_hyper_up_bf16_rows3_streams4,
+        ),
+        .hyper_up_bf16_rows5_streams4 = try module.function(
+            name_hyper_up_bf16_rows5_streams4,
         ),
         .hyper_down_hc8 = try module.function(name_hyper_down_hc8),
         .hyper_up_hc8 = try module.function(name_hyper_up_hc8),
         .hyper_down_hc8_rows = try module.function(name_hyper_down_hc8_rows),
+        .hyper_down_hc8_rows2 = try module.function(
+            name_hyper_down_hc8_rows2,
+        ),
+        .hyper_down_hc8_rows3 = try module.function(
+            name_hyper_down_hc8_rows3,
+        ),
+        .hyper_down_hc8_rows5 = try module.function(
+            name_hyper_down_hc8_rows5,
+        ),
         .hyper_up_hc8_rows = try module.function(name_hyper_up_hc8_rows),
         .hyper_hc8_dequant_bf16 = try module.function(
             name_hyper_hc8_dequant_bf16,
@@ -745,6 +799,51 @@ const hyper_up_warps: u32 = 4;
 /// registers, eight blocks a SM, which is what the row-batched launch needs to
 /// keep enough weight reads in flight.
 const hyper_up_streams: u32 = 4;
+
+/// Low-rank width and warps per block the vectorised four-stream `up` rows
+/// entries (`ew_hyper_up_bf16_rows{2,3,5}_streams4`) are built for, mirrored
+/// from `ew_hyper_up_vec_lowrank` in `elementwise.cu`: the block stages its
+/// four columns' weights in `hyper_up_streams * 4 * 320` bf16 (10,240 B) and
+/// runs nine blocks a SM.
+const hyper_up_vec_lowrank: u32 = 320;
+
+/// Shape and launch the production-only staged hc8 `down` rows entries
+/// (`ew_hyper_down_hc8_rows{2,3,5}`) are built for, mirrored from
+/// `ew_hyper_hc8_rows_*` in `elementwise.cu`.
+const hyper_hc8_rows_hidden: u32 = 2560;
+const hyper_hc8_rows_streams: u32 = 4;
+const hyper_hc8_rows_lowrank: u32 = 320;
+const hyper_hc8_rows_warps: u32 = 3;
+const hyper_hc8_rows_threads: u32 = hyper_hc8_rows_warps * 32;
+const hyper_hc8_rows_blocks: u32 = 36;
+const hyper_hc8_rows_tile: u32 = 1024;
+
+/// Bytes of dynamic shared memory one staged hc8 `down` rows block needs at
+/// `tokens` rows: the cp.async activation double buffer (`2 * tokens * 1024`
+/// f32), the three warps' raw code tiles (`3 * 3 * 1024` int8) and their
+/// per-tile scales (`3 * 3 * 32` fp16). 26,176 / 34,368 / 50,752 B at
+/// tokens 2 / 3 / 5; the five-row entry is opted in at load.
+fn hyperDownHc8RowsSharedBytes(tokens: u32) u32 {
+    assert(tokens >= 2);
+    assert(tokens <= 5);
+    const act_bytes = 2 * tokens * hyper_hc8_rows_tile * @sizeOf(f32);
+    const code_bytes = hyper_hc8_rows_warps * 3 * hyper_hc8_rows_tile;
+    const scale_bytes = hyper_hc8_rows_warps * 3 * 32 * @sizeOf(u16);
+    const bytes = act_bytes + code_bytes + scale_bytes;
+    assert(bytes <= dynamic_shared_bytes_max);
+    return bytes;
+}
+
+/// Whether the production-shape staged hc8 `down` rows entries own `shape`: a
+/// verify depth (2, 3 or 5) at the checkpoint's geometry. Any other shape
+/// keeps `ew_hyper_down_hc8_rows`.
+fn hyperHc8RowsStaged(shape: HyperShape) bool {
+    shape.check();
+    if (shape.hidden != hyper_hc8_rows_hidden) return false;
+    if (shape.streams != hyper_hc8_rows_streams) return false;
+    if (shape.lowrank != hyper_hc8_rows_lowrank) return false;
+    return shape.tokens == 2 or shape.tokens == 3 or shape.tokens == 5;
+}
 
 /// Bytes of dynamic shared memory one norm block needs.
 fn normSharedBytes() u32 {
@@ -2355,13 +2454,43 @@ fn launchHyperDownPhase(
                     @ptrCast(&tokens),
                 };
                 assert(parameters.len == 10);
-                try kernels.hyper_down_hc8_rows.launch(
-                    .{ down_blocks, 1, 1 },
-                    .{ hyper_warp, 1, 1 },
-                    hyperDownSharedBytes(),
-                    stream,
-                    parameters[0..],
-                );
+                if (hyperHc8RowsStaged(shape)) {
+                    const shared = hyperDownHc8RowsSharedBytes(shape.tokens);
+                    if (shape.tokens == 2) {
+                        try kernels.hyper_down_hc8_rows2.launch(
+                            .{ hyper_hc8_rows_blocks, 1, 1 },
+                            .{ hyper_hc8_rows_threads, 1, 1 },
+                            shared,
+                            stream,
+                            parameters[0..],
+                        );
+                    } else if (shape.tokens == 3) {
+                        try kernels.hyper_down_hc8_rows3.launch(
+                            .{ hyper_hc8_rows_blocks, 1, 1 },
+                            .{ hyper_hc8_rows_threads, 1, 1 },
+                            shared,
+                            stream,
+                            parameters[0..],
+                        );
+                    } else {
+                        assert(shape.tokens == 5);
+                        try kernels.hyper_down_hc8_rows5.launch(
+                            .{ hyper_hc8_rows_blocks, 1, 1 },
+                            .{ hyper_hc8_rows_threads, 1, 1 },
+                            shared,
+                            stream,
+                            parameters[0..],
+                        );
+                    }
+                } else {
+                    try kernels.hyper_down_hc8_rows.launch(
+                        .{ down_blocks, 1, 1 },
+                        .{ hyper_warp, 1, 1 },
+                        hyperDownSharedBytes(),
+                        stream,
+                        parameters[0..],
+                    );
+                }
             }
         },
         .bf16 => {
@@ -2408,7 +2537,15 @@ fn launchHyperDownPhase(
                     hyper_down_rows_per_warp,
                 ) catch unreachable;
                 assert(down_groups > 0);
-                if (shape.tokens == 3) {
+                if (shape.tokens == 2) {
+                    try kernels.hyper_down_bf16_rows2.launch(
+                        .{ down_groups, 1, 1 },
+                        .{ hyper_warp, 1, 1 },
+                        hyperDownRowsSharedBytes(),
+                        stream,
+                        parameters[0..],
+                    );
+                } else if (shape.tokens == 3) {
                     try kernels.hyper_down_bf16_rows3.launch(
                         .{ down_groups, 1, 1 },
                         .{ hyper_warp, 1, 1 },
@@ -2574,8 +2711,27 @@ fn launchHyperUpPhase(
                 // one function and pays the eight-stream instantiation's
                 // register count for it (128 against 64, four blocks a SM
                 // against eight).
-                if (shape.streams == hyper_up_streams and shape.tokens == 3) {
+                const up_vec_ok = shape.streams == hyper_up_streams and
+                    shape.lowrank == hyper_up_vec_lowrank and
+                    shape.hidden % hyper_up_warps == 0;
+                if (up_vec_ok and shape.tokens == 2) {
+                    try kernels.hyper_up_bf16_rows2_streams4.launch(
+                        .{ up_blocks, 1, 1 },
+                        .{ hyper_up_warps * hyper_warp, 1, 1 },
+                        0,
+                        stream,
+                        parameters[0..],
+                    );
+                } else if (up_vec_ok and shape.tokens == 3) {
                     try kernels.hyper_up_bf16_rows3_streams4.launch(
+                        .{ up_blocks, 1, 1 },
+                        .{ hyper_up_warps * hyper_warp, 1, 1 },
+                        0,
+                        stream,
+                        parameters[0..],
+                    );
+                } else if (up_vec_ok and shape.tokens == 5) {
+                    try kernels.hyper_up_bf16_rows5_streams4.launch(
                         .{ up_blocks, 1, 1 },
                         .{ hyper_up_warps * hyper_warp, 1, 1 },
                         0,
@@ -6700,6 +6856,234 @@ test "the row-batched hyper mix is bit-identical to the one-token split, row for
         // Both arenas are bump allocators and every row count allocates its
         // own tensors, so each case rewinds before the next one.
         try harness.reset();
+    }
+}
+
+test "the hc8 row-batched hyper mix is bit-identical to the one-token split at the verify depths" {
+    var harness = try Harness.init();
+    defer harness.deinit();
+    const allocator = std.testing.allocator;
+
+    // The staged hc8 `down` rows entries (`ew_hyper_down_hc8_rows{2,3,5}`)
+    // and the vectorised four-stream `up` rows entries at the production
+    // shape, with the four bf16 injection rows (a layer read) and without
+    // them (the final mixer): every f32 and bf16 output word must equal the
+    // one-token split's.
+    for ([_]u32{ 2, 3, 5 }) |rows| {
+        for ([_]bool{ true, false }) |inject| {
+            if (!inject and rows != 3) continue;
+            const shape = HyperShape{
+                .tokens = rows,
+                .hidden = 2560,
+                .streams = 4,
+                .lowrank = 320,
+            };
+            var config = try fixtures.load_config(allocator);
+            config.hidden_size = shape.hidden;
+            config.hc_count = shape.streams;
+            config.hc_lowrank = shape.lowrank;
+            const seed: u64 = 0x51_0 + rows + @as(u64, if (inject) 0 else 7);
+            var bf16 = try Bf16Weights.init(allocator, shape, seed);
+            defer bf16.deinit(allocator);
+            const hyper = shape.hyper();
+            const blocks = hyper_hc8.blocksPerRow(hyper);
+            const codes = try allocator.alloc(
+                i8,
+                @as(usize, shape.lowrank) * hyper,
+            );
+            defer allocator.free(codes);
+            const scales = try allocator.alloc(
+                u16,
+                @as(usize, shape.lowrank) * blocks,
+            );
+            defer allocator.free(scales);
+            try hyper_hc8.quantiseRows(
+                codes,
+                scales,
+                std.mem.sliceAsBytes(bf16.bits[1]),
+                hyper,
+                shape.lowrank,
+            );
+            const input = try allocator.alloc(f32, rows * hyper);
+            defer allocator.free(input);
+            fillRandom(input, 0x51_80 + rows, 1.0);
+            const tensors = HyperTensors{
+                .input = try harness.upload(f32, input),
+                .norm_weight = try harness.upload(u16, bf16.bits[0]),
+                .mix_down = try harness.upload(i8, codes),
+                .mix_up = try harness.upload(u16, bf16.bits[2]),
+                .inject_weight = if (inject)
+                    try harness.upload(u16, bf16.bits[3])
+                else
+                    0,
+                .mixed = try harness.reserve(f32, rows * shape.hidden),
+                .injection = if (inject)
+                    try harness.reserve(f32, rows * shape.streams)
+                else
+                    0,
+                .mix_down_weights = .hc8,
+                .mix_up_weights = .bf16,
+                .mix_down_scales = try harness.upload(u16, scales),
+                .mixed_bf16 = try harness.reserve(u16, rows * shape.hidden),
+            };
+            const reference_mixed = try allocator.alloc(f32, rows * shape.hidden);
+            defer allocator.free(reference_mixed);
+            const reference_injection = try allocator.alloc(
+                f32,
+                rows * shape.streams,
+            );
+            defer allocator.free(reference_injection);
+            const reference_bf16 = try allocator.alloc(u16, rows * shape.hidden);
+            defer allocator.free(reference_bf16);
+            const batched_mixed = try allocator.alloc(f32, rows * shape.hidden);
+            defer allocator.free(batched_mixed);
+            const batched_injection = try allocator.alloc(
+                f32,
+                rows * shape.streams,
+            );
+            defer allocator.free(batched_injection);
+            const batched_bf16 = try allocator.alloc(u16, rows * shape.hidden);
+            defer allocator.free(batched_bf16);
+
+            const input_row: u64 = @as(u64, hyper) * @sizeOf(f32);
+            const injection_row: u64 = @as(u64, shape.streams) * @sizeOf(f32);
+            const mixed_row: u64 = @as(u64, shape.hidden) * @sizeOf(f32);
+            const mixed_bf16_row: u64 = @as(u64, shape.hidden) * @sizeOf(u16);
+            const single_scratch = try harness.allocate(hyperScratchBytes(
+                shape.hidden,
+                shape.streams,
+                shape.lowrank,
+            ));
+            for (0..rows) |row| {
+                const at: u64 = @intCast(row);
+                var single_shape = shape;
+                single_shape.tokens = 1;
+                var viewed = tensors;
+                viewed.input = tensors.input + at * input_row;
+                viewed.mixed = tensors.mixed + at * mixed_row;
+                viewed.injection = if (inject)
+                    tensors.injection + at * injection_row
+                else
+                    0;
+                viewed.mixed_bf16 = tensors.mixed_bf16 + at * mixed_bf16_row;
+                try launchHyperMixDecode(
+                    &harness.kernels,
+                    harness.stream.handle,
+                    viewed,
+                    single_shape,
+                    config.rms_norm_eps,
+                    .{
+                        .normed = single_scratch,
+                        .lowrank = single_scratch + hyper * @sizeOf(f32),
+                    },
+                );
+            }
+            try harness.download(f32, tensors.mixed, reference_mixed);
+            try harness.download(u16, tensors.mixed_bf16, reference_bf16);
+            if (inject) {
+                try harness.download(
+                    f32,
+                    tensors.injection,
+                    reference_injection,
+                );
+            }
+
+            const batched = HyperTensors{
+                .input = tensors.input,
+                .norm_weight = tensors.norm_weight,
+                .mix_down = tensors.mix_down,
+                .mix_up = tensors.mix_up,
+                .inject_weight = tensors.inject_weight,
+                .mixed = try harness.reserve(f32, rows * shape.hidden),
+                .injection = if (inject)
+                    try harness.reserve(f32, rows * shape.streams)
+                else
+                    0,
+                .mix_down_weights = .hc8,
+                .mix_up_weights = .bf16,
+                .mix_down_scales = tensors.mix_down_scales,
+                .mixed_bf16 = try harness.reserve(u16, rows * shape.hidden),
+            };
+            const rows_scratch = try harness.allocate(hyperScratchRowsBytes(
+                shape.hidden,
+                shape.streams,
+                shape.lowrank,
+                rows,
+            ));
+            try launchHyperMixDecodeRows(
+                &harness.kernels,
+                harness.stream.handle,
+                batched,
+                shape,
+                config.rms_norm_eps,
+                .{
+                    .normed = rows_scratch,
+                    .lowrank = rows_scratch +
+                        @as(u64, rows) * hyper * @sizeOf(f32),
+                },
+            );
+            try harness.download(f32, batched.mixed, batched_mixed);
+            try harness.download(u16, batched.mixed_bf16, batched_bf16);
+            if (inject) {
+                try harness.download(
+                    f32,
+                    batched.injection,
+                    batched_injection,
+                );
+            }
+
+            const checks = [_]struct {
+                name: []const u8,
+                width: u32,
+                want: []const f32,
+                got: []const f32,
+            }{
+                .{
+                    .name = "mixed",
+                    .width = shape.hidden,
+                    .want = reference_mixed,
+                    .got = batched_mixed,
+                },
+                .{
+                    .name = "injection",
+                    .width = shape.streams,
+                    .want = reference_injection,
+                    .got = batched_injection,
+                },
+            };
+            for (checks, 0..) |check, which| {
+                if (which == 1 and !inject) continue;
+                var differing: usize = 0;
+                for (check.want, check.got, 0..) |want, got, at| {
+                    if (@as(u32, @bitCast(want)) != @as(u32, @bitCast(got))) {
+                        differing += 1;
+                        if (differing == 1) {
+                            std.debug.print(
+                                "  FAIL hc8 rows={d} inject={} {s}: first at row {d} col {d} want {e:.9} got {e:.9}\n",
+                                .{ rows, inject, check.name, at / check.width, at % check.width, want, got },
+                            );
+                        }
+                    }
+                }
+                if (differing > 0) {
+                    std.debug.print(
+                        "  FAIL hc8 rows={d} inject={} {s}: {d} of {d} words differ\n",
+                        .{ rows, inject, check.name, differing, check.want.len },
+                    );
+                    return error.Hc8RowsMismatch;
+                }
+            }
+            try std.testing.expectEqualSlices(
+                u8,
+                std.mem.sliceAsBytes(reference_bf16),
+                std.mem.sliceAsBytes(batched_bf16),
+            );
+            std.debug.print(
+                "  hc8 rows={d} inject={}: bit-identical to {d} one-token splits\n",
+                .{ rows, inject, rows },
+            );
+            try harness.reset();
+        }
     }
 }
 
