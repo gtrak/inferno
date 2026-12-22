@@ -284,3 +284,165 @@ fn the_tower_matches_the_hf_reference_embeddings() {
 fn shard_load_enabled() -> bool {
     std::env::var("INFERNO_SHARD_LOAD").as_deref() == Ok("1")
 }
+
+/// The latency arm (plan §7 gate 3): encode seconds per image at 256 / 1,024 /
+/// 2,304 patch tokens on the tower's own pool (`nproc - 1` = 23 threads here),
+/// 1 warm-up + 6 samples each. `#[ignore]`d: it is a measurement, not a merge
+/// gate — run it by hand with
+/// `INFERNO_SHARD_LOAD=1 INFERNO_MODEL_DIR=... cargo test --release --test
+/// vision_encode -- --ignored --nocapture encode_latency`.
+///
+/// The patch matrices are synthetic (uniform in [-1, 1]) because the time does
+/// not depend on the values; the pipeline cost (decode, resize) is separate and
+/// small (tens of ms at 1 Mpx).
+#[test]
+#[ignore = "latency measurement: run with --ignored --nocapture"]
+fn encode_latency_seconds_at_256_1024_2304_patches() {
+    if !shard_load_enabled() {
+        println!("SKIP real-checkpoint: set INFERNO_SHARD_LOAD=1 and INFERNO_MODEL_DIR");
+        return;
+    }
+    let model_dir = match inferno_host::load::pipeline::checkpoint_directory() {
+        Some(directory) => directory,
+        None => {
+            println!("SKIP real-checkpoint: INFERNO_MODEL_DIR names no checkpoint");
+            return;
+        }
+    };
+    let tower = VisionTower::open(&model_dir, 0).expect("the tower loads");
+    let patch_dim = 3 * 2 * 16 * 16;
+    // Deterministic fill, no crate.
+    let mut state = 0x1234_5678_9ABC_DEF0u64;
+    let mut next = || {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let v = state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40;
+        (v as f32 / (1u64 << 24) as f32 - 0.5) * 2.0
+    };
+    for side in [16u32, 32, 48] {
+        let grid = PatchGrid {
+            t: 1,
+            h: side,
+            w: side,
+        };
+        let patches: Vec<f32> = (0..grid.patches() * patch_dim).map(|_| next()).collect();
+        // warm-up
+        let out = tower.encode(&patches, &grid).expect("encodes");
+        assert_eq!(out.len(), grid.tokens() * tower.config().out_hidden_size);
+        let mut samples = Vec::new();
+        for _ in 0..6 {
+            let started = std::time::Instant::now();
+            let out = tower.encode(&patches, &grid).expect("encodes");
+            std::hint::black_box(&out);
+            samples.push(started.elapsed().as_secs_f64());
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+        let median = (samples[2] + samples[3]) / 2.0;
+        eprintln!(
+            "patches {:5} (grid {side}x{side}) -> {:4} tokens: min {:.3} s, median {:.3} s, max {:.3} s",
+            grid.patches(),
+            grid.tokens(),
+            samples[0],
+            median,
+            samples[5]
+        );
+    }
+}
+
+/// The mRoPE gate: a two-image prompt through `splice::expand_prompt` against
+/// `Qwen3VLModel.get_rope_index`'s own output (`mrope_golden.json`, written by
+/// `tools/ref-trace/vision_mrope_reference.py`). No checkpoint needed.
+#[test]
+fn mrope_positions_match_the_hf_reference() {
+    use inferno_host::vision::splice::expand_prompt;
+    use inferno_host::vision::tower::VisionConfig;
+
+    let text =
+        std::fs::read_to_string(fixtures().join("mrope_golden.json")).expect("mrope_golden.json");
+    let golden: serde_json::Value = serde_json::from_str(&text).expect("golden parses");
+    let config = VisionConfig {
+        depth: 27,
+        hidden_size: 1152,
+        intermediate_size: 4304,
+        heads: 16,
+        patch_size: 16,
+        temporal_patch_size: 2,
+        merge_size: 2,
+        out_hidden_size: 2560,
+        num_position_embeddings: 2304,
+        image_token_id: golden["image_token_id"].as_u64().expect("image_token_id") as u32,
+        video_token_id: 248057,
+        vision_start_token_id: golden["vision_start_token_id"].as_u64().expect("start") as u32,
+        vision_end_token_id: golden["vision_end_token_id"].as_u64().expect("end") as u32,
+    };
+    let grids: Vec<PatchGrid> = golden["grids_thw"]
+        .as_array()
+        .expect("grids")
+        .iter()
+        .map(|grid| {
+            let values = grid.as_array().expect("thw");
+            PatchGrid {
+                t: values[0].as_u64().expect("t") as u32,
+                h: values[1].as_u64().expect("h") as u32,
+                w: values[2].as_u64().expect("w") as u32,
+            }
+        })
+        .collect();
+
+    // The un-expanded prompt: the reference's expanded tokens with each image's
+    // run of image_pad ids collapsed back to one placeholder.
+    let expanded_ids: Vec<u32> = golden["expanded_tokens"]
+        .as_array()
+        .expect("expanded_tokens")
+        .iter()
+        .map(|id| id.as_u64().expect("id") as u32)
+        .collect();
+    let mut prompt: Vec<u32> = Vec::new();
+    for &id in &expanded_ids {
+        if id == config.image_token_id && prompt.last() == Some(&id) {
+            continue;
+        }
+        prompt.push(id);
+    }
+
+    let expanded = expand_prompt(&prompt, &config, &grids).expect("expands");
+    assert_eq!(
+        expanded.tokens, expanded_ids,
+        "the expanded token ids differ from the reference's"
+    );
+
+    let want: Vec<Vec<u32>> = golden["positions_thw"]
+        .as_array()
+        .expect("positions")
+        .iter()
+        .map(|axis| {
+            axis.as_array()
+                .expect("axis")
+                .iter()
+                .map(|value| value.as_u64().expect("position") as u32)
+                .collect()
+        })
+        .collect();
+    assert_eq!(want.len(), 3);
+    for (row, position) in expanded.positions.iter().enumerate() {
+        for axis in 0..3 {
+            assert_eq!(
+                position[axis], want[axis][row],
+                "row {row} axis {axis}: {:?} vs reference {}",
+                position, want[axis][row]
+            );
+        }
+    }
+    let highest = expanded
+        .positions
+        .iter()
+        .map(|p| i64::from(p[0].max(p[1]).max(p[2])))
+        .max()
+        .expect("rows");
+    let delta = highest + 1 - expanded.tokens.len() as i64;
+    assert_eq!(
+        delta,
+        golden["mrope_position_delta"].as_i64().expect("delta")
+    );
+}

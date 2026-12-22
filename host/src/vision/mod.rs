@@ -16,7 +16,10 @@
 //! * [`tower`] — the checkpoint's `model.visual.*` tensors: patch embedding,
 //!   bilinear position-embedding interpolation, the 27-block ViT with axial
 //!   2-D RoPE and `gelu_pytorch_tanh`, the merger to `out_hidden_size`;
-//! * [`pool`] — the dedicated CPU thread pool the encode runs on.
+//! * [`pool`] — the dedicated CPU thread pool the encode runs on;
+//! * [`splice`] — the placeholder expansion and mRoPE positions the splice
+//!   needs (the core's `sequence_open` with embedding-row overrides is the
+//!   other half, not yet wired).
 //!
 //! The oracle is HF's `Qwen3VLVisionModel` in float32 on the same weights
 //! (`tools/ref-trace/vision_tower_reference.py`); `host/tests/vision_encode.rs`
@@ -25,6 +28,7 @@
 pub mod decode;
 pub mod pool;
 pub mod preprocess;
+pub mod splice;
 pub mod tower;
 
 use std::fmt;

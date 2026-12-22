@@ -49,6 +49,9 @@ const ROPE_THETA: f32 = 10_000.0;
 /// group: 4 ymm registers on AVX2+FMA, 8 xmm on plain SSE2).
 const TILE_COLS: usize = 32;
 
+/// Depth of one weight block the GEMM packs into L1 (`128 * 32 * 4 = 16 KB`).
+const K_BLOCK: usize = 128;
+
 /// A tensor read out of the checkpoint, widened to f32.
 struct TensorF32 {
     values: Vec<f32>,
@@ -753,10 +756,12 @@ fn check_shape(name: &str, tensor: &TensorF32, want: &[usize]) -> Result<(), Vis
 /// `out[i, j] = bias[j] + sum_k x[i, k] * w[j, k]`, the transposed (nn.Linear)
 /// GEMM the tower's every projection uses.
 ///
-/// Parallel over column tiles of `TILE_COLS`: each tile packs its rows of `w`
-/// transposed into `k`-major order once (so the inner loop is a broadcast-FMA
-/// over 32 contiguous accumulators) and streams every row of `x` against it.
-/// Each weight element is read once and the accumulation order is fixed, so the
+/// Parallel over column tiles of `TILE_COLS`; each tile walks `k` in
+/// `K_BLOCK`-deep blocks and packs each block's weights transposed
+/// (`wt[kk][jj]`, 16 KB for 128 x 32 f32) so the whole block stays in L1 while
+/// its 32 accumulators are reused across the `m` rows: the inner loop is one
+/// broadcast `xv` against 32 contiguous weights, which is 4 ymm FMAs per load
+/// with AVX2+FMA. Accumulation order is fixed (k-block order, then row), so the
 /// result is bit-identical for any thread count.
 #[allow(clippy::too_many_arguments)]
 fn gemm_nt(
@@ -781,25 +786,37 @@ fn gemm_nt(
             .map(|tile| {
                 let j0 = tile * TILE_COLS;
                 let nc = (n - j0).min(TILE_COLS);
-                // w^T for this tile: wt[kk * TILE_COLS + jj] = w[j0 + jj, kk]
-                let mut wt = vec![0f32; k * TILE_COLS];
-                for jj in 0..nc {
-                    let row = &w[(j0 + jj) * k..(j0 + jj) * k + k];
-                    for (kk, value) in row.iter().enumerate() {
-                        wt[kk * TILE_COLS + jj] = *value;
+                let mut acc = vec![0f32; m * TILE_COLS];
+                for i in 0..m {
+                    acc[i * TILE_COLS..i * TILE_COLS + nc].copy_from_slice(&bias[j0..j0 + nc]);
+                }
+                let mut wt = vec![0f32; K_BLOCK * TILE_COLS];
+                for kb in (0..k).step_by(K_BLOCK) {
+                    let kc = (k - kb).min(K_BLOCK);
+                    for jj in 0..nc {
+                        let row = &w[(j0 + jj) * k + kb..(j0 + jj) * k + kb + kc];
+                        for (kk, value) in row.iter().enumerate() {
+                            wt[kk * TILE_COLS + jj] = *value;
+                        }
+                    }
+                    // The tail lanes of a partial tile stay zero so they never
+                    // contribute to their (discarded) accumulators.
+                    if nc < TILE_COLS {
+                        for kk in 0..kc {
+                            for jj in nc..TILE_COLS {
+                                wt[kk * TILE_COLS + jj] = 0.0;
+                            }
+                        }
+                    }
+                    // SAFETY: both branches run the same kernel; the avx2 branch
+                    // is only taken when the CPU reports avx2+fma.
+                    if use_avx2 {
+                        unsafe { tile_kernel_avx2(x, kb, kc, &wt, m, k, &mut acc) };
+                    } else {
+                        tile_kernel_plain(x, kb, kc, &wt, m, k, &mut acc);
                     }
                 }
-                let mut tile_out = vec![0f32; m * TILE_COLS];
-                // SAFETY: both branches run the same kernel; the avx2 branch is
-                // only taken when the CPU reports avx2+fma.
-                if use_avx2 {
-                    unsafe {
-                        tile_kernel_avx2(x, &wt, &bias[j0..j0 + nc], m, k, nc, &mut tile_out);
-                    }
-                } else {
-                    tile_kernel_plain(x, &wt, &bias[j0..j0 + nc], m, k, nc, &mut tile_out);
-                }
-                tile_out
+                acc
             })
             .collect()
     });
@@ -813,63 +830,64 @@ fn gemm_nt(
     }
 }
 
-/// The GEMM's inner kernel: `m` rows against one `k`-major `TILE_COLS`-wide
-/// weight tile. Inline so each `#[target_feature]` wrapper compiles its own
-/// vector width.
+/// The GEMM's inner kernel: `m` rows of `x` (columns `kb..kb+kc`) against one
+/// `kc`-deep, `TILE_COLS`-wide, `kk`-major weight block, accumulating into `acc`.
+/// Inline so each `#[target_feature]` wrapper compiles its own vector width.
 #[inline(always)]
 unsafe fn tile_kernel(
     x: &[f32],
+    kb: usize,
+    kc: usize,
     wt: &[f32],
-    bias: &[f32],
     m: usize,
-    k: usize,
-    nc: usize,
-    out: &mut [f32],
+    stride: usize,
+    acc_all: &mut [f32],
 ) {
     for i in 0..m {
+        let base = i * TILE_COLS;
         let mut acc = [0f32; TILE_COLS];
-        acc[..nc].copy_from_slice(bias);
-        let xi = &x[i * k..i * k + k];
-        for kk in 0..k {
+        acc.copy_from_slice(&acc_all[base..base + TILE_COLS]);
+        let xi = &x[i * stride + kb..i * stride + kb + kc];
+        for kk in 0..kc {
             let xv = xi[kk];
             let wrow = &wt[kk * TILE_COLS..kk * TILE_COLS + TILE_COLS];
             for jj in 0..TILE_COLS {
                 acc[jj] += xv * wrow[jj];
             }
         }
-        out[i * TILE_COLS..i * TILE_COLS + TILE_COLS].copy_from_slice(&acc);
+        acc_all[base..base + TILE_COLS].copy_from_slice(&acc);
     }
 }
 
 #[target_feature(enable = "avx2,fma")]
 unsafe fn tile_kernel_avx2(
     x: &[f32],
+    kb: usize,
+    kc: usize,
     wt: &[f32],
-    bias: &[f32],
     m: usize,
-    k: usize,
-    nc: usize,
-    out: &mut [f32],
+    stride: usize,
+    acc_all: &mut [f32],
 ) {
     // SAFETY: identical body; the caller checked avx2+fma.
-    unsafe { tile_kernel(x, wt, bias, m, k, nc, out) }
+    unsafe { tile_kernel(x, kb, kc, wt, m, stride, acc_all) }
 }
 
 fn tile_kernel_plain(
     x: &[f32],
+    kb: usize,
+    kc: usize,
     wt: &[f32],
-    bias: &[f32],
     m: usize,
-    k: usize,
-    nc: usize,
-    out: &mut [f32],
+    stride: usize,
+    acc_all: &mut [f32],
 ) {
     // SAFETY: `tile_kernel` has no unsafe operations; the wrapper exists only to
     // give LLVM the wider target.
-    unsafe { tile_kernel(x, wt, bias, m, k, nc, out) }
+    unsafe { tile_kernel(x, kb, kc, wt, m, stride, acc_all) }
 }
 
-/// Whether the wider f32 kernel (avx2 + fma) can be used, asked once.
+/// Whether the wider f32 kernels (avx2 + fma) can be used, asked per call.
 pub(crate) fn wide_simd() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
