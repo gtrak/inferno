@@ -77,6 +77,12 @@ const assert = std.debug.assert;
 /// Environment variable that selects this format for the hyper mix matrices.
 pub const enable_variable = "INFERNO_HYPER_HC8";
 
+/// Environment variable that decides whether the **draft (MTP) module's**
+/// three mixers join the mode's claim: absent or `1`/`on`/`true` claims them
+/// beside the model's own, and `0`/`off`/`false` restores W19-HC8FLIP's arm —
+/// the model's mixers converted and the draft's left BF16.
+pub const draft_variable = "INFERNO_HYPER_HC8_DRAFT";
+
 /// Contracted elements sharing one int8 block scale: the format's own
 /// granularity, and the number `hyper_hc8_block` in the kernels.
 pub const block_elements: u32 = 32;
@@ -112,6 +118,9 @@ pub const bound_slack: f32 = 1.0e-4;
 
 /// Test override; `null` means "follow `enable_variable`".
 var override_mode: ?Mode = null;
+
+/// Test override for `draftMixers`; `null` means "follow `draft_variable`".
+var draft_override: ?bool = null;
 
 /// **Which** of a block's two mix matrices the switch converts.
 ///
@@ -168,6 +177,41 @@ pub fn enabled() error{HyperHc8ModeInvalid}!bool {
     return (try mode()) != .off;
 }
 
+/// Whether the draft (MTP) module's three mixers join the mode's claim.
+///
+/// **ON by default**, and it exists because W19-HC8FLIP measured the model's
+/// own `down` conversion alone: the target's residual stream then moves while
+/// the draft stays BF16, and the served MTP acceptance fell (prompt A adaptive
+/// 0.867 -> 0.667, 88.75 -> 68.28 t/s; structured adaptive 0.680 -> 0.652).
+/// Claiming the draft's `down` matrices too moves the drafter's weights with
+/// the target's arithmetic. The draft's arithmetic never changes an emitted
+/// token — every row it drafts is verified by the target — so this costs no
+/// KLD margin; what it buys or costs is acceptance and wall.
+///
+/// `0`, `off` and `false` are the target-only arm the flip was priced on.
+pub fn draftMixers() bool {
+    assert(draft_variable.len > 0);
+    assert(enable_variable.len > 0);
+
+    if (draft_override) |value| {
+        return value;
+    } else {
+        assert(draft_override == null);
+    }
+    const value = std.posix.getenv(draft_variable) orelse return true;
+    return !(std.mem.eql(u8, value, "0") or
+        std.mem.eql(u8, value, "off") or
+        std.mem.eql(u8, value, "false"));
+}
+
+/// Overrides `draftMixers` for tests; pass `null` to follow the environment.
+pub fn setDraftMixersForTest(value: ?bool) void {
+    assert(draft_variable.len > 0);
+    assert(@sizeOf(?bool) == 2);
+
+    draft_override = value;
+}
+
 /// Whether the whitelist claims each half of a block's mix matrices.
 pub fn claimsDown(which: Mode) bool {
     assert(@intFromEnum(which) <= @intFromEnum(Mode.both));
@@ -199,6 +243,11 @@ pub fn setEnabledForTest(value: ?bool) void {
 /// The classes the whitelist is made of. One tag per tensor slot, so the
 /// report is per slot and the arithmetic cannot claim the norm or the injection
 /// weight by accident: those two are named nowhere below.
+///
+/// The `draft_*` tags are the draft (MTP) module's three mixers — its one
+/// layer's two hyper-connection blocks and its own final mixer — which are the
+/// same shapes as the model's and are a different module's bytes
+/// (`draftMixers`).
 pub const Class = enum {
     attn_mix_down,
     attn_mix_up,
@@ -206,6 +255,12 @@ pub const Class = enum {
     mlp_mix_up,
     mixer_mix_down,
     mixer_mix_up,
+    draft_attn_mix_down,
+    draft_attn_mix_up,
+    draft_mlp_mix_down,
+    draft_mlp_mix_up,
+    draft_mixer_mix_down,
+    draft_mixer_mix_up,
 };
 
 /// Every class, in declaration order.
@@ -216,6 +271,12 @@ pub const all_classes = [_]Class{
     .mlp_mix_up,
     .mixer_mix_down,
     .mixer_mix_up,
+    .draft_attn_mix_down,
+    .draft_attn_mix_up,
+    .draft_mlp_mix_down,
+    .draft_mlp_mix_up,
+    .draft_mixer_mix_down,
+    .draft_mixer_mix_up,
 };
 
 comptime {
@@ -231,8 +292,20 @@ pub fn className(class: Class) []const u8 {
     assert(@intFromEnum(class) < class_count);
 
     const label = switch (class) {
-        .attn_mix_down, .mlp_mix_down, .mixer_mix_down => "input_mix_weight_down",
-        .attn_mix_up, .mlp_mix_up, .mixer_mix_up => "input_mix_weight_up",
+        .attn_mix_down,
+        .mlp_mix_down,
+        .mixer_mix_down,
+        .draft_attn_mix_down,
+        .draft_mlp_mix_down,
+        .draft_mixer_mix_down,
+        => "input_mix_weight_down",
+        .attn_mix_up,
+        .mlp_mix_up,
+        .mixer_mix_up,
+        .draft_attn_mix_up,
+        .draft_mlp_mix_up,
+        .draft_mixer_mix_up,
+        => "input_mix_weight_up",
     };
     assert(label.len > 0);
     return label;
@@ -241,7 +314,8 @@ pub fn className(class: Class) []const u8 {
 /// One whitelisted tensor: where its bytes live and what shape they have.
 pub const Member = struct {
     class: Class,
-    /// Layer the tensor belongs to, or `null` for the final mixer.
+    /// Layer the tensor belongs to, or `null` for a final mixer and for the
+    /// draft module's three mixers (`class` says which).
     layer: ?u32,
     ref: manifest.TensorRef,
     /// Output rows, one scale per `block_elements` of `cols`.
@@ -272,15 +346,27 @@ pub const Member = struct {
 
 /// The whitelist of the shipped text graph **as one mode claims it**: 48 layers
 /// × 2 blocks plus the final mixer per half, so 97 for `down` or `up` and 194
-/// for `both`.
+/// for `both` — before the draft module's three mixers join the claim.
 pub const half_member_count = 48 * 2 + 1;
 
 /// Every mix matrix the checkpoint's text graph has: 48 layers × 2 blocks × 2
 /// matrices plus the final mixer's two.
 pub const shipped_member_count = 2 * half_member_count;
 
-/// Buffer one `collect` call fills; `shipped_member_count` for the shipped
-/// config, and the extra room is headroom for a config with more layers.
+/// The draft (MTP) module's mixers: its one layer's attention and MLP
+/// hyper-connection blocks plus the module's own final mixer, so three per
+/// half — four matrices of the model's own every layer would be five times
+/// this.
+pub const draft_member_count = 3;
+
+/// One half's claim with the draft module in it: `half_member_count` plus the
+/// draft's three (`down` or `up`), so 100 for `down` or `up` and 200 for
+/// `both`.
+pub const draft_half_member_count = half_member_count + draft_member_count;
+
+/// Buffer one `collect` call fills; `2 * draft_half_member_count` for the
+/// shipped config, and the extra room is headroom for a config with more
+/// layers.
 pub const member_capacity: u32 = 256;
 
 /// A whitelist, filled in manifest walk order.
@@ -370,12 +456,16 @@ pub const MemberList = struct {
 /// the full 194 is −595,968,000 B for +0.00161 — which is outside the 0.05568
 /// bar (W11-HC8's measured 0.05643).
 ///
-/// The **draft (MTP) module's** hyper tensors are deliberately not here. They
-/// are a different module with its own three mixers (`shard.walkMtp` tags them
-/// `.mtp`), they are read once a draft rather than once a token, and the decode
-/// lever this format buys is measured on the target's 96 blocks. Leaving them
-/// bf16 also keeps the draft's arithmetic the shipped one, so an MTP arm and
-/// this arm cannot be confused for each other.
+/// The **draft (MTP) module's** three mixers are claimed beside the model's
+/// when `draftMixers` is on (the default): its one layer's attention and MLP
+/// hyper-connection blocks and the module's own final mixer, the same two
+/// shapes and the same 6,553,600 B a matrix (`shard.walkMtp` tags them
+/// `.mtp`). W19-HC8FLIP measured the model's own conversion alone and the
+/// served MTP acceptance fell — the target's residual stream moved while the
+/// draft's weights did not — so the drafter's `down` matrices move with the
+/// target's arithmetic here. The draft's arithmetic never changes an emitted
+/// token (the target verifies every draft row), so the question these three
+/// matrices answer is acceptance and wall, not KLD.
 ///
 /// A slot the config says must exist and is empty is an error, not a skip: a
 /// whitelist that silently shrinks is how a conversion ships applied to half
@@ -417,6 +507,42 @@ pub fn collect(m: *const manifest.Manifest) !MemberList {
     }
     if (claimsUp(which)) {
         try list.add(.mixer_mix_up, null, m.final_mixer.mix_up);
+    }
+    // The draft module is typed from the checkpoint's `mtp.*` tensors and is
+    // null only on a checkpoint that declares no module; a checkpoint that
+    // declares one and whose walk is off (`INFERNO_MTP_K` = 0) simply has no
+    // draft slot emitted to convert, so the claim costs nothing there.
+    if (draftMixers()) {
+        if (m.mtp) |*draft| {
+            if (claimsDown(which)) {
+                try list.add(
+                    .draft_attn_mix_down,
+                    null,
+                    draft.layer.attn_hyper_connection.mix_down,
+                );
+                try list.add(
+                    .draft_mlp_mix_down,
+                    null,
+                    draft.layer.mlp_hyper_connection.mix_down,
+                );
+                try list.add(.draft_mixer_mix_down, null, draft.mixer.mix_down);
+            }
+            if (claimsUp(which)) {
+                try list.add(
+                    .draft_attn_mix_up,
+                    null,
+                    draft.layer.attn_hyper_connection.mix_up,
+                );
+                try list.add(
+                    .draft_mlp_mix_up,
+                    null,
+                    draft.layer.mlp_hyper_connection.mix_up,
+                );
+                try list.add(.draft_mixer_mix_up, null, draft.mixer.mix_up);
+            }
+        } else {
+            assert(m.mtp == null);
+        }
     }
     if (list.count == 0) {
         std.debug.print("hyper hc8: mode {s} claims no tensor\n", .{
@@ -877,6 +1003,16 @@ test "the switch reads as a mode, is off unless asked, and refuses a typo" {
     try std.testing.expectEqual(@as(u32, 1), mirrorMatrices(.down));
     try std.testing.expectEqual(@as(u32, 1), mirrorMatrices(.up));
     try std.testing.expectEqual(@as(u32, 2), mirrorMatrices(.both));
+
+    // The draft module's three mixers join the claim unless asked away: the
+    // default is on, and the arm that leaves them BF16 is the switch's word.
+    setDraftMixersForTest(null);
+    defer setDraftMixersForTest(null);
+    try std.testing.expect(draftMixers());
+    setDraftMixersForTest(false);
+    try std.testing.expect(!draftMixers());
+    setDraftMixersForTest(true);
+    try std.testing.expect(draftMixers());
 }
 
 /// The switch's own reading, factored out so `mode` and its test spell the
@@ -1171,10 +1307,12 @@ test "residentFor claims a mix matrix and nothing beside it" {
 }
 
 test "the whitelist claims the mode's half of the mix matrices" {
-    // The real manifest when it is there, for each mode the switch accepts: 97
-    // tensors for `down` or `up`, 194 for `both`, each a whole number of
-    // 32-blocks, and the byte arithmetic each is priced on (3,072,000 B saved a
-    // matrix).
+    // The real manifest when it is there, for each mode the switch accepts: 100
+    // tensors for `down` or `up`, 200 for `both` — the model's 97 (48 layers x
+    // 2 blocks plus the final mixer) and the draft module's three — each a
+    // whole number of 32-blocks, and the byte arithmetic each is priced on
+    // (3,072,000 B saved a matrix). The last case is W19-HC8FLIP's arm: the
+    // same mode with `INFERNO_HYPER_HC8_DRAFT=0`, the draft left BF16.
     const allocator = std.testing.allocator;
     const directory = std.posix.getenv("INFERNO_MODEL_DIR") orelse {
         std.debug.print("SKIP: set INFERNO_MODEL_DIR for the hc8 whitelist\n", .{});
@@ -1190,19 +1328,23 @@ test "the whitelist claims the mode's half of the mix matrices" {
 
     const cases = [_]struct {
         which: Mode,
+        draft: bool,
         members: usize,
         down: u64,
         up: u64,
         source: u64,
         resident: u64,
     }{
-        .{ .which = .down, .members = half_member_count, .down = 97, .up = 0, .source = 635_699_200, .resident = 337_715_200 },
-        .{ .which = .up, .members = half_member_count, .down = 0, .up = 97, .source = 635_699_200, .resident = 337_715_200 },
-        .{ .which = .both, .members = shipped_member_count, .down = 97, .up = 97, .source = 1_271_398_400, .resident = 675_430_400 },
+        .{ .which = .down, .draft = true, .members = draft_half_member_count, .down = 100, .up = 0, .source = 655_360_000, .resident = 348_160_000 },
+        .{ .which = .up, .draft = true, .members = draft_half_member_count, .down = 0, .up = 100, .source = 655_360_000, .resident = 348_160_000 },
+        .{ .which = .both, .draft = true, .members = 2 * draft_half_member_count, .down = 100, .up = 100, .source = 1_310_720_000, .resident = 696_320_000 },
+        .{ .which = .down, .draft = false, .members = half_member_count, .down = 97, .up = 0, .source = 635_699_200, .resident = 337_715_200 },
     };
     for (cases) |case| {
         override_mode = case.which;
+        draft_override = case.draft;
         defer override_mode = null;
+        defer draft_override = null;
         try std.testing.expectEqual(case.which, try mode());
 
         const list = try collect(&loaded.manifest);
@@ -1213,6 +1355,7 @@ test "the whitelist claims the mode's half of the mix matrices" {
         var resident_bytes: u64 = 0;
         var down_seen: u64 = 0;
         var up_seen: u64 = 0;
+        var draft_seen: u64 = 0;
         for (items) |member| {
             member.check();
             source_bytes += member.sourceBytes();
@@ -1224,32 +1367,60 @@ test "the whitelist claims the mode's half of the mix matrices" {
                 .attn_mix_down, .mlp_mix_down, .mixer_mix_down => {
                     try std.testing.expectEqual(@as(u32, 320), member.rows);
                     try std.testing.expectEqual(@as(u32, 10_240), member.cols);
+                    try std.testing.expect(member.layer != null or member.class == .mixer_mix_down);
                     down_seen += 1;
                 },
                 .attn_mix_up, .mlp_mix_up, .mixer_mix_up => {
                     try std.testing.expectEqual(@as(u32, 10_240), member.rows);
                     try std.testing.expectEqual(@as(u32, 320), member.cols);
+                    try std.testing.expect(member.layer != null or member.class == .mixer_mix_up);
                     up_seen += 1;
+                },
+                // The draft's three: the same two shapes as the model's own,
+                // never a decoder layer's index (`layer` is null for all of
+                // them).
+                .draft_attn_mix_down, .draft_mlp_mix_down, .draft_mixer_mix_down => {
+                    try std.testing.expectEqual(@as(u32, 320), member.rows);
+                    try std.testing.expectEqual(@as(u32, 10_240), member.cols);
+                    try std.testing.expect(member.layer == null);
+                    down_seen += 1;
+                    draft_seen += 1;
+                },
+                .draft_attn_mix_up, .draft_mlp_mix_up, .draft_mixer_mix_up => {
+                    try std.testing.expectEqual(@as(u32, 10_240), member.rows);
+                    try std.testing.expectEqual(@as(u32, 320), member.cols);
+                    try std.testing.expect(member.layer == null);
+                    up_seen += 1;
+                    draft_seen += 1;
                 },
             }
             // The mode is the whole of which half is claimed: a member of the
             // `down` half is there because the mode claims `down`, and an `up`
             // member because it claims `up`.
-            const is_down = member.class == .attn_mix_down or
-                member.class == .mlp_mix_down or
-                member.class == .mixer_mix_down;
+            const is_down = switch (member.class) {
+                .attn_mix_down, .mlp_mix_down, .mixer_mix_down, .draft_attn_mix_down, .draft_mlp_mix_down, .draft_mixer_mix_down => true,
+                else => false,
+            };
             try std.testing.expect(if (is_down) claimsDown(case.which) else claimsUp(case.which));
         }
         try std.testing.expectEqual(case.down, down_seen);
         try std.testing.expectEqual(case.up, up_seen);
+        try std.testing.expectEqual(
+            if (case.draft)
+                @as(u64, draft_member_count) * (if (case.which == .both) @as(u64, 2) else 1)
+            else
+                0,
+            draft_seen,
+        );
         try std.testing.expectEqual(case.source, source_bytes);
         try std.testing.expectEqual(case.resident, resident_bytes);
         try std.testing.expectEqual(case.source - case.resident, 3_072_000 * case.members);
         std.debug.print(
-            "hc8 whitelist ({s}): {d} tensors, {d} B bf16 -> {d} B hc8 " ++
+            "hc8 whitelist ({s}, draft={}): {d} tensors, {d} B bf16 -> {d} B hc8 " ++
                 "({d} B saved a token window)\n",
             .{
                 @tagName(case.which),
+                case.draft,
                 items.len,
                 source_bytes,
                 resident_bytes,
@@ -1267,7 +1438,8 @@ test "the whitelist names the mix matrices and nothing else" {
     // contraction width this format can claim.
     try std.testing.expectEqual(@as(u32, 194), shipped_member_count);
     try std.testing.expectEqual(@as(u32, 97), half_member_count);
-    try std.testing.expectEqual(@as(u32, 6), class_count);
+    try std.testing.expectEqual(@as(u32, 12), class_count);
+    try std.testing.expectEqual(@as(u32, 100), draft_half_member_count);
     for (all_classes) |class| {
         try std.testing.expect(className(class).len > 0);
     }
