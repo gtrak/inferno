@@ -1,0 +1,27 @@
+gpu-lock: acquired whole box (2026-12-21T23:41:17+00:00, busiest card 2 MiB)
+device NVIDIA GeForce RTX 5060 Ti, 36 SMs, shared/SM 102400 B, shared/block 49152 B, regs/SM 65536; bf16 6.55 MB, hc8 3.48 MB
+bf16 arm           us       GB/s identity
+ship            19.27      340.1    equal
+par3            21.21      308.9    equal
+staged3         19.00      345.0    equal
+hc8 arm            us       GB/s identity
+h_ship          19.95      174.5    equal
+h_grp3          35.35       98.5    equal
+h_stg3          21.56      161.5    equal
+bf16 rows 2: arm                us       GB/s identity
+bf16 rows 2: ship            18.24      359.2    equal
+bf16 rows 2: par2            17.56      373.2    equal
+bf16 rows 2: staged2         18.52      353.9    equal
+hc8 rows 2: arm                us       GB/s identity
+hc8 rows 2: h_ship          14.73      236.4    equal
+hc8 rows 2: h_grp2          23.60      147.5    equal
+hc8 rows 2: h_stg2          20.60      169.0    equal
+bf16 rows 5: arm                us       GB/s identity
+bf16 rows 5: ship            21.93      298.8    equal
+bf16 rows 5: par5            19.44      337.1    equal
+bf16 rows 5: staged5         20.36      321.9    equal
+hc8 rows 5: arm                us       GB/s identity
+hc8 rows 5: h_ship          26.61      130.9    equal
+hc8 rows 5: h_grp5          26.54      131.2    equal
+hc8 rows 5: h_stg5          24.97      139.4    equal
+gpu-lock: released (status 0)
