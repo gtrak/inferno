@@ -5939,7 +5939,7 @@ __device__ __forceinline__ void q8_mma_data_stage(
 /// also halves the fetch's read traffic. A row stride that is not a multiple of
 /// that word, a group the contraction does not fill, or a pointer off 16 B falls
 /// back to one scalar read a block rather than faulting.
-template <typename Scale>
+template <typename Scale, int kStride = q8_mma_tokens>
 __device__ __forceinline__ void q8_scale_group_row(
     float *destination, const Scale *__restrict__ source, int first, int blocks,
     int scale_columns, bool live) {
@@ -5955,36 +5955,36 @@ __device__ __forceinline__ void q8_scale_group_row(
             {
                 const uint4 word =
                     *reinterpret_cast<const uint4 *>(source + first);
-                destination[0 * q8_mma_tokens] = __uint_as_float(word.x);
-                destination[1 * q8_mma_tokens] = __uint_as_float(word.y);
-                destination[2 * q8_mma_tokens] = __uint_as_float(word.z);
-                destination[3 * q8_mma_tokens] = __uint_as_float(word.w);
+                destination[0 * kStride] = __uint_as_float(word.x);
+                destination[1 * kStride] = __uint_as_float(word.y);
+                destination[2 * kStride] = __uint_as_float(word.z);
+                destination[3 * kStride] = __uint_as_float(word.w);
             }
             {
                 const uint4 word =
                     *reinterpret_cast<const uint4 *>(source + first + 4);
-                destination[4 * q8_mma_tokens] = __uint_as_float(word.x);
-                destination[5 * q8_mma_tokens] = __uint_as_float(word.y);
-                destination[6 * q8_mma_tokens] = __uint_as_float(word.z);
-                destination[7 * q8_mma_tokens] = __uint_as_float(word.w);
+                destination[4 * kStride] = __uint_as_float(word.x);
+                destination[5 * kStride] = __uint_as_float(word.y);
+                destination[6 * kStride] = __uint_as_float(word.z);
+                destination[7 * kStride] = __uint_as_float(word.w);
             }
         } else {
             const uint4 word = *reinterpret_cast<const uint4 *>(source + first);
-            destination[0 * q8_mma_tokens] =
+            destination[0 * kStride] =
                 __half2float(__ushort_as_half(static_cast<unsigned short>(word.x & 0xffffu)));
-            destination[1 * q8_mma_tokens] =
+            destination[1 * kStride] =
                 __half2float(__ushort_as_half(static_cast<unsigned short>(word.x >> 16)));
-            destination[2 * q8_mma_tokens] =
+            destination[2 * kStride] =
                 __half2float(__ushort_as_half(static_cast<unsigned short>(word.y & 0xffffu)));
-            destination[3 * q8_mma_tokens] =
+            destination[3 * kStride] =
                 __half2float(__ushort_as_half(static_cast<unsigned short>(word.y >> 16)));
-            destination[4 * q8_mma_tokens] =
+            destination[4 * kStride] =
                 __half2float(__ushort_as_half(static_cast<unsigned short>(word.z & 0xffffu)));
-            destination[5 * q8_mma_tokens] =
+            destination[5 * kStride] =
                 __half2float(__ushort_as_half(static_cast<unsigned short>(word.z >> 16)));
-            destination[6 * q8_mma_tokens] =
+            destination[6 * kStride] =
                 __half2float(__ushort_as_half(static_cast<unsigned short>(word.w & 0xffffu)));
-            destination[7 * q8_mma_tokens] =
+            destination[7 * kStride] =
                 __half2float(__ushort_as_half(static_cast<unsigned short>(word.w >> 16)));
         }
         return;
@@ -5992,7 +5992,7 @@ __device__ __forceinline__ void q8_scale_group_row(
 #pragma unroll
     for (int index = 0; index < q8_mma_scale_group; ++index) {
         const int block = first + index;
-        destination[index * q8_mma_tokens] =
+        destination[index * kStride] =
             (live && block < blocks) ? q8_scale_value(source[block]) : 0.0f;
     }
 }
@@ -6280,6 +6280,365 @@ gemv_q8_rows_mma32_headgroup_batched_f32x_f16(
     q8_mma_batch_tile<float, __half>(w, w_scale, &source, y, n, k, m, x_rows,
                                      y_rows, y_row_stride, y_first,
                                      weight_row0);
+}
+
+// ---------------------------------------------------------------------------
+// The **small-N** int8 dense tile: the verify's `k + 1` rows.
+//
+// The shipped tile is 64 output rows x 64 token rows, which is the right shape
+// for a prefill window and the wrong one for a 2..9-row verify: `rows_live`
+// masks the staging, not the pipe, so at three rows it still issues every MMA,
+// and its 64-row output tile puts `n` 2,560 on 40 blocks - 1.1 blocks a SM on a
+// 36-SM card, a 55 % wave. Every dense q8 projection of a verify forward is that
+// shape or narrower.
+//
+// This tile is the shipped arithmetic at the shape the verify has: **16 token
+// rows (one `m16` A-tile) x 8 output rows a warp (one `n8` B-tile)**, two warps
+// and 16 output rows a block, so `n` 2,560 is 160 blocks. The operands, the
+// per-32 int32 accumulator and the fold after it are `q8_mma_tile`'s, and the
+// products are **bit-identical** to `gemv_q8_rows_mma32_staged(_f32x)` for the
+// same rows - `kernels/gemv.zig`'s gate asserts that word for word, not to a
+// bound, which is what makes the tiling a speed change and not a numerics one.
+//
+// The activation operand is `Q8_1`-quantised, and **inline rather than through a
+// plane**. That is the one thing the tile inherits from the prefill arm (and
+// the reason the launch owes a KLD arm): `|x - Q8_1(x)| <= amax / 254` per
+// 32-element block is the whole difference from `gemv_q8_rows_shared` and
+// `gemv_q8_rows_f32x`. A plane would be one extra launch a projection - 192 of
+// them across a verify forward at 2.85 us of bracket each, ~0.55 ms - which is
+// most of the room this tile exists to take, so the quantiser runs inside the
+// tile, on the 2..9 live rows, per output tile.
+//
+// Stage: `q8_small_stage_blocks` (4) contraction blocks of both operands are
+// loaded before the barrier, so a warp keeps four 16-byte weight loads in
+// flight. The tile is byte-bound, the verify shapes leave it 2-3 blocks a SM and
+// 9 warps, and depth in the stage is the only way that grid feeds the pipe.
+// Weight scales are fetched eight blocks at a time for `q8_mma_scale_group`'s
+// reason (a per-block scale read is 32 B of sector for 2-4 B of scale).
+// ---------------------------------------------------------------------------
+
+/// Token rows the tile covers: one `m16n8k32` A-tile, so a verify's 2..9 rows is
+/// one tile and never two.
+static constexpr int q8_small_tokens = 16;
+/// Output rows one warp owns: one `n8` B-tile, the narrowest the instruction has.
+static constexpr int q8_small_rows = 8;
+static constexpr int q8_small_warps = 2;
+static constexpr int q8_small_threads = q8_small_warps * q8_mma_warp_threads;
+/// Output rows one block owns.
+static constexpr int q8_small_block_rows = q8_small_rows * q8_small_warps;
+
+/// Contraction blocks one stage of loads covers, and its width in elements.
+static constexpr int q8_small_stage_blocks = 4;
+static constexpr int q8_small_stage_k = q8_small_stage_blocks * q8_mma_stage_k;
+
+static_assert(q8_small_threads == 64, "two warps");
+static_assert(q8_small_stage_k % q8_mma_scale_group == 0,
+              "a stage is a whole number of scale groups");
+static_assert(q8_mma_scale_group % q8_small_stage_blocks == 0,
+              "a scale group is a whole number of stages");
+static_assert(q8_small_tokens == 2 * q8_mma_m,
+              "one wide A-tile is two narrow row tiles");
+static_assert(q8_small_block_rows * 2 == q8_small_threads / 2,
+              "one 16-byte half a weight row per lane covers the tile");
+
+/// The block's shared state: the staged operands of one stage in flight and the
+/// scale group the fold reads. The row stride is `q8_mma_row` (48 B), the one
+/// `q8_mma_tile` measured free of bank conflicts for this fragment pattern.
+struct Q8SmallTiles {
+    int8_t activations[q8_small_stage_blocks][q8_small_tokens * q8_mma_row];
+    int8_t weights[q8_small_stage_blocks][q8_small_block_rows * q8_mma_row];
+    float activation_scales[q8_small_stage_blocks][q8_small_tokens];
+    float weight_scales[q8_mma_scale_group][q8_small_block_rows];
+};
+
+/// Stages one stage of `q8_small_stage_blocks` contraction blocks starting at
+/// `first`: the `Q8_1` codes of the live token rows and the int8 codes of the
+/// block's weight rows.
+///
+/// Warp `w` owns the stage's blocks whose offset within it has parity `w`, so
+/// both warps stage and neither sits out the quantisation. Within a block a
+/// lane owns one 16-value half of one row - adjacent lanes are the two halves of
+/// the same row, which is what makes the block's amax a two-lane shuffle; 16
+/// weight rows x 2 halves is the warp's 32 lanes exactly.
+///
+/// A token row past `m` is written as zeros with a zero scale, once, by
+/// `q8_small_tile`; it never carries a code and its product is never stored.
+template <typename Source>
+__device__ __forceinline__ void q8_small_stage(Q8SmallTiles &tiles,
+                                               const Source *__restrict__ x,
+                                               const int8_t *__restrict__ w,
+                                               int n, int n0, int k, int m,
+                                               int first) {
+    const int thread = static_cast<int>(threadIdx.x);
+    const int warp = thread / q8_mma_warp_threads;
+    const int lane = thread % q8_mma_warp_threads;
+    const int row = lane / 2;
+    const int half = lane % 2;
+    const bool live_token = row < m;
+
+#pragma unroll
+    for (int slot = 0; slot < q8_small_stage_blocks; ++slot) {
+        if (slot % q8_small_warps != warp) {
+            continue;
+        }
+        const int block = first + slot;
+        const int column =
+            block * q8_mma_stage_k + half * q8_mma_elements_per_thread;
+
+        // The weight row: the codes are already int8, one 16-byte copy a lane.
+        int *weight_codes = reinterpret_cast<int *>(
+            &tiles.weights[slot][row * q8_mma_row +
+                                half * q8_mma_elements_per_thread]);
+        const int output_row = n0 + row;
+        if (output_row < n) {
+            const uint4 packed = *reinterpret_cast<const uint4 *>(
+                w + static_cast<long>(output_row) * static_cast<long>(k) +
+                column);
+            weight_codes[0] = static_cast<int>(packed.x);
+            weight_codes[1] = static_cast<int>(packed.y);
+            weight_codes[2] = static_cast<int>(packed.z);
+            weight_codes[3] = static_cast<int>(packed.w);
+        } else {
+            weight_codes[0] = 0;
+            weight_codes[1] = 0;
+            weight_codes[2] = 0;
+            weight_codes[3] = 0;
+        }
+
+        // The token row, quantised: `q8_mma_stage`'s arithmetic, at this tile's
+        // two lanes a row. The block's amax is a two-lane shuffle, so every lane
+        // of the warp executes it.
+        const Source *source =
+            x + static_cast<long>(live_token ? row : 0) * static_cast<long>(k) +
+            column;
+        float largest = 0.0f;
+        if (live_token) {
+#pragma unroll
+            for (int value = 0; value < q8_mma_elements_per_thread; ++value) {
+                largest = fmaxf(largest, fabsf(q8_mma_source(source, value)));
+            }
+        }
+        largest = fmaxf(largest, __shfl_xor_sync(0xffffffffu, largest, 1u));
+        if (live_token) {
+            const float scale = largest > 0.0f ? largest / 127.0f : 1.0f;
+            int *codes = reinterpret_cast<int *>(
+                &tiles.activations[slot][row * q8_mma_row +
+                                        half * q8_mma_elements_per_thread]);
+#pragma unroll
+            for (int word = 0; word < 4; ++word) {
+                uint32_t packed = 0u;
+#pragma unroll
+                for (int byte = 0; byte < 4; ++byte) {
+                    const float read = q8_mma_source(source, word * 4 + byte);
+                    const float scaled = read / scale;
+                    const float clamped =
+                        fminf(127.0f, fmaxf(-127.0f, roundf(scaled)));
+                    packed |=
+                        (static_cast<uint32_t>(static_cast<int32_t>(clamped)) &
+                         0xffu)
+                        << (byte * 8);
+                }
+                codes[word] = static_cast<int>(packed);
+            }
+            if (half == 0) {
+                tiles.activation_scales[slot][row] = scale;
+            }
+        }
+    }
+}
+
+/// `q8_mma_scale_group_fetch` for the small tile's weight rows: one row a lane,
+/// eight blocks' scales a lane, at the row stride this tile's shared scale band
+/// uses.
+template <typename Scale>
+__device__ __forceinline__ void q8_small_scale_fetch(
+    Q8SmallTiles &tiles, const Scale *__restrict__ w_scale, int n, int n0,
+    int k, int group) {
+    const int thread = static_cast<int>(threadIdx.x);
+    if (thread >= q8_small_block_rows) {
+        return;
+    }
+    const int scale_columns = k / q8_block_elems;
+    const int row = thread;
+    const int output_row = n0 + row;
+    q8_scale_group_row<Scale, q8_small_block_rows>(
+        &tiles.weight_scales[0][row],
+        w_scale + static_cast<long>(output_row) *
+                      static_cast<long>(scale_columns),
+        group * q8_mma_scale_group, k / q8_mma_stage_k, scale_columns,
+        output_row < n);
+}
+
+/// One `q8_small_block_rows` x `q8_small_tokens` tile of the int8 tensor-core
+/// product with `Q8_1` activations quantised inline: every output word is
+/// `q8_mma_tile`'s product on the same rows and the same quantised codes, up to
+/// the tiling that puts the product there.
+template <typename Source, typename Out, typename Scale>
+__device__ __forceinline__ void q8_small_tile(
+    const int8_t *__restrict__ w, const Scale *__restrict__ w_scale,
+    const Source *__restrict__ x, Out *__restrict__ y, int n, int k, int m,
+    int y_row_stride, int y_first) {
+    __shared__ Q8SmallTiles tiles;
+
+    const int thread = static_cast<int>(threadIdx.x);
+    const int warp = thread / q8_mma_warp_threads;
+    const int lane = thread % q8_mma_warp_threads;
+    const int group = lane >> 2;
+    const int quad = lane & 3;
+    const int n0 = static_cast<int>(blockIdx.x) * q8_small_block_rows;
+    if (m <= 0 || m > q8_small_tokens) {
+        return;
+    }
+
+    // The rows past `m` never receive a code, so their slots are zeroed once -
+    // the MMA runs every column regardless and a dead column's product is
+    // discarded by the epilogue's `token < m`. One warp writes them, so no two
+    // warps touch the same word.
+    const int tile_row = lane / 2;
+    const int tile_half = lane % 2;
+    if (warp == 0 && tile_row >= m) {
+        if (tile_half == 0) {
+#pragma unroll
+            for (int slot = 0; slot < q8_small_stage_blocks; ++slot) {
+                tiles.activation_scales[slot][tile_row] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int slot = 0; slot < q8_small_stage_blocks; ++slot) {
+            int *codes = reinterpret_cast<int *>(
+                &tiles.activations[slot][tile_row * q8_mma_row +
+                                        tile_half *
+                                            q8_mma_elements_per_thread]);
+            codes[0] = 0;
+            codes[1] = 0;
+            codes[2] = 0;
+            codes[3] = 0;
+        }
+    }
+
+    float sums[2][2];
+#pragma unroll
+    for (int token_half = 0; token_half < 2; ++token_half) {
+        sums[token_half][0] = 0.0f;
+        sums[token_half][1] = 0.0f;
+    }
+
+    const int blocks = k / q8_mma_stage_k;
+    for (int first = 0; first < blocks; first += q8_small_stage_blocks) {
+        if (first % q8_mma_scale_group == 0) {
+            q8_small_scale_fetch<Scale>(tiles, w_scale, n, n0, k,
+                                        first / q8_mma_scale_group);
+        }
+        q8_small_stage<Source>(tiles, x, w, n, n0, k, m, first);
+        __syncthreads();
+
+#pragma unroll
+        for (int slot = 0; slot < q8_small_stage_blocks; ++slot) {
+            const int low =
+                (group) * q8_mma_row;
+            const int high = (group + q8_mma_m) * q8_mma_row;
+            const int weight_row = (warp * q8_small_rows + group) * q8_mma_row;
+            const uint32_t a0 = *reinterpret_cast<const uint32_t *>(
+                &tiles.activations[slot][low + quad * 4]);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t *>(
+                &tiles.activations[slot][high + quad * 4]);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t *>(
+                &tiles.activations[slot][low + q8_mma_k + quad * 4]);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t *>(
+                &tiles.activations[slot][high + q8_mma_k + quad * 4]);
+            const uint32_t b0 = *reinterpret_cast<const uint32_t *>(
+                &tiles.weights[slot][weight_row + quad * 4]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t *>(
+                &tiles.weights[slot][weight_row + q8_mma_k + quad * 4]);
+
+            int32_t block_sums[4] = {};
+            q8_mma32_step(block_sums[0], block_sums[1], block_sums[2],
+                          block_sums[3], a0, a1, a2, a3, b0, b1);
+
+            // The one scale multiply per block, after the int32 accumulator, in
+            // the shipped tile's order: `sums += q * (w_scale * x_scale)`.
+            const int scale_slot = (first + slot) % q8_mma_scale_group;
+            const int column = warp * q8_small_rows + quad * 2;
+            const float first_scale = tiles.weight_scales[scale_slot][column];
+            const float second_scale =
+                tiles.weight_scales[scale_slot][column + 1];
+#pragma unroll
+            for (int token_half = 0; token_half < 2; ++token_half) {
+                const float activation_scale = tiles.activation_scales[slot]
+                                                             [group +
+                                                              token_half *
+                                                                  q8_mma_m];
+                sums[token_half][0] = __fadd_rn(
+                    sums[token_half][0],
+                    __fmul_rn(__int2float_rn(block_sums[token_half * 2]),
+                              __fmul_rn(first_scale, activation_scale)));
+                sums[token_half][1] = __fadd_rn(
+                    sums[token_half][1],
+                    __fmul_rn(__int2float_rn(block_sums[token_half * 2 + 1]),
+                              __fmul_rn(second_scale, activation_scale)));
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int token_half = 0; token_half < 2; ++token_half) {
+        const int token = token_half * q8_mma_m + group;
+        if (token < m) {
+            Out *destination =
+                y + static_cast<long>(token) *
+                        static_cast<long>(y_row_stride) +
+                y_first + n0 + warp * q8_small_rows;
+            const int column = quad * 2;
+            q8_mma_store(destination, column, sums[token_half][0]);
+            q8_mma_store(destination, column + 1, sums[token_half][1]);
+        }
+    }
+}
+
+// The four entry points: f32 and bf16 activation rows into f32 and bf16
+// products, each over the f32 and the f16 block-scale layouts the int8 family
+// ships (`dense_int8.scalesF16Enabled`).
+extern "C" __global__ void __launch_bounds__(q8_small_threads)
+gemv_q8_rows_mma32_small_f32x(const int8_t *__restrict__ w,
+                              const float *__restrict__ w_scale,
+                              const float *__restrict__ x,
+                              float *__restrict__ y, int n, int k, int m,
+                              int y_row_stride, int y_first) {
+    q8_small_tile<float, float, float>(w, w_scale, x, y, n, k, m,
+                                       y_row_stride, y_first);
+}
+
+extern "C" __global__ void __launch_bounds__(q8_small_threads)
+gemv_q8_rows_mma32_small_f32x_f16(const int8_t *__restrict__ w,
+                                  const __half *__restrict__ w_scale,
+                                  const float *__restrict__ x,
+                                  float *__restrict__ y, int n, int k, int m,
+                                  int y_row_stride, int y_first) {
+    q8_small_tile<float, float, __half>(w, w_scale, x, y, n, k, m,
+                                        y_row_stride, y_first);
+}
+
+extern "C" __global__ void __launch_bounds__(q8_small_threads)
+gemv_q8_rows_mma32_small(const int8_t *__restrict__ w,
+                         const float *__restrict__ w_scale,
+                         const __nv_bfloat16 *__restrict__ x,
+                         __nv_bfloat16 *__restrict__ y, int n, int k, int m,
+                         int y_row_stride, int y_first) {
+    q8_small_tile<__nv_bfloat16, __nv_bfloat16, float>(w, w_scale, x, y, n, k,
+                                                       m, y_row_stride,
+                                                       y_first);
+}
+
+extern "C" __global__ void __launch_bounds__(q8_small_threads)
+gemv_q8_rows_mma32_small_f16(const int8_t *__restrict__ w,
+                             const __half *__restrict__ w_scale,
+                             const __nv_bfloat16 *__restrict__ x,
+                             __nv_bfloat16 *__restrict__ y, int n, int k,
+                             int m, int y_row_stride, int y_first) {
+    q8_small_tile<__nv_bfloat16, __nv_bfloat16, __half>(w, w_scale, x, y, n,
+                                                        k, m, y_row_stride,
+                                                        y_first);
 }
 
 // ---------------------------------------------------------------------------
