@@ -178,6 +178,36 @@ pub struct MtpRound {
     pub last_token: u32,
 }
 
+/// The draft chain's output: the `k` ids the module proposed from a seed,
+/// without the verify. [`run_mtp_drafts`] runs it; the portfolio asks for it
+/// before choosing between the module's drafts and a suffix proposal (the
+/// module's first draft is the corroboration a single-occurrence suffix match
+/// needs), and verifies whichever window it picked.
+#[derive(Debug, Clone, Default)]
+pub struct MtpDrafts {
+    /// The `k` drafts the module proposed, in order.
+    pub drafts: Vec<u32>,
+    /// Wall of each draft step's module pass (tail rank's; zero on a peer) and
+    /// of each band rendezvous, in nanoseconds: `k + 1` entries each.
+    pub draft_ns: Vec<u64>,
+    pub band_ns: Vec<u64>,
+    /// The last accepted position's hidden row in `state.hyper` and the token
+    /// at that position: the next round's seed.
+    pub last_row: u32,
+    pub last_token: u32,
+}
+
+impl MtpDrafts {
+    /// Total wall of the chain's module passes and band rendezvous, in
+    /// nanoseconds.
+    pub fn elapsed_ns(&self) -> u64 {
+        self.draft_ns
+            .iter()
+            .chain(self.band_ns.iter())
+            .fold(0u64, |sum, nanos| sum.saturating_add(*nanos))
+    }
+}
+
 /// Runs one MTP round: `k + 1` draft steps from the seeded position, then
 /// [`run_round`] over `[pending, drafts..]`.
 ///
@@ -192,6 +222,37 @@ pub fn run_mtp_round(
     last_position: u32,
     k: usize,
 ) -> Result<MtpRound, RoundError> {
+    let chain = run_mtp_drafts(sequence, pending, last_row, last_token, last_position, k)?;
+    let verify = run_round(sequence, pending, &chain.drafts)?;
+    let stood = usize::try_from(verify.drafted).expect("a drafted count");
+    let mut rows = Vec::with_capacity(k + 1);
+    rows.push(pending);
+    rows.extend_from_slice(&chain.drafts);
+    Ok(MtpRound {
+        emitted: verify.emitted.clone(),
+        drafts: chain.drafts,
+        last_row: u32::try_from(stood).expect("a hidden row"),
+        last_token: rows[stood],
+        verify,
+        draft_ns: chain.draft_ns,
+        band_ns: chain.band_ns,
+    })
+}
+
+/// The MTP module's `k` drafts from a seed, without the verify.
+///
+/// Step 0 is the module-only advance over the last accepted token (`a_m`),
+/// whose sample row is the `pending` id the round already holds; steps 1..=k
+/// chain `(hidden, draft)` pairs, each a sampled step, and return the id. The
+/// verify that consumes these drafts is [`run_round`].
+pub fn run_mtp_drafts(
+    sequence: &mut Sequence<'_>,
+    pending: u32,
+    last_row: u32,
+    last_token: u32,
+    last_position: u32,
+    k: usize,
+) -> Result<MtpDrafts, RoundError> {
     assert!(
         (1..=MTP_K_MAX).contains(&k),
         "a round drafts 1..={MTP_K_MAX} ids"
@@ -221,19 +282,12 @@ pub fn run_mtp_round(
             token = id;
         }
     }
-    let verify = run_round(sequence, pending, &drafts)?;
-    let stood = usize::try_from(verify.drafted).expect("a drafted count");
-    let mut rows = Vec::with_capacity(k + 1);
-    rows.push(pending);
-    rows.extend_from_slice(&drafts);
-    Ok(MtpRound {
-        emitted: verify.emitted.clone(),
+    Ok(MtpDrafts {
         drafts,
-        last_row: u32::try_from(stood).expect("a hidden row"),
-        last_token: rows[stood],
-        verify,
         draft_ns,
         band_ns,
+        last_row,
+        last_token,
     })
 }
 

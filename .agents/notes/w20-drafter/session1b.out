@@ -1,0 +1,25 @@
+gpu-lock: acquired whole box (2026-12-22T00:36:33+00:00, busiest card 2 MiB)
+=== W20-DRAFTER session1b (window 2) start 2026-12-22T00:36:33Z
+=== tree 11fce44c4caadb1029002cdd41e6c3e93bd6d69e dirty=0
+3cdf91c2f27fa40a05867364ea35d7565c1255f6fa9bfcee771abb5d4230e902  /tmp/w20-drafter/mtp_server_throughput
+4f127ef3510a4f475dcc65750ba0b24e5fef113c543b6f2ad5bf5a89dd6f7fa9  /tmp/w20-drafter/perfbench
+--- wait for a quiet box (1-min load <= 2.0, up to 600 s)
+=== proceed load=1.37 3.12 5.88 2026-12-22T00:36:33Z
+=== warm-up: perfbench decode 6x64 load=1.37 3.12 5.88 2026-12-22T00:36:33Z
+warm exit=0
+efficiency (device 0 NVIDIA GeForce RTX 5060 Ti, median [p10, p90] over 6 windows):
+  unavailable: bytes_per_token: 0 finite value(s), a median needs 6; achieved_bytes_per_second: 0 finite value(s), a median needs 6; pct_of_hbm_roofline: 0 finite value(s), a median needs 6; pct_of_pcie_link: 0 finite value(s), a median needs 6
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.1 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+=== harness: mtp_server_throughput (5 arms x 3 prompts, auto = new policy + prompt memory) load=1.55 2.66 5.37 2026-12-22T00:38:33Z
+Terminated                 timeout 1800 env INFERNO_SHARD_LOAD=1 INFERNO_MODEL_DIR="$MODEL" INFERNO_TEST_LOG="warn,inferno_host=debug" "$OUT/mtp_server_throughput" --nocapture > "$OUT/logs/harness-trace-b.log" 2> "$OUT/logs/harness-b.log"
+harness exit=143
+24
+loaded: forward: barrier_timeout
+inferno_model_sequence_open_loaded: Kernel
+loaded: forward: barrier_timeout
+inferno_model_sequence_open_loaded: Kernel
+=== host lib (clean env) load=0.12 0.55 2.46 2026-12-22T00:53:48Z
+host-lib exit=0
+test result: ok. 228 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.10s
+=== close load=1.07 0.74 2.51 2026-12-22T00:53:56Z
+gpu-lock: released (status 0)

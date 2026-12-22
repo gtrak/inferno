@@ -91,7 +91,7 @@
 //! **The drafted decode loop (SRV-6).** Behind `[speculation]` (default off)
 //! a greedy request's decode runs speculative rounds: [`run_drafted_round`]
 //! over the four ranks as its device ([`ClusterRounds`]) — one `Round` command
-//! a suffix or plain round, one `MtpRound` command the module's draft chain and
+//! a suffix or plain round, one `MtpDrafts` command the module's draft chain and
 //! its verify — and the round's `1..=k + 1` accepted ids are streamed one
 //! [`EngineToken`] each, so the transport emits one SSE delta a token and never
 //! one a round. The portfolio (`DrafterPortfolio`) holds the history, the
@@ -123,11 +123,11 @@ use crate::cache::{
     BlockPayload, CacheBudget, CacheConfig, CacheShape, HitPlan, PrefixCache, RowBytes,
 };
 use crate::engine::drafter::{
-    DraftedRound, DrafterKind, DrafterPortfolio, MtpSeed, RoundDevice, SpeculationConfig,
-    run_drafted_round,
+    DraftedRound, DrafterKind, DrafterPortfolio, LadderMemory, MtpSeed, RoundDevice,
+    SpeculationConfig, run_drafted_round_budget,
 };
 use crate::engine::loaded::{BlockBytes, Checkpoint, OpenReport, Sequence, StepReport};
-use crate::engine::mtp::{MTP_K_MAX, MtpRound, RoundError, RoundOutcome};
+use crate::engine::mtp::{MTP_K_MAX, MtpDrafts, RoundError, RoundOutcome};
 use crate::engine::{
     Engine, EngineError, EngineToken, GenerateRequest, TOKEN_FLAG_ERROR, TOKEN_FLAG_FINAL,
     TOKEN_FLAG_FIRST, TokenSink,
@@ -583,12 +583,16 @@ impl SpecCounters {
             .as_ref()
             .map_or(round.step_ns, |verify| verify.verify_ns);
         let refill_ns = round.verify.as_ref().map_or(0, |verify| verify.refill_ns);
-        let draft_ns = round.mtp.as_ref().map_or(0, |mtp| {
-            mtp.draft_ns
-                .iter()
-                .chain(mtp.band_ns.iter())
-                .fold(0u64, |sum, nanos| sum.saturating_add(*nanos))
-        });
+        let draft_ns = round
+            .mtp
+            .as_ref()
+            .map_or(0, |mtp| {
+                mtp.draft_ns
+                    .iter()
+                    .chain(mtp.band_ns.iter())
+                    .fold(0u64, |sum, nanos| sum.saturating_add(*nanos))
+            })
+            .saturating_add(round.probe_ns);
         let depth = u64::try_from(round.drafts.len()).unwrap_or(0);
         let count = |value: usize| u64::try_from(value).unwrap_or(0);
         let stood = count(usize::try_from(drafted).unwrap_or(usize::MAX));
@@ -695,6 +699,9 @@ struct Inner {
     /// them: the transport asks [`Engine::admit_request`] before it takes a
     /// permit, and that question needs the core's block bytes.
     cache_budget: Mutex<Option<CacheBudget>>,
+    /// The prompt-scoped realized-ids table the depth ladder carries from one
+    /// request of a prompt to its next (`LadderMemory`).
+    ladder: Arc<LadderMemory>,
 }
 
 impl Inner {
@@ -711,6 +718,7 @@ impl Inner {
             stats: Stats::new(),
             thread: Mutex::new(None),
             cache_budget: Mutex::new(None),
+            ladder: Arc::new(LadderMemory::new()),
         }
     }
 
@@ -1298,9 +1306,10 @@ enum RankCommand {
     /// [`crate::engine::mtp::run_round`], the accept rule and the reject-free
     /// rollback included. An empty `drafts` is the plain one-row round.
     Round { pending: u32, drafts: Arc<[u32]> },
-    /// One MTP round: the `k + 1`-step draft chain and its verify through
-    /// [`crate::engine::mtp::run_mtp_round`].
-    MtpRound {
+    /// The MTP module's `k` drafts from a seed, without the verify
+    /// ([`crate::engine::mtp::run_mtp_drafts`]): the portfolio chooses between
+    /// these drafts and a suffix proposal before verifying.
+    MtpDrafts {
         pending: u32,
         last_row: u32,
         last_token: u32,
@@ -1370,12 +1379,8 @@ enum RankReply {
         outcome: RoundOutcome,
         position: u32,
     },
-    /// An MTP round: the draft chain, its verify and the position after it.
-    MtpRounded {
-        rank: u32,
-        round: MtpRound,
-        position: u32,
-    },
+    /// The MTP module's draft chain alone: its `k` drafts from the seed.
+    MtpDrafted { rank: u32, drafts: MtpDrafts },
     /// The draft module's KV was filled over the prompt.
     DraftPrefilled {
         rank: u32,
@@ -1756,7 +1761,7 @@ fn answer_command(
                 },
             }
         }
-        RankCommand::MtpRound {
+        RankCommand::MtpDrafts {
             pending,
             last_row,
             last_token,
@@ -1766,16 +1771,16 @@ fn answer_command(
             let Some(state) = open.as_mut() else {
                 return RankReply::Failed {
                     rank,
-                    message: "an MTP round arrived with no sequence open".to_owned(),
+                    message: "an MTP draft chain arrived with no sequence open".to_owned(),
                 };
             };
             let Ok(depth) = usize::try_from(k) else {
                 return RankReply::Failed {
                     rank,
-                    message: format!("an MTP round of {k} drafts does not fit this machine"),
+                    message: format!("an MTP chain of {k} drafts does not fit this machine"),
                 };
             };
-            match crate::engine::mtp::run_mtp_round(
+            match crate::engine::mtp::run_mtp_drafts(
                 &mut state.sequence,
                 pending,
                 last_row,
@@ -1783,14 +1788,10 @@ fn answer_command(
                 last_position,
                 depth,
             ) {
-                Ok(round) => RankReply::MtpRounded {
-                    rank,
-                    round,
-                    position: state.sequence.position(),
-                },
+                Ok(drafts) => RankReply::MtpDrafted { rank, drafts },
                 Err(error) => RankReply::Failed {
                     rank,
-                    message: format!("the MTP round was refused: {error}"),
+                    message: format!("the MTP draft chain was refused: {error}"),
                 },
             }
         }
@@ -2111,12 +2112,14 @@ fn run_open_sequence(
                 let start = position;
                 let room = inner.config.context_tokens.saturating_sub(start);
                 let max_drafts = usize::try_from(room.saturating_sub(1)).unwrap_or(0);
-                let round = match run_drafted_round(
+                let budget = policy.remaining();
+                let round = match run_drafted_round_budget(
                     &mut loop_state.device,
                     &mut loop_state.portfolio,
                     pending,
                     &mut loop_state.seed,
                     max_drafts,
+                    budget,
                 ) {
                     Ok(round) => round,
                     Err(error) => {
@@ -2135,6 +2138,16 @@ fn run_open_sequence(
                     return Err(failure);
                 }
                 inner.stats.decode_steps.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    pending,
+                    kind = ?round.kind,
+                    drafts = ?round.drafts,
+                    emitted = ?round.emitted,
+                    drafted = round.verify.as_ref().map(|verify| verify.drafted),
+                    matched = round.matched,
+                    probe_ns = round.probe_ns,
+                    "spec round"
+                );
                 inner.stats.speculation.record(&round);
                 position = loop_state.device.position();
                 for (offset, id) in round.emitted.iter().enumerate() {
@@ -2224,12 +2237,14 @@ impl RoundDevice for ClusterRounds<'_> {
         }
     }
 
-    fn mtp_round(&mut self, pending: u32, seed: MtpSeed, k: usize) -> Result<MtpRound, RoundError> {
-        match mtp_round_on_ranks(self.cluster, pending, seed, k) {
-            Ok((round, position)) => {
-                self.position = position;
-                Ok(round)
-            }
+    fn mtp_drafts(
+        &mut self,
+        pending: u32,
+        seed: MtpSeed,
+        k: usize,
+    ) -> Result<MtpDrafts, RoundError> {
+        match mtp_drafts_on_ranks(self.cluster, pending, seed, k) {
+            Ok(drafts) => Ok(drafts),
             Err(failure) => {
                 let message = failure.message.clone();
                 self.failure = Some(failure);
@@ -2309,7 +2324,11 @@ fn start_drafted<'a>(
     }
     let config = settings.portfolio();
     let mut portfolio = if settings.adaptive {
-        DrafterPortfolio::with_adaptive(config)
+        DrafterPortfolio::with_adaptive_memory(
+            config,
+            Arc::clone(&inner.ladder),
+            prompt_hash(prompt),
+        )
     } else {
         DrafterPortfolio::new(config)
     };
@@ -2325,6 +2344,17 @@ fn start_drafted<'a>(
             failure: None,
         },
     }))
+}
+
+/// The token hash that scopes the engine's ladder memory to one prompt: a
+/// FNV-1a over the prompt's ids seeded with its length. Two requests of the
+/// same prompt hash the same; a different prompt does not.
+fn prompt_hash(prompt: &[u32]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (prompt.len() as u64);
+    for id in prompt {
+        hash = (hash ^ u64::from(*id)).wrapping_mul(0x100_0000_01b3);
+    }
+    hash.max(1)
 }
 
 /// The next token: the device argmax on the greedy path, the host sampler on
@@ -2432,6 +2462,13 @@ impl StopPolicy {
             return TokenEnd::ContextLimit;
         }
         TokenEnd::Continue
+    }
+
+    /// The ids the request may still emit: `max_tokens` less the ones already
+    /// produced. A drafted round caps its drafts at `remaining - 1` so the last
+    /// round verifies only what the stream carries.
+    fn remaining(&self) -> usize {
+        (self.max_tokens as usize).saturating_sub(self.generated.len())
     }
 }
 
@@ -3178,17 +3215,17 @@ fn round_on_ranks(
     Ok((outcome, position))
 }
 
-/// One MTP round on all four ranks: the draft chain (a four-rank band
-/// rendezvous a step) and the `k + 1`-row verify. The tail's record is the
-/// round's; the peers' must have proposed and accepted the same ids.
-fn mtp_round_on_ranks(
+/// One MTP draft chain on all four ranks (a four-rank band rendezvous a step),
+/// with no verify. The tail's drafts are the chain's; the peers' must have
+/// proposed the same ids.
+fn mtp_drafts_on_ranks(
     cluster: &RankCluster,
     pending: u32,
     seed: MtpSeed,
     k: usize,
-) -> Result<(MtpRound, u32), ServeFailure> {
+) -> Result<MtpDrafts, ServeFailure> {
     let depth = u32::try_from(k).map_err(|_| ServeFailure::request("an MTP depth".to_owned()))?;
-    cluster.broadcast(RankCommand::MtpRound {
+    cluster.broadcast(RankCommand::MtpDrafts {
         pending,
         last_row: seed.last_row,
         last_token: seed.last_token,
@@ -3196,24 +3233,17 @@ fn mtp_round_on_ranks(
         k: depth,
     });
     let tail = cluster.tail();
-    let mut answers: Vec<Option<(u32, MtpRound)>> = vec![None; cluster.parties()];
+    let mut answers: Vec<Option<MtpDrafts>> = vec![None; cluster.parties()];
     let mut refused: Option<String> = None;
     for (rank, slot) in answers.iter_mut().enumerate() {
         match receive_reply(cluster, rank)? {
-            RankReply::MtpRounded {
-                rank: from,
-                round,
-                position,
-            } => {
+            RankReply::MtpDrafted { rank: from, drafts } => {
                 if from as usize != rank {
                     return Err(ServeFailure::lost(format!(
                         "rank {rank} answered as rank {from}"
                     )));
                 }
-                if !round.verify.all_finite {
-                    refused.get_or_insert(format!("rank {rank}'s MTP round was not finite"));
-                }
-                *slot = Some((position, round));
+                *slot = Some(drafts);
             }
             RankReply::Failed {
                 rank: from,
@@ -3223,7 +3253,7 @@ fn mtp_round_on_ranks(
             }
             other => {
                 return Err(ServeFailure::lost(format!(
-                    "rank {rank} answered an MTP round with {other:?}"
+                    "rank {rank} answered an MTP draft chain with {other:?}"
                 )));
             }
         }
@@ -3231,29 +3261,26 @@ fn mtp_round_on_ranks(
     if let Some(message) = refused {
         return Err(ServeFailure::request(message));
     }
-    let Some(Some((position, round))) = answers.get(tail).cloned() else {
+    let Some(Some(drafts)) = answers.get(tail).cloned() else {
         return Err(ServeFailure::lost(
-            "the tail rank answered no MTP round".to_owned(),
+            "the tail rank answered no MTP draft chain".to_owned(),
         ));
     };
     for (rank, answer) in answers.iter().enumerate() {
-        let Some((_, peer)) = answer else {
+        let Some(peer) = answer else {
             return Err(ServeFailure::lost(format!(
-                "rank {rank} answered no MTP round"
+                "rank {rank} answered no MTP draft chain"
             )));
         };
-        if peer.drafts != round.drafts || peer.emitted != round.emitted {
+        if peer.drafts != drafts.drafts {
             return Err(ServeFailure::lost(format!(
-                "rank {rank} proposed {} drafts and emitted {}, the tail {} and {}: the ranks' \
-                 sequences disagree",
+                "rank {rank} proposed {} drafts, the tail {}: the ranks' sequences disagree",
                 peer.drafts.len(),
-                peer.emitted.len(),
-                round.drafts.len(),
-                round.emitted.len()
+                drafts.drafts.len()
             )));
         }
     }
-    Ok((round, position))
+    Ok(drafts)
 }
 
 /// Fills the draft module's KV over the prompt on all four ranks and answers
@@ -3676,6 +3703,7 @@ mod tests {
                 all_finite: true,
             }),
             mtp: None,
+            probe_ns: 0,
             step_ns: 0,
             all_finite: true,
         });
@@ -3687,6 +3715,7 @@ mod tests {
             matched: 0,
             verify: None,
             mtp: None,
+            probe_ns: 0,
             step_ns: 500_000,
             all_finite: true,
         });
@@ -3765,6 +3794,7 @@ mod tests {
                 all_finite: true,
             }),
             mtp: None,
+            probe_ns: 0,
             step_ns: 0,
             all_finite: true,
         };

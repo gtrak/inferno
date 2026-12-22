@@ -1,0 +1,44 @@
+gpu-lock: acquired whole box (2026-12-22T03:13:39+00:00, busiest card 2 MiB)
+=== W20-DRAFTER session5 (gates) start 2026-12-22T03:13:39Z tree 4d0fd5e11edccc6bd8cf6b4a076cb80abb79b4ac dirty=0
+ab4356631e59cb69352e48792cde51f55684fb05cbcce5459609ed52fadf5c12  /tmp/w20-drafter/mtp_server_throughput
+4f127ef3510a4f475dcc65750ba0b24e5fef113c543b6f2ad5bf5a89dd6f7fa9  /tmp/w20-drafter/perfbench
+4f7761920e4ef5c39d51519d5997b796199c86559972e5c6ac0a3b6e36c6ca5b  /tmp/w20-drafter/mtp_verify
+8632391f4ccdd5f8d8d6b23d28167d749e36e90f6f153964c2b64a6a1021edf4  /tmp/w20-drafter/real_determinism
+--- wait for quiet box (1-min load < 2, up to 600 s)
+=== g1: perfbench decode ids + burst (6x64) load=1.74 2.34 2.01 2026-12-22T03:13:49Z
+g1 exit=0
+decode: median 1165.953 ms, p10 1165.416 ms, p90 1166.475 ms over 6 samples
+efficiency (device 0 NVIDIA GeForce RTX 5060 Ti, median [p10, p90] over 6 windows):
+  unavailable: bytes_per_token: 0 finite value(s), a median needs 6; achieved_bytes_per_second: 0 finite value(s), a median needs 6; pct_of_hbm_roofline: 0 finite value(s), a median needs 6; pct_of_pcie_link: 0 finite value(s), a median needs 6
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.1 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+=== g2: mtp_verify identity k=3, guard bands on load=1.39 1.99 1.92 2026-12-22T03:15:48Z
+g2 exit=0
+rank 0: step 53.759 ms unassisted; verify 4 rows 29.217 ms; wrong-draft verify 68.792 ms + refill 0.137 ms; digests 49 control positions, 27 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+rank 1: step 61.491 ms unassisted; verify 4 rows 36.010 ms; wrong-draft verify 75.685 ms + refill 0.104 ms; digests 49 control positions, 27 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+rank 2: step 67.695 ms unassisted; verify 4 rows 43.351 ms; wrong-draft verify 82.375 ms + refill 0.081 ms; digests 49 control positions, 27 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+rank 3: step 62.900 ms unassisted; verify 4 rows 38.069 ms; wrong-draft verify 76.311 ms + refill 0.104 ms; digests 49 control positions, 27 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 112.49s
+=== g3: real_determinism 16384 x2 load=1.89 1.97 1.92 2026-12-22T03:17:41Z
+g3 exit=0
+determinism: forward 61.899 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+determinism: forward 46.536 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+determinism: runs 0/1: 0 of 248320 logits values differ, max |d| 0.000000e0, first at None
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 459.80s
+=== g4: host lib (clean env) load=2.18 1.74 1.79 2026-12-22T03:25:21Z
+g4 exit=0
+test result: ok. 228 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.04s
+=== g5: server suite mtp_server_identity load=2.08 1.73 1.78 2026-12-22T03:25:28Z
+server mtp_server_identity exit=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 335.80s
+=== g5: server suite local_engine load=1.66 1.80 1.82 2026-12-22T03:31:12Z
+server local_engine exit=0
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 143.64s
+=== g5: server suite prefix_cache_engine load=1.71 1.84 1.84 2026-12-22T03:33:44Z
+server prefix_cache_engine exit=101
+test a_cached_prompt_reopens_through_the_engine_with_the_cold_runs_ids ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 158.92s
+=== g5: server suite prefix_cache_ttft load=3.71 2.39 2.04 2026-12-22T03:36:30Z
+server prefix_cache_ttft exit=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 597.42s
+=== close load=1.81 2.47 2.33 2026-12-22T03:46:36Z
+gpu-lock: released (status 0)

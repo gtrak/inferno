@@ -1,0 +1,16 @@
+gpu-lock: acquired whole box (2026-12-22T02:37:30+00:00, busiest card 2 MiB)
+=== W20-DRAFTER session4 (window 3 + gates) start 2026-12-22T02:37:30Z
+=== tree 7e0b72f7b452ea3ead962aaba9d18dee768c59ff dirty=0
+ab4356631e59cb69352e48792cde51f55684fb05cbcce5459609ed52fadf5c12  /tmp/w20-drafter/mtp_server_throughput
+4f127ef3510a4f475dcc65750ba0b24e5fef113c543b6f2ad5bf5a89dd6f7fa9  /tmp/w20-drafter/perfbench
+4f7761920e4ef5c39d51519d5997b796199c86559972e5c6ac0a3b6e36c6ca5b  /tmp/w20-drafter/mtp_verify
+8632391f4ccdd5f8d8d6b23d28167d749e36e90f6f153964c2b64a6a1021edf4  /tmp/w20-drafter/real_determinism
+--- wait for a quiet box (1-min load < 2, up to 600 s)
+=== proceed load=1.04 1.49 1.83 2026-12-22T02:37:30Z
+=== perfbench warm-up 1 (6x64) load=1.04 1.49 1.83 2026-12-22T02:37:30Z
+warm-1 exit=0
+  unavailable: bytes_per_token: 0 finite value(s), a median needs 6; achieved_bytes_per_second: 0 finite value(s), a median needs 6; pct_of_hbm_roofline: 0 finite value(s), a median needs 6; pct_of_pcie_link: 0 finite value(s), a median needs 6
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.1 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+=== harness attempt 1 (5 arms x 3 prompts) load=1.48 1.54 1.81 2026-12-22T02:39:28Z
+harness attempt 1 exit=0
+=== perfbench decode ids + burst (64-step ids) load=1.73 1.78 1.89 2026-12-22T02:51:49Z
