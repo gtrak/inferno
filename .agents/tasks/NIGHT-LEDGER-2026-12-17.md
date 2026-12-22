@@ -2657,3 +2657,17 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   the same shape/flags (23–28 % slower) — not prompt/clocks/plan; prime suspect by date is the f16
   dense-q8 scale default (B-RN, 12-19 20:30). **Session3 (`INFERNO_Q8_SCALES_F16=0`, ~5 min) dispatched
   as W21-PREFILLREG.** 6 of 8 arms voided on load_average; deep-slope/walk-512 are direction only.
+
+## 16:20 (12-22) — W21-ATTNDECCTX window 1+2 (lane in flight, not merged): `attn_prefill_row_fold` bit-identical — conv 25.7→27.9, struct 25.7→31.1, struct auto 25.6→36.9 t/s; **and a served-path-only +16 ms/token term found**
+
+- Landed on lane/w21-attndecctx (`b123761`): `attn_prefill_row_fold` (one block a head, 32 warps;
+  phase-one residue-class scoring into shared, same dot order / online max-rescale / warp_sum tree):
+  **312.2 vs 815.9 µs at 2,049 keys, 0 of 6,144 bytes differ**; past 4,000 28.2→22.1 ms/token (−21.6 %),
+  past ~1,049 23.2→20.1 (−13.2 %). Fixture cells (served): conv 39.0→35.9 ms/token (27.9 t/s, +8.6 %),
+  struct off/raw 39.0→32.3 (31.1, +21.1 %), struct auto 39.2→27.2 (36.9 t/s, +44.2 %, round 147→102 ms).
+- **New big term, served-path only** (§5.1): the fixture harness step is a ~39.4 ms plateau while the
+  forward's device audit is ~20 ms at small selection; refuted: row kernel, eager route readback
+  (+0.43 ms A2 off/on), expert tier (2.26 slabs/step), host-blocked copies (7.3 ms flat). ~+16 ms/token
+  unexplained on the plateau → window3 (step mean by position decile + served audit at SKIP=1200/2000)
+  will name it. That is now the largest single term in the like-for-like number.
+- Meanwhile W21-PREFILLREG's session2 is running on the lock (the B-RN prefill regression).
