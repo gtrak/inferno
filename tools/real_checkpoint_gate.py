@@ -79,7 +79,13 @@ BUILD_ZIG = CORE / "build.zig"
 #: `qualitygate --kld-t 512` (one forward per 512-token chunk instead of eight)
 #: rests on a band being the same arithmetic as the window it replaces. One load
 #: plus a 66- and a 512-token forward, 80 s measured 2026-12-08.
-RUN = ["load_conformance", "real_head_bands", "real_layers"]
+#:
+#: `vision_encode` is here because the CPU vision tower (P4) reads the
+#: checkpoint's `model.visual.*` tensors and gates them against HF's float32
+#: `Qwen3VLVisionModel`; it needs no GPU and no load into a card, only the
+#: 0.90 GB of visual tensors out of one shard: ~3 s measured 2026-12-21
+#: (W20-VISION), so it belongs in the merge check rather than NAMED_SKIP.
+RUN = ["load_conformance", "real_head_bands", "real_layers", "vision_encode"]
 
 #: Files nothing in the gate runs, with the reason and the issue that owns it.
 #:

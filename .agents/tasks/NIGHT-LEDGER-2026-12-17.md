@@ -2447,3 +2447,57 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   cherry-picked → `b17bee5`. **W20-HC8FIX dispatched**: test hc8-down on the draft MTP hyper tensors
   (draft arithmetic is verified → no KLD question) and the k=4 rows-5 penalty; flip only if A/structured
   recover.
+
+## 23:50 (12-21) — W20-DEBT merged (ff 3083d58): tech-debt sweep — 9 gemm-gemv failures + gpu-support failure fixed, tool wording, docs
+
+- C1 root cause: **not a kernel bug** — W13-STACK flipped `INFERNO_Q8_SCALES_F16` default ON (B-RN);
+  the q8 launchers migrated to the `_f16` entries but the `gemv.zig` test harness did not (packed f32
+  scale bytes while launchers read f16; strides/asserts/price formula/pinned digests all f32-layout).
+  Test-only migration + both f16/f32 digest pin tables. **`test-gemm-gemv`: 9 failed → 0 failed**
+  (70 passed, 4 skipped; same under `INFERNO_Q8_SCALES_F16=0`).
+- C2: `test-gpu-support` pre-existing `model.glue` failure fixed (test-only hunk from `244b1fe`):
+  **rc 0, 153 passed, 9 skipped, 0 failed**. test-cpu rc 0 (147 passed); host lib 215; clippy/fmt green.
+- C3: qualitygate / kld-t-sweep wording now states basalt's bar is T=3 decode-path / int8 KV.
+- C4: removed dead `INFERNO_RANKS` from FOREIGN_VARIABLES (71 entries, type matches); refreshed BACKLOG
+  (12-21 status), REFUTED/DESIGN for W19-OPTSET and W19-HC8FLIP.
+- Merged (ff). Wave B: W20-SAMP (slot-18) + W20-VISION (slot-19) dispatched; W20-MMATILE / W20-LONGCTX
+  held until Wave A frees the lock.
+
+## 00:35 (12-22) — W20-VISION merged (ff 3435587): CPU vision encoder for Flash-Next landed (host/src/vision), parity vs HF f32 tower 2.2e-5 rel RMS
+
+- New `host/src/vision/` — image decode (JPEG/PNG + data URL), smart_resize → antialias bicubic →
+  normalise → patchify (16×16, temporal 2, merge-block, (C,T,ky,kx)), the 27-block tower (patch embed,
+  48×48 pos_embed bilinear, LayerNorm, attention with axial 2-D RoPE, gelu_pytorch_tanh FFN, merger to
+  2560 with exact-erf GELU), BF16→f32 tensor load from `model.visual.*` (333 tensors, mmap), f32 GEMM
+  avx2+fma K-blocked, rayon pool; `expand_prompt` / `image_tokens` (placeholder expansion + mRoPE
+  (t,h,w) per row). Deps: image (jpeg/png), base64, rayon.
+- Tests: preprocess **max abs diff 0** vs numpy; tower 256 patches → 64×2560 **rel RMS 2.16e-5, max
+  abs 1.80e-5** vs HF Qwen3VLVisionModel f32 on the checkpoint's own tensors; mRoPE vs transformers
+  `Qwen3VLModel.get_rope_index` exact; host lib 242 pass; clippy/fmt green. Latency (contended box):
+  256 patches 0.61 s, 1,024 3.52 s, 2,304 11.33 s → recommend server cap 512×512 (262,144 px, 1,024
+  patches, ~3.5 s).
+- Remaining (~1.5 lane-nights + 1 GPU arm): core splice ABI (fillRopeTables over 3 per-row position
+  grids + `fillRopeTablesFrom`, embedding-row override in loadEmbedding*, open/append ABI, zig build
+  abi), then server wiring (chat.rs image parts → encode → expand_prompt → budget/salt/GenerateRequest);
+  design with file/function seams in `.agents/tasks/w20-vision-2026-12-21.md` §4.
+- Merged (ff). Note: W20-SAMP (slot-18), W20-DRAFTER (slot-20), W20-HC8FIX (slot-15), W20-HYPERTILE
+  (slot-16) still in flight.
+
+## 03:25 (12-22) — W20-HYPERTILE merged (0b2c7f8): hyper rows tiles (up/down/hc8-down) — Δverify k=2 −0.457, k=4 −2.105; B 105.0 → 106.79 projected
+
+- Landed (bit-identical, `f9adfcd` + `315368b`): `ew_hyper_up_bf16_rows{2,3,5}_streams4` (w_up 4×4 in
+  shared via LDG.128, 4*kRows-lane parallel epilogue; 56 regs 0 spills, 9 blk/SM; bench 19.73→16.59 /
+  21.74→17.20 / 30.96→18.91 µs), `ew_hyper_down_bf16_rows{2,3,5}` (full unroll + 3*kRows-lane
+  epilogue; 206–255 regs 0 spills; 18.19→17.15 / 19.25→17.49 / 21.93→18.94), `ew_hyper_down_hc8_rows{2,3,5}`
+  (36 blk × 3 warps, cp.async activation double buffer, 2048-B row slots, two-tile pipeline, inject row
+  staged — first build +0.81/+1.23 ms, fixed `315368b`).
+- Norm-launch fold **not taken** (can't reproduce the 256-thread block-sum tree inside a down block
+  without redundant reads; ≥3,840 extra instr/warp) → note §1.4 + REFUTED.
+- **Measured (default hc8 off)**: family rows 3 up −0.831, down −0.321; rows 2 up −0.804, down −0.136;
+  rows 5 up −3.627. Walls: **k=2 median −0.457 (3 pairs), k=1 −0.462, k=4 median −2.105**. With
+  `INFERNO_HYPER_HC8=down`: down family rows 3 −0.726, rows 5 −1.580; walls k=2 −0.667, k=4 −2.459.
+  Decode burst unchanged (+0.0065).
+- Gates: shard 35/35, identity k=3 PASS, digest dc85c99fe0092e4d ×2, ids, test-cpu 0, host lib 215.
+- **Projected served: B adaptive/auto 105.01/105.02 → 106.79 (+1.78); A 89.0 → 90.62; structured auto
+  77.74 → 80.16; fixed k=2 B 101.17 → 102.81.** Merged; conflict warning: W20-HC8FIX's overlapping
+  `ew_hyper_down_hc8_rows3/5` (slot-15, uncommitted to trunk) will conflict — pick by measured numbers.

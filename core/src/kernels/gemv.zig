@@ -4372,7 +4372,7 @@ fn launchGemvQ8RowsFoldfreeBatchedF32x(
     assert(plane_codes.bytes >= q8PlaneCodesBytes(shape, rows));
     assert(plane_scales.bytes >= q8PlaneScaleBytes(shape, rows));
     assert(weight.bytes >= @as(u64, shape.n) * shape.k);
-    assert(row_scale.bytes >= @as(u64, shape.n) * f32_bytes);
+    assert(row_scale.bytes >= @as(u64, shape.n) * dense_int8.scaleBytes());
     checkQ8OutExtent(y, y_rows, y_row_stride, y_first, shape, rows, .f32);
 
     var weight_arg = weight.pointer;
@@ -4651,7 +4651,7 @@ fn launchGemvQ8RowsFoldfreeBatched(
     assert(plane_codes.bytes >= q8PlaneCodesBytes(shape, rows));
     assert(plane_scales.bytes >= q8PlaneScaleBytes(shape, rows));
     assert(weight.bytes >= @as(u64, shape.n) * shape.k);
-    assert(row_scale.bytes >= @as(u64, shape.n) * f32_bytes);
+    assert(row_scale.bytes >= @as(u64, shape.n) * dense_int8.scaleBytes());
     checkQ8OutExtent(y, y_rows, y_row_stride, 0, shape, rows, .bf16);
 
     var weight_arg = weight.pointer;
@@ -6689,6 +6689,33 @@ const Q8RowError = struct {
     elements: u64 = 0,
 };
 
+/// Packs one converted int8 matrix into the device blob layout the running
+/// process launches: the codes followed by the block scales at
+/// `dense_int8.scaleBytes()` width. `quantiseRow` rounded the scale to f16
+/// under the f16 layout (`storedBlockScale`), so narrowing them into the blob
+/// is lossless and the bytes the kernel reads are the bytes quantised.
+fn packQ8Blob(
+    allocator: std.mem.Allocator,
+    codes: []const i8,
+    scales: []const f32,
+) ![]u8 {
+    assert(codes.len > 0);
+    assert(scales.len > 0);
+
+    const narrowed = try allocator.alloc(f16, scales.len);
+    defer allocator.free(narrowed);
+    const scale_bytes: []const u8 = if (dense_int8.scalesF16Enabled()) blk: {
+        dense_int8.narrowScales(narrowed, scales);
+        break :blk std.mem.sliceAsBytes(narrowed);
+    } else std.mem.sliceAsBytes(scales);
+    assert(scale_bytes.len == scales.len * dense_int8.scaleBytes());
+
+    const blob = try allocator.alloc(u8, codes.len + scale_bytes.len);
+    @memcpy(blob[0..codes.len], std.mem.sliceAsBytes(codes));
+    @memcpy(blob[codes.len..], scale_bytes);
+    return blob;
+}
+
 /// One int8 case's host-side operands and both f32 references.
 const PreparedQ8 = struct {
     allocator: std.mem.Allocator,
@@ -6746,11 +6773,9 @@ fn prepareQ8(
     var converted = dense_int8.Converted{};
     try dense_int8.quantise(allocator, source_bytes, shape.n, shape.k, &converted);
     defer converted.deinit(allocator);
-    const scale_bytes = std.mem.sliceAsBytes(converted.scales);
-    const blob = try allocator.alloc(u8, converted.weights.len + scale_bytes.len);
+    const blob = try packQ8Blob(allocator, converted.weights, converted.scales);
     errdefer allocator.free(blob);
-    @memcpy(blob[0..converted.weights.len], std.mem.sliceAsBytes(converted.weights));
-    @memcpy(blob[converted.weights.len..], scale_bytes);
+    assert(blob.len == shape.q8RowsBytes());
 
     const activation = try allocator.alloc(f32, @as(usize, tokens) * shape.k);
     errdefer allocator.free(activation);
@@ -6984,11 +7009,22 @@ test "the q8 bf16-activation rows kernel is word-identical at the GDN decode sha
         .{ .n = 6144, .k = 2560 },
         .{ .n = 2560, .k = 6144 },
     };
-    const expected_digests = [_]u64{
-        0x4619_ee56_f988_92bf,
-        0x8827_833e_7b13_9509,
-        0x3481_d5fd_dc1b_3161,
-    };
+    // The pinned rows are per block-scale layout: the shipped f16 layout
+    // (`INFERNO_Q8_SCALES_F16` absent) and the f32 arm (`=0`). Both pin the
+    // kernel's own words; the layout is the same switch the launcher and
+    // `prepareQ8`'s blob read.
+    const expected_digests = if (dense_int8.scalesF16Enabled())
+        [_]u64{
+            0x48e5_3559_8fd1_3c81,
+            0x122a_fef1_55d9_4bc2,
+            0xb947_3873_a038_687d,
+        }
+    else
+        [_]u64{
+            0x4619_ee56_f988_92bf,
+            0x8827_833e_7b13_9509,
+            0x3481_d5fd_dc1b_3161,
+        };
     const digests = [_]u64{
         0x00d2_0101,
         0x00d2_0102,
@@ -7077,10 +7113,16 @@ test "the q8 bf16-activation rows kernel is word-identical at the GDN decode sha
         .{ .n = 2560, .k = 640 },
         .{ .n = 2560, .k = 6144 },
     };
-    const expected_f32x = [_]u64{
-        0xfdcf_0e8b_f304_94a1,
-        0x9764_fb1b_d031_6458,
-    };
+    const expected_f32x = if (dense_int8.scalesF16Enabled())
+        [_]u64{
+            0xb4f5_7972_aa26_68ef,
+            0xcdef_a541_2903_c969,
+        }
+    else
+        [_]u64{
+            0xfdcf_0e8b_f304_94a1,
+            0x9764_fb1b_d031_6458,
+        };
     const seeds_f32x = [_]u64{ 0x00d2_0201, 0x00d2_0202 };
     var measured_f32x = [_]u64{0} ** f32x_shapes.len;
     for (f32x_shapes, seeds_f32x, 0..) |shape, seed, shape_index| {
@@ -8174,10 +8216,11 @@ fn checkQ8HeadGroupAgree(
                 .pointer = weights.pointer + @as(u64, row) * columns,
                 .bytes = @as(u64, head_rows) * columns,
             };
+            const scale_width: u64 = dense_int8.scaleBytes();
             const scales = cuda_context.DeviceBuffer{
                 .pointer = weights.pointer + prepared.codes_bytes +
-                    @as(u64, row) * blocks_per_row * f32_bytes,
-                .bytes = @as(u64, head_rows) * blocks_per_row * f32_bytes,
+                    @as(u64, row) * blocks_per_row * scale_width,
+                .bytes = @as(u64, head_rows) * blocks_per_row * scale_width,
             };
             try launchGemvQ8RowsMma32StagedF32x(
                 &harness.kernels,
@@ -8205,10 +8248,11 @@ fn checkQ8HeadGroupAgree(
                 .pointer = weights.pointer + @as(u64, row) * columns,
                 .bytes = @as(u64, span) * columns,
             };
+            const scale_width: u64 = dense_int8.scaleBytes();
             const scales = cuda_context.DeviceBuffer{
                 .pointer = weights.pointer + prepared.codes_bytes +
-                    @as(u64, row) * blocks_per_row * f32_bytes,
-                .bytes = @as(u64, span) * blocks_per_row * f32_bytes,
+                    @as(u64, row) * blocks_per_row * scale_width,
+                .bytes = @as(u64, span) * blocks_per_row * scale_width,
             };
             try launchGemvQ8RowsMma32HeadGroupF32x(
                 &harness.kernels,
@@ -8818,11 +8862,9 @@ test "the int8 tensor-core tile's throughput against the FFMA tile" {
         var converted = dense_int8.Converted{};
         try dense_int8.quantise(allocator, source_bytes, shape.n, shape.k, &converted);
         defer converted.deinit(allocator);
-        const scale_bytes = std.mem.sliceAsBytes(converted.scales);
-        const blob = try allocator.alloc(u8, converted.weights.len + scale_bytes.len);
+        const blob = try packQ8Blob(allocator, converted.weights, converted.scales);
         defer allocator.free(blob);
-        @memcpy(blob[0..converted.weights.len], std.mem.sliceAsBytes(converted.weights));
-        @memcpy(blob[converted.weights.len..], scale_bytes);
+        assert(blob.len == shape.q8RowsBytes());
 
         // A real activation, so nothing is timed on a denormal or a NaN plateau.
         const activation_elements: usize = @as(usize, point.tokens) * shape.k;
@@ -8964,12 +9006,14 @@ test "the q8 launch contract is the int8 block layout's, and its byte price" {
     const shape: Shape = .{ .n = 10240, .k = 2560 };
     try std.testing.expectEqual(@as(u32, 0), shape.k % dense_int8.block_elements);
     try std.testing.expectEqual(@as(u32, 0), shape.n % lanes_per_row);
-    // One byte per weight plus one f32 per 32: 1.125 B/element, against E4M3's
-    // 1 B plus one f32 per row. The 12.5 % of the dense set is the whole VRAM
-    // price of the format, and the arm's residency is reported from it.
+    // One byte per weight plus one scale per 32: 1.125 B/element under the f32
+    // arm and 1.0625 under the shipped f16 layout, against E4M3's 1 B plus one
+    // f32 per row. The 6.25-12.5 % of the dense set is the whole VRAM price of
+    // the format, and the arm's residency is reported from it.
     const blocks: u64 = shape.k / dense_int8.block_elements;
     try std.testing.expectEqual(
-        @as(u64, 10240) * 2560 + @as(u64, 10240) * blocks * f32_bytes,
+        @as(u64, 10240) * 2560 +
+            @as(u64, 10240) * blocks * dense_int8.scaleBytes(),
         shape.q8RowsBytes(),
     );
     try std.testing.expect(shape.q8RowsBytes() > shape.fp8RowsBytes());
@@ -11268,7 +11312,7 @@ fn checkQHeadsQ8Split(harness: *Harness, heads: u32, head_dim: u32, k: u32) !voi
             &harness.kernels,
             &harness.stream,
             &viewAfter(weights, start * @as(u64, k)),
-            &viewAfter(scales, start * blocks_per_row * f32_bytes),
+            &viewAfter(scales, start * blocks_per_row * dense_int8.scaleBytes()),
             &x,
             null,
             &eager_query,
@@ -11283,7 +11327,7 @@ fn checkQHeadsQ8Split(harness: *Harness, heads: u32, head_dim: u32, k: u32) !voi
             &harness.kernels,
             &harness.stream,
             &viewAfter(weights, (start + head_dim) * @as(u64, k)),
-            &viewAfter(scales, (start + head_dim) * blocks_per_row * f32_bytes),
+            &viewAfter(scales, (start + head_dim) * blocks_per_row * dense_int8.scaleBytes()),
             &x,
             null,
             &eager_gate,
@@ -12106,7 +12150,7 @@ fn checkQHeadsQ8SplitRows(
                 &harness.kernels,
                 &harness.stream,
                 &viewAfter(weights, start * @as(u64, k)),
-                &viewAfter(scales, start * blocks_per_row * f32_bytes),
+                &viewAfter(scales, start * blocks_per_row * dense_int8.scaleBytes()),
                 &x_row,
                 null,
                 &query_row,
@@ -12121,7 +12165,7 @@ fn checkQHeadsQ8SplitRows(
                 &harness.kernels,
                 &harness.stream,
                 &viewAfter(weights, (start + head_dim) * @as(u64, k)),
-                &viewAfter(scales, (start + head_dim) * blocks_per_row * f32_bytes),
+                &viewAfter(scales, (start + head_dim) * blocks_per_row * dense_int8.scaleBytes()),
                 &x_row,
                 null,
                 &gate_row,

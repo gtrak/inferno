@@ -141,7 +141,10 @@ bytes, which is the already-recorded reason a CUDA graph cannot be captured (48 
 **2. The 42-minute KLD is spent on basalt's *measurement conditions*, not on quality.**
 `qualitygate --kld-t <N>` is a **pure batching bound**: `per_forward`, bounded by the plan's
 `chunk_tokens`, with the scoring rule fixed ("each chunk's first N tokens are the prompt; positions
-first..=n_ctx-2 are scored"). The run used **T=66**, which is basalt's condition, and that is
+first..=n_ctx-2 are scored"). The run used **T=66**, our own prefill-path condition (`--kld-t 0`, the
+plan's logits window); basalt's 0.05568 bar was measured under a different one (100 chunks,
+T=3 verify windows through the decode path, int8 KV: INDEPENDENT-COMPARE-2026-12-17 §4), so T=66
+is the published arm quoted against their bar, not their condition. It is
 7.75x more forwards than a 512-token forward and 62x more than 4,096:
 
 | T | forwards for 51,200 tokens | expert wire/token | link time alone |

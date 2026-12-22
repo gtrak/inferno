@@ -1,0 +1,18 @@
+{
+  "source_wh": [
+    256,
+    256
+  ],
+  "resized_wh": [
+    256,
+    256
+  ],
+  "grid_thw": [
+    1,
+    16,
+    16
+  ],
+  "patch_dim": 1536,
+  "min_pixels": 65536,
+  "max_pixels": 16777216
+}

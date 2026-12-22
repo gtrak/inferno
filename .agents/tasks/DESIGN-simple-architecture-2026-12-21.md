@@ -149,8 +149,14 @@ attention module's stream — capability only).
 - A2 cold (miss gate 42.27 cold fetches/token, 64/64 retries): accepted **warm-only** by operator 12-21;
   default ON now; retry snapshot capture kept (rank 0 133.8 µs — no rollback-free correct token exists
   on a miss; dropping it would livelock on cold experts).
-- hc8: +0.001613 KLD (full, CI [+0.00076, +0.00245]), +0.001225 down-only — KLD margin spent by B-RN;
-  joint frontier being measured in W19-OPTSET. Also the **anchor question** (operator decision):
+- hc8: standalone +0.001613 KLD (full, CI [+0.00076, +0.00245]) / +0.001225 down-only on the f32-dense
+  stack. **W19-OPTSET measured the joint budget: with B-RN default ON, B-RN + hc8 `down` = 0.05522
+  (+0.00041 vs 0.05482 control, CI [−0.00067,+0.00144]) — 0.00046 inside the 0.05568 bar; B-RN + hc8
+  `both` = 0.05622 outside (CI rejects vs control) and slower verify rows 2/3/5.** W19-HC8FLIP served
+  the flip: raw/off +2.2 %, B prose flat, **A conv −23 % (88.75→68.28 adaptive, acceptance .867→.667)**, 
+  structured adaptive −6 %, verify k=4 +1.07 ms real — hc8-down perturbs the target residual while the
+  bf16 MTP draft module stays bf16. **Flip NOT merged; trunk keeps hc8 off** (W20-HC8FIX tests hc8 on the
+  draft MTP tensors). Also the **anchor question** (operator decision):
   basalt's default HF pack is DQ6_K at 0.0624 KLD (~9 % faster prose); 0.05568 is their DQ8 bench/served
   pack (IND-1 §). The T=66-prefill/bf16-KV vs their T=3-decode/int8-KV condition difference is ≤ ±0.001
   by their own paired ablations.
@@ -188,7 +194,7 @@ attention module's stream — capability only).
 | kernel fusion folds (<0.38 each) | measured & rejected (ATTNFOLD, FIXED2, BASEROOM prefetch) | +0.04 / refuted | never (below bar) |
 | qsa attention rows form | default OFF | 1-ulp, breaks warm loop | bit-identical rows attention |
 | A2 cold-miss handling | warm-only default ON | −0.435 ms/token warm | cold serving target |
-| hc8 / quality frontier | **open — W19-OPTSET** | +0.0012–0.0016 KLD standalone | its Pareto + the anchor decision |
+| hc8 / quality frontier | **measured — W19-OPTSET: B-RN + hc8 `down` = 0.05522 inside the bar; W19-HC8FLIP served it and did not merge (A −23 % via draft acceptance); trunk keeps hc8 OFF** | +0.0012–0.0016 KLD standalone; path-dependent with B-RN | W20-HC8FIX: hc8 on the draft MTP tensors / rows-5 penalty; anchor decision |
 | KV fp16/int8 | closed (bf16) | — | long-context target |
 | model adapter seam | deferred | — | before model #2 |
 

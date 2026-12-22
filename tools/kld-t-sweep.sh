@@ -3,13 +3,16 @@
 #
 # `qualitygate --kld-t` is a pure batching bound (`per_forward`, bounded by the plan's
 # `chunk_tokens`); the scoring rule is fixed at positions first..=n_ctx-2. The 100-chunk gate run uses
-# T=66 because that is basalt's measurement condition, and at 66 tokens per forward every layer
+# T=66 is **our** measurement condition (`--kld-t 0`, the plan's logits window); basalt's printed
+# 0.05568 bar was measured under a different one - 100 chunks, T=3 verify windows through the
+# decode path, int8 KV (INDEPENDENT-COMPARE-2026-12-17 §4) - so T=66 is our prefill-path arm
+# quoted against their bar, not their condition. At 66 tokens per forward every layer
 # touches most of its 512 experts to serve 66 tokens - which is why a 512-token chunk costs 24.25 s
 # and the whole run 42 minutes.
 #
 # If the KLD mean is stable across T, routine gating can run at T=4096 (62x fewer forwards, ~1.7 min
-# of link instead of ~106) and the full T=66 / 100-chunk run is reserved for the final
-# basalt-comparability verification. If it moves materially, T stays at 66 and the cost is real.
+# of link instead of ~106) and the full T=66 / 100-chunk run is reserved for the published
+# comparison figure against basalt's bar. If it moves materially, T stays at 66 and the cost is real.
 #
 # Usage: tools/kld-t-sweep.sh [chunks]   (default 25; each run is a fresh process, box held throughout)
 #
@@ -60,7 +63,7 @@ spread = max(vals) - min(vals)
 print(f"spread across T: {spread:.5f}   margin to the bar: {margin:.5f}")
 if spread < margin / 4:
     print("VERDICT: STABLE — routine gating may use T=4096; reserve T=66/100-chunk for the "
-          "basalt-comparability run")
+          "published figure against basalt's bar (their own gate is T=3 decode-path int8-KV)")
 elif spread < margin:
     print("VERDICT: STABLE WITHIN THE MARGIN — use T=512 for routine gating, T=66 before publishing")
 else:

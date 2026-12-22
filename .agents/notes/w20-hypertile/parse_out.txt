@@ -1,0 +1,139 @@
+== hyper_read family, 4-rank sums (device ms, bracketed forward) ==
+arm  k=2 rows=3 total=   4.410 norm= 0.530 down=  1.971 up=  1.912 launches(down)=97  (fam_arm_k2.log)
+    ew_hyper_down_bf16_rows3                      1.971 ms
+    ew_hyper_norm_bf16_rows                       0.530 ms
+    ew_hyper_up_bf16_rows3_streams4               1.912 ms
+    model_cast_f32_bf16                           0.004 ms
+ctl  k=2 rows=3 total=   6.430 norm= 0.951 down=  2.687 up=  2.787 launches(down)=97  (fam_ctl_k2.log)
+    ew_hyper_down_bf16_rows3                      2.687 ms
+    ew_hyper_norm_bf16_rows                       0.951 ms
+    ew_hyper_up_bf16_rows3_streams4               2.787 ms
+    model_cast_f32_bf16                           0.004 ms
+arm  k=0 rows=1 total=   8.580 norm= 0.955 down=  3.636 up=  3.605 launches(down)=194  (fam_arm_k0.log)
+    ew_argmax_pairs                               0.004 ms
+    ew_argmax_partials                            0.005 ms
+    ew_hyper_down_bf16                            3.636 ms
+    ew_hyper_norm_bf16                            0.955 ms
+    ew_hyper_up_bf16_streams4                     3.605 ms
+    gemv_q8_rows_f32_f16                          0.373 ms
+    model_cast_f32_bf16                           0.007 ms
+arm  k=1 rows=2 total=   8.830 norm= 1.008 down=  3.796 up=  3.619 launches(down)=194  (fam_arm_k1.log)
+    ew_argmax_pairs                               0.009 ms
+    ew_argmax_partials                            0.011 ms
+    ew_hyper_down_bf16_rows2                      3.796 ms
+    ew_hyper_norm_bf16_rows                       1.008 ms
+    ew_hyper_up_bf16_rows2_streams4               3.619 ms
+    gemv_q8_rows_shared_f32_f16                   0.375 ms
+    model_cast_f32_bf16                           0.007 ms
+arm  k=2 rows=3 total=   9.120 norm= 0.951 down=  3.923 up=  3.819 launches(down)=194  (fam_arm_k2.log)
+    ew_argmax_pairs                               0.011 ms
+    ew_argmax_partials                            0.018 ms
+    ew_hyper_down_bf16_rows3                      3.923 ms
+    ew_hyper_norm_bf16_rows                       0.951 ms
+    ew_hyper_up_bf16_rows3_streams4               3.819 ms
+    gemv_q8_rows_shared_f32_f16                   0.376 ms
+    model_cast_f32_bf16                           0.007 ms
+arm  k=4 rows=5 total=   9.960 norm= 0.962 down=  4.512 up=  4.048 launches(down)=194  (fam_arm_k4.log)
+    ew_argmax_pairs                               0.017 ms
+    ew_argmax_partials                            0.028 ms
+    ew_hyper_down_bf16_rows5                      4.512 ms
+    ew_hyper_norm_bf16_rows                       0.962 ms
+    ew_hyper_up_bf16_rows5_streams4               4.048 ms
+    gemv_q8_rows_shared_f32_f16                   0.386 ms
+    model_cast_f32_bf16                           0.007 ms
+ctl  k=0 rows=1 total=   8.580 norm= 0.972 down=  3.602 up=  3.619 launches(down)=194  (fam_ctl_k0.log)
+    ew_argmax_pairs                               0.004 ms
+    ew_argmax_partials                            0.005 ms
+    ew_hyper_down_bf16                            3.602 ms
+    ew_hyper_norm_bf16                            0.972 ms
+    ew_hyper_up_bf16_streams4                     3.619 ms
+    gemv_q8_rows_f32_f16                          0.373 ms
+    model_cast_f32_bf16                           0.007 ms
+ctl  k=1 rows=2 total=   9.760 norm= 0.999 down=  3.932 up=  4.423 launches(down)=194  (fam_ctl_k1.log)
+    ew_argmax_pairs                               0.008 ms
+    ew_argmax_partials                            0.011 ms
+    ew_hyper_down_bf16_rows                       3.932 ms
+    ew_hyper_norm_bf16_rows                       0.999 ms
+    ew_hyper_up_bf16_rows_streams4                4.423 ms
+    gemv_q8_rows_shared_f32_f16                   0.373 ms
+    model_cast_f32_bf16                           0.007 ms
+ctl  k=2 rows=3 total=  10.260 norm= 0.960 down=  4.244 up=  4.650 launches(down)=194  (fam_ctl_k2.log)
+    ew_argmax_pairs                               0.012 ms
+    ew_argmax_partials                            0.019 ms
+    ew_hyper_down_bf16_rows3                      4.244 ms
+    ew_hyper_norm_bf16_rows                       0.960 ms
+    ew_hyper_up_bf16_rows3_streams4               4.650 ms
+    gemv_q8_rows_shared_f32_f16                   0.375 ms
+    model_cast_f32_bf16                           0.007 ms
+ctl  k=4 rows=5 total=  13.990 norm= 0.968 down=  4.903 up=  7.675 launches(down)=194  (fam_ctl_k4.log)
+    ew_argmax_pairs                               0.016 ms
+    ew_argmax_partials                            0.026 ms
+    ew_hyper_down_bf16_rows5                      4.903 ms
+    ew_hyper_norm_bf16_rows                       0.968 ms
+    ew_hyper_up_bf16_rows_streams4                7.675 ms
+    gemv_q8_rows_shared_f32_f16                   0.386 ms
+    model_cast_f32_bf16                           0.007 ms
+arm_hc8down k=2 rows=3 total=  10.380 norm= 0.984 down=  5.188 up=  3.801 launches(down)=194  (famdown_arm_k2.log)
+    ew_argmax_pairs                               0.011 ms
+    ew_argmax_partials                            0.018 ms
+    ew_hyper_down_hc8_rows3                       5.188 ms
+    ew_hyper_norm_bf16_rows                       0.984 ms
+    ew_hyper_up_bf16_rows3_streams4               3.801 ms
+    gemv_q8_rows_shared_f32_f16                   0.375 ms
+    model_cast_f32_bf16                           0.007 ms
+arm_hc8down k=4 rows=5 total=  12.610 norm= 0.968 down=  7.148 up=  4.051 launches(down)=194  (famdown_arm_k4.log)
+    ew_argmax_pairs                               0.020 ms
+    ew_argmax_partials                            0.033 ms
+    ew_hyper_down_hc8_rows5                       7.148 ms
+    ew_hyper_norm_bf16_rows                       0.968 ms
+    ew_hyper_up_bf16_rows5_streams4               4.051 ms
+    gemv_q8_rows_shared_f32_f16                   0.383 ms
+    model_cast_f32_bf16                           0.007 ms
+ctl_hc8down k=2 rows=3 total=  10.360 norm= 0.948 down=  4.380 up=  4.621 launches(down)=194  (famdown_ctl_k2.log)
+    ew_argmax_pairs                               0.010 ms
+    ew_argmax_partials                            0.017 ms
+    ew_hyper_down_hc8_rows                        4.380 ms
+    ew_hyper_norm_bf16_rows                       0.948 ms
+    ew_hyper_up_bf16_rows3_streams4               4.621 ms
+    gemv_q8_rows_shared_f32_f16                   0.376 ms
+    model_cast_f32_bf16                           0.007 ms
+ctl_hc8down k=4 rows=5 total=  14.980 norm= 0.987 down=  5.916 up=  7.640 launches(down)=194  (famdown_ctl_k4.log)
+    ew_argmax_pairs                               0.021 ms
+    ew_argmax_partials                            0.026 ms
+    ew_hyper_down_hc8_rows                        5.916 ms
+    ew_hyper_norm_bf16_rows                       0.987 ms
+    ew_hyper_up_bf16_rows_streams4                7.640 ms
+    gemv_q8_rows_shared_f32_f16                   0.387 ms
+    model_cast_f32_bf16                           0.007 ms
+
+== arm - ctl at the same k (4-rank sums) ==
+bf16 k=0 rows=1: total +0.000  up -0.014  down +0.034  norm -0.017
+bf16 k=1 rows=2: total -0.930  up -0.804  down -0.136  norm +0.009
+bf16 k=2 rows=3: total -1.140  up -0.831  down -0.321  norm -0.009
+bf16 k=4 rows=5: total -4.030  up -3.627  down -0.391  norm -0.006
+_hc8down k=2 rows=3: total +0.020  up -0.820  down +0.808  norm +0.036
+_hc8down k=4 rows=5: total -2.370  up -3.589  down +1.232  norm -0.019
+
+== mtp_verify walls (ms, medians of 4 ranks) ==
+k=1 f1: ctl 22.060 -> arm 21.599  delta -0.462  [r0:-0.472 r1:-0.464 r2:-0.402 r3:-0.445]
+  k=1 pairs ['-0.462'] mean -0.462 median -0.462
+k=2 f1: ctl 25.642 -> arm 25.184  delta -0.457  [r0:-0.482 r1:-0.422 r2:-0.485 r3:-0.454]
+k=2 f2: ctl 25.764 -> arm 25.217  delta -0.547  [r0:-0.481 r1:-0.546 r2:-0.554 r3:-0.565]
+k=2 f3: ctl 25.794 -> arm 25.476  delta -0.318  [r0:-0.320 r1:-0.316 r2:-0.282 r3:-0.384]
+  k=2 pairs ['-0.457', '-0.547', '-0.318'] mean -0.441 median -0.457
+k=4 f1: ctl 34.665 -> arm 32.605  delta -2.060  [r0:-2.030 r1:-2.061 r2:-2.146 r3:-2.091]
+k=4 f2: ctl 34.630 -> arm 32.481  delta -2.150  [r0:-2.172 r1:-2.153 r2:-2.119 r3:-2.136]
+  k=4 pairs ['-2.060', '-2.150'] mean -2.105 median -2.105
+
+== paired decode burst (ms/64 steps) ==
+ctl: [1166.788, 1165.829] median 1166.309 = 18.2236 ms/token
+arm: [1166.206, 1167.243] median 1166.724 = 18.2301 ms/token
+paired deltas: [-0.5820000000001073, 1.4139999999999873] median +0.416 ms/64 = +0.0065 ms/token
+
+== digest / ids ==
+  determinism: forward 61.842 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+  determinism: forward 47.607 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+  determinism: runs 0/1: 0 of 248320 logits values differ, max |d| 0.000000e0, first at None
+  decode logs: 4; 1 distinct 65-id chain(s)
+    4 log(s): 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,1 ...
+  /tmp/w20-hypertile/logs/session_g2/verify_arm_k3_identity.log: 1 chain(s) ['279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237']

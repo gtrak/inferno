@@ -2722,10 +2722,15 @@ test "the decode out_proj gemv carries model_inject in the same launch" {
     const dense_int8 = @import("../weights/dense_int8.zig");
     var gemv_kernels = try gemv.Kernels.load();
     defer gemv_kernels.unload();
-    // The shipped per-32 scale layout: the fold-free arm has no row-batched
-    // FFMA form, so a test that inherited it would measure another layout.
+    // The per-32 scale layout this test's f32 scale words are written in: the
+    // fold-free arm has no row-batched FFMA form, and the default f16 block
+    // scales would read the f32 words as halves.
     dense_int8.setFoldfreeForTest(false);
-    defer dense_int8.setFoldfreeForTest(null);
+    dense_int8.setScalesF16ForTest(false);
+    defer {
+        dense_int8.setFoldfreeForTest(null);
+        dense_int8.setScalesF16ForTest(null);
+    }
     var generator = Generator{ .state = 0x51ce_9007 };
 
     // One token of the model's own `out_proj` shape class: a whole hidden row

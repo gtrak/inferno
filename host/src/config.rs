@@ -283,7 +283,7 @@ include!(concat!(env!("OUT_DIR"), "/core_variables.rs"));
 /// The generated half above cannot take a name away from this one, so the
 /// hand-maintained list shrinks only when a name's reader stops being spelled
 /// as a bare `getenv` call in `core/src`.
-const FOREIGN_VARIABLES: [(&str, &str); 73] = [
+const FOREIGN_VARIABLES: [(&str, &str); 72] = [
     (
         "layer_gaps",
         "core/src/hw/kernel_family.zig: the W13-GAP inter-launch gap census (default off)",
@@ -459,10 +459,6 @@ const FOREIGN_VARIABLES: [(&str, &str); 73] = [
     ),
     ("natural_chunk", "host/tests/real_quality.rs input"),
     (
-        "ranks",
-        "core/src/mem/placement.zig: the one-card build option (-Dranks)",
-    ),
-    (
         "pinned_slabs",
         "core/model/multi.zig: the pinned cold cache's slot count",
     ),
@@ -480,7 +476,8 @@ const FOREIGN_VARIABLES: [(&str, &str); 73] = [
     (
         "q8_scales_f16",
         "core/weights/dense_int8.zig: the Q8_0 scale-width arm (f32 -> f16, \
-         default off, W11-Q8S)",
+         default ON since W13-STACK's B-RN fix; `0`/`off`/`false` selects the \
+         f32 layout, empty/absent/any other value the f16 one)",
     ),
     ("quality_trace", "host/tests/real_quality.rs input"),
     ("route_audit", "core/model/exec.zig"),

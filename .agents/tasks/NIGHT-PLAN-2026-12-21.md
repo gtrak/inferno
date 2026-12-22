@@ -57,6 +57,8 @@ GDN a/b 0.18. Draft loop: realistic remainder <0.15/round. Raw gap after hc8: ~0
 | **C4** | refresh `BACKLOG.md` stale numbers/rows; update `REFUTED.md`/design/ledger index; audit dead env switches/probes; remove stale branch worktrees if the operator agrees | housekeeping |
 | **C5** | after the hc8 flip: record the new default digest, update REFUTED/DESIGN/env docs (`INFERNO_HYPER_HC8` default `down`), note in NIGHT-LEDGER | after W19-HC8FLIP reports |
 
+## 3b. Queued after the optimisation wave: the massive cleanup — `.agents/tasks/PLAN-cleanup-2026-12-22.md` (P0 inventory → P1 deletions → P2 structural refactors → P3 repo housekeeping).
+
 ## 4. Wave schedule (one GPU lock — lanes queue on it)
 
 - **Wave A (dispatch now):** `W20-HYPERTILE` (slot-16), `W20-DRAFTER` (slot-20), `W20-DEBT` (slot-18 —
