@@ -3113,6 +3113,14 @@ pub const Model = struct {
     /// The last spec attempt selected an expert the tier does not hold; the
     /// token is void and `retryRouteSpec` runs it again eagerly.
     route_spec_miss: bool = false,
+    /// Whether this forward took the speculative retry. The miss flag is
+    /// cleared by the retry, so the outcome audit needs its own record.
+    route_spec_retried: bool = false,
+    /// Whether the eager device-route status read this forward saw a miss.
+    /// This is the observation input for the adaptive arming policy.
+    route_eager_miss: bool = false,
+    /// Print the per-forward outcome under the existing kernel audit switch.
+    route_outcome_audit: bool = false,
     /// Bit per **local** layer that ran the no-sync device path this attempt,
     /// so the end-of-step booking calls `resolved` only for them.
     route_spec_mask: u64 = 0,
@@ -4375,6 +4383,7 @@ pub const Model = struct {
         // by the loaded sequence open (`loaded.openSequence`) before the tier
         // sizes its pool.
         self.route_speculative_enabled = routeSpeculativeEnabled();
+        self.route_outcome_audit = std.posix.getenv("INFERNO_KERNEL_AUDIT") != null;
         self.route_pairs = try self.allocator.alloc(
             u32,
             2 * tokens * self.config.num_experts_per_tok,
@@ -4544,6 +4553,8 @@ pub const Model = struct {
         self.route_spec_active = false;
         self.route_spec_attempted = false;
         self.route_spec_miss = false;
+        self.route_spec_retried = false;
+        self.route_eager_miss = false;
         self.route_spec_mask = 0;
         self.route_spec_tokens = 0;
         self.route_spec_route = null;
@@ -4638,6 +4649,20 @@ pub const Model = struct {
             assert(!self.route_audit.enabled or tokens > 1);
         }
         assert(self.state.length == past + tokens);
+        if (self.route_outcome_audit and tokens == 1) {
+            std.debug.print(
+                "route outcome rank={d} past={d} tokens={d} armed={d} retried={d} spec_miss={d} eager_miss={d}\n",
+                .{
+                    self.rank,
+                    past,
+                    tokens,
+                    @intFromBool(self.route_spec_attempted),
+                    @intFromBool(self.route_spec_retried),
+                    @intFromBool(self.route_spec_miss),
+                    @intFromBool(self.route_eager_miss),
+                },
+            );
+        }
     }
 
     /// One **walk** of the graph over at most `state.tokens_max` tokens: the
@@ -5548,6 +5573,7 @@ pub const Model = struct {
         // rank missed, so `route_spec_miss` may be false here: this rank's own
         // layers may all have hit while a peer's did not.
         assert(self.route_spec_attempted);
+        self.route_spec_retried = true;
         const points = self.route_points orelse
             return error.RouteSnapshotMissing;
         assert(points.rows >= 1 and points.slot_count > 0);
@@ -8651,6 +8677,7 @@ pub const Model = struct {
             if (self.cost.enabled) self.cost.route_ns[layer.index] += lap;
         }
         if (miss) {
+            self.route_eager_miss = true;
             // A selected expert this rank does not hold: the layer runs the
             // eager path from the top, ids and all. The resolver's table rows
             // are discarded with the layer's other scratch.
@@ -8851,6 +8878,7 @@ pub const Model = struct {
             if (self.cost.enabled) self.cost.route_ns[layer.index] += lap;
         }
         if (words[0] != 0) {
+            self.route_eager_miss = true;
             // A selected expert this rank does not hold: the layer takes the
             // eager path from the top, ids and all, exactly as the one-row
             // form does. The tables written above are discarded with the
