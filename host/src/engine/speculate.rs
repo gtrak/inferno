@@ -335,11 +335,11 @@ pub struct AdaptiveDepth {
     alpha: [f64; crate::engine::mtp::MTP_K_MAX],
     /// The deepest round the model was opened for (`mtp_rows_max - 1`).
     k_max: u32,
-    /// What a round at each draft depth actually emitted, as an EMA of the ids
-    /// (`1 + drafted`): index `depth - 1`. `measured` says whether the depth
-    /// has run at all. The chain product predicts a round from per-index
-    /// acceptances that assume the positions are independent; a depth's own
-    /// realized ids are what the escalation ladder compares against.
+    /// The most ids a round at each draft depth has emitted (`1 + drafted`):
+    /// index `depth - 1`. `measured` says whether the depth has run at all.
+    /// The chain product predicts a round from per-index acceptances that
+    /// assume the positions are independent; a depth's own realized ids are
+    /// what the escalation ladder compares against.
     realized: [f64; crate::engine::mtp::MTP_K_MAX],
     measured: [bool; crate::engine::mtp::MTP_K_MAX],
     /// Whether every draft of the last observed round stood.
@@ -385,8 +385,6 @@ impl AdaptiveDepth {
     const PRIOR_ALPHA: [f64; crate::engine::mtp::MTP_K_MAX] =
         [0.5, 0.714, 0.714, 0.714, 0.714, 0.714, 0.714, 0.714];
     const RATE: f64 = 0.25;
-    /// The realized-ids EMA's rate per depth.
-    const REALIZED_RATE: f64 = 0.5;
     /// How much a deeper round must beat the best possible rate of the shallower
     /// one before the policy spends a round on it, or keeps it (`basalt`'s
     /// `margin_` in `draft_policy.hpp`).
@@ -425,11 +423,15 @@ impl AdaptiveDepth {
             self.alpha[index] = (1.0 - Self::RATE) * self.alpha[index] + Self::RATE * observed;
         }
         // What the round actually emitted: its own id plus the drafts that
-        // stood. `drafts` is below `MTP_K_MAX` by the assert above.
+        // stood. `drafts` is below `MTP_K_MAX` by the assert above. A depth's
+        // remembered value is the **most** a round there has emitted: the
+        // ladder asks whether the depth can pay, while the chain-product base
+        // rule is what reacts to a bad position (a partial round drops the
+        // base's rolling alphas). `drafts` >= 1 by the assert above.
         let got = f64::from(drafted + 1);
         let slot = drafts - 1;
         self.realized[slot] = if self.measured[slot] {
-            (1.0 - Self::REALIZED_RATE) * self.realized[slot] + Self::REALIZED_RATE * got
+            self.realized[slot].max(got)
         } else {
             got
         };
@@ -1072,10 +1074,20 @@ mod tests {
             3,
             "a depth that came up short is not re-probed"
         );
-        // A k=3 round that emitted 2 ids (1 draft) drops the ladder to base 2.
+        // A later partial k=3 round does not lower the depth's remembered
+        // value: the ladder still prefers it over the k=2 base.
         tracker.observe(3, 1);
-        assert_eq!(plan(&tracker), 2);
-        assert_eq!(plan(&tracker), 2, "k=3 is measured and loses; no re-probe");
+        assert_eq!(
+            plan(&tracker),
+            3,
+            "the depth's remembered value is the most it emitted"
+        );
+        // A depth that has only ever come up short stays out: measured at two
+        // ids, k=3 loses to the base and is not re-probed.
+        let mut short = AdaptiveDepth::new(8);
+        short.observe(3, 1);
+        assert_eq!(plan(&short), 1);
+        assert_eq!(plan(&short), 1, "k=3 is measured and loses; no re-probe");
     }
 
     /// The configured bound caps the ladder, and a fresh tracker never jumps
