@@ -5088,8 +5088,11 @@ __device__ __forceinline__ void ew_hyper_down_rows_grouped_hc8(
             }
         }
         int at = 0;
-        uint4 raw[ew_hyper_down_rows_weight][2];
-        uint4 ahead[ew_hyper_down_rows_weight][2];
+        // `ew_chain_vectors` words a slot: the hc8 tile stages two of them and
+        // the bf16 injection rows four, so the tile buffers are the bf16 load's
+        // width for every slot.
+        uint4 raw[ew_hyper_down_rows_weight][ew_chain_vectors];
+        uint4 ahead[ew_hyper_down_rows_weight][ew_chain_vectors];
         if (at + ew_chain_tile <= hyper) {
 #pragma unroll
             for (int i = 0; i < ew_hyper_down_rows_weight; ++i) {
@@ -5152,7 +5155,7 @@ __device__ __forceinline__ void ew_hyper_down_rows_grouped_hc8(
 #pragma unroll
                 for (int i = 0; i < ew_hyper_down_rows_weight; ++i) {
 #pragma unroll
-                    for (int v = 0; v < 2; ++v) {
+                    for (int v = 0; v < ew_chain_vectors; ++v) {
                         raw[i][v] = ahead[i][v];
                     }
                 }

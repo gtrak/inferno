@@ -34,13 +34,26 @@ free -m | head -2
 meminfo
 nvidia-smi --query-gpu=index,memory.used,utilization.gpu,temperature.gpu --format=csv,noheader
 
+stamp "kernel bench: hc8 down rows identity + per-launch us (rows 3 and 5)"
+for rows in 3 5; do
+  timeout 300 env CUDA_VISIBLE_DEVICES=0 "$OUT/bench_hc8rows" 60 "$rows" \
+    > "$OUT/logs/bench-hc8rows-$rows.log" 2>&1
+  echo "bench rows=$rows exit=$?"
+  cat "$OUT/logs/bench-hc8rows-$rows.log"
+done
+if grep -q "DIFFER" "$OUT/logs/bench-hc8rows-3.log" "$OUT/logs/bench-hc8rows-5.log"; then
+  echo "BENCH IDENTITY FAILED - stopping before the model runs"
+  exit 3
+fi
+
 stamp "elementwise shard bit-identity (device 1)"
-CUDA_VISIBLE_DEVICES=1 timeout 900 "$TESTS/test_elementwise_shard" --nocapture \
+CUDA_VISIBLE_DEVICES=1 timeout 900 "$TESTS/test_elementwise_shard" \
   > "$OUT/logs/shard-elementwise.log" 2>&1
-echo "shard exit=$?"
-grep -E "hyper mix rows=|hc8 down hyper mix rows=|test result|FAIL|All .* tests passed" \
+shard_rc=$?
+echo "shard exit=$shard_rc"
+grep -E "hyper mix rows=|hc8 down hyper mix rows=|test result|FAIL|passed" \
   "$OUT/logs/shard-elementwise.log" | tail -24
-if grep -q "FAIL\|failed" "$OUT/logs/shard-elementwise.log"; then
+if [ "$shard_rc" -ne 0 ]; then
   echo "SHARD FAILED - stopping before the model runs"
   exit 3
 fi
