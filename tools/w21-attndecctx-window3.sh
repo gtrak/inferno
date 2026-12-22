@@ -8,6 +8,8 @@
 # past ~140 and ~+16 ms on the plateau. This window measures (1) where the step
 # grows, by position decile, and (2) the served step's own kernel audit on the
 # plateau, which the SKIP=400 dump missed (it landed at a ~140-key selection).
+# The audit counter is per matching one-token forward, not per token: the four
+# ranks each count one forward, so SKIP=3800/4100 lands at past ~950/~1025.
 set -u -o pipefail
 
 ROOT=/home/gary/dev/inferno/.agents/worktrees/slot-16
@@ -43,8 +45,8 @@ if [ -n "${step_bin:-}" ]; then
 fi
 git -C "$ROOT" checkout -- server/tests/mtp_fixture_throughput.rs
 
-# 2. the served audit on the plateau: a big SKIP so the recorded step sits past
-#    the growth (window 2's SKIP=400 landed at a ~140-key selection).
+# 2. the served audit on the plateau: SKIP counts four rank forwards per token,
+#    so 3800/4100 map to past ~950/~1025 of the 1054-token conv fixture.
 served_audit() { # $1 name, $2 skip
   [ "$(left)" -lt 500 ] && { echo "skip $1: budget out"; return 1; }
   stamp "served audit $1 (SKIP=$2)"
@@ -55,21 +57,26 @@ served_audit() { # $1 name, $2 skip
       "$OUT/mtp_fixture_throughput-base" --nocapture ) > "$LOGS/served-$1.log" 2>&1
   echo "served audit $1 exit=$?"
   grep -E "^kernel audit total|^kernel audit family: attn|spent only" "$LOGS/served-$1.log" | head -6 | cut -c1-220
+  audit_line=$(grep -n '^kernel audit total' "$LOGS/served-$1.log" | tail -1 | cut -d: -f1)
+  if [ -z "$audit_line" ]; then
+    echo "served audit $1: OVERSHOOT GUARD: no kernel audit dump; SKIP=$2 did not reach a recorded forward"
+    return 1
+  fi
+  if ! tail -n "+$((audit_line + 1))" "$LOGS/served-$1.log" | grep -q 'FIXTURE'; then
+    echo "served audit $1: OVERSHOOT GUARD: no FIXTURE line after audit dump at line $audit_line; SKIP=$2 is too high for this fixture"
+    return 1
+  fi
+  echo "served audit $1: position guard passed (audit line $audit_line, later FIXTURE line present)"
 }
-served_audit skip1200 1200
-served_audit skip2000 2000
+served_audit skip3800 3800
+served_audit skip4100 4100
 
-# 3. the host gap on the plateau (`INFERNO_HOST_GAP=1` prints the post-readback
-#    host table of a single-token step).
-if [ "$(left)" -gt 600 ]; then
-  stamp "served host gap (SKIP=1200)"
-  ( cd "$BASE" && timeout 1200 env INFERNO_SHARD_LOAD=1 INFERNO_MODEL_DIR="$MODEL" \
-      INFERNO_FIXTURE_DIR="$FIXTURES" INFERNO_FIXTURE_ARMS="off/raw" \
-      INFERNO_FIXTURE_ONLY="conv" INFERNO_HOST_GAP=1 \
-      INFERNO_KERNEL_AUDIT=1 INFERNO_KERNEL_AUDIT_SKIP=1200 INFERNO_KERNEL_AUDIT_TOKENS=1 \
-      "$OUT/mtp_fixture_throughput-base" --nocapture ) > "$LOGS/served-hostgap.log" 2>&1
-  echo "served host gap exit=$?"
-  grep -E "host gap|^kernel audit total" "$LOGS/served-hostgap.log" | head -30 | cut -c1-200
-fi
+# 3. The host-gap arm is deliberately dropped in this window. Its existing
+#    INFERNO_HOST_GAP=1 path aborts with `reached unreachable code` after partial
+#    tables (logs3/served-hostgap.log), and resolving that instrumentation panic
+#    would require source changes outside this measurement-only lane. The
+#    plateau kernel audit is the decisive measurement; retain the partial log as
+#    evidence rather than silently treating its aborted output as a control.
+echo "served host gap: dropped (existing instrumentation panic; see note section 8)"
 
 stamp "window3 close"
