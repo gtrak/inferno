@@ -2462,3 +2462,23 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   (12-21 status), REFUTED/DESIGN for W19-OPTSET and W19-HC8FLIP.
 - Merged (ff). Wave B: W20-SAMP (slot-18) + W20-VISION (slot-19) dispatched; W20-MMATILE / W20-LONGCTX
   held until Wave A frees the lock.
+
+## 00:35 (12-22) — W20-VISION merged (ff 3435587): CPU vision encoder for Flash-Next landed (host/src/vision), parity vs HF f32 tower 2.2e-5 rel RMS
+
+- New `host/src/vision/` — image decode (JPEG/PNG + data URL), smart_resize → antialias bicubic →
+  normalise → patchify (16×16, temporal 2, merge-block, (C,T,ky,kx)), the 27-block tower (patch embed,
+  48×48 pos_embed bilinear, LayerNorm, attention with axial 2-D RoPE, gelu_pytorch_tanh FFN, merger to
+  2560 with exact-erf GELU), BF16→f32 tensor load from `model.visual.*` (333 tensors, mmap), f32 GEMM
+  avx2+fma K-blocked, rayon pool; `expand_prompt` / `image_tokens` (placeholder expansion + mRoPE
+  (t,h,w) per row). Deps: image (jpeg/png), base64, rayon.
+- Tests: preprocess **max abs diff 0** vs numpy; tower 256 patches → 64×2560 **rel RMS 2.16e-5, max
+  abs 1.80e-5** vs HF Qwen3VLVisionModel f32 on the checkpoint's own tensors; mRoPE vs transformers
+  `Qwen3VLModel.get_rope_index` exact; host lib 242 pass; clippy/fmt green. Latency (contended box):
+  256 patches 0.61 s, 1,024 3.52 s, 2,304 11.33 s → recommend server cap 512×512 (262,144 px, 1,024
+  patches, ~3.5 s).
+- Remaining (~1.5 lane-nights + 1 GPU arm): core splice ABI (fillRopeTables over 3 per-row position
+  grids + `fillRopeTablesFrom`, embedding-row override in loadEmbedding*, open/append ABI, zig build
+  abi), then server wiring (chat.rs image parts → encode → expand_prompt → budget/salt/GenerateRequest);
+  design with file/function seams in `.agents/tasks/w20-vision-2026-12-21.md` §4.
+- Merged (ff). Note: W20-SAMP (slot-18), W20-DRAFTER (slot-20), W20-HC8FIX (slot-15), W20-HYPERTILE
+  (slot-16) still in flight.
