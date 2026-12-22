@@ -2701,3 +2701,13 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   (`real_layers.rs:1373`, routed rel_rms 1.011e-2 > 2.0e-3; same failure at `574ef64^`, I-043
   shape, identical with `INFERNO_ROUTE_SPECULATIVE=0`). All other gate steps (zig fmt/build/abi/
   test w/ guard bands, cargo fmt/build/clippy/test) were green on the 22:36 run.
+
+## 23:50 (12-22) — W21-FIXTURES2 scoreboard on merged trunk (fold + A2LONG): raw 47.61/48.20/40.47; auto 28.87/30.88/37.16
+
+- conv off/raw **47.61 t/s (21.01 ms)** vs basalt raw 60.3 (0.78-0.79x); prose **48.20 (20.75)** vs 60.6;
+  struct **40.47 (24.77)** vs 60.3 (0.66x — the context-scaling gap).
+- auto: conv **28.87** (accept 0.562, T 1.70, round 58.9 ms, verify 52.7), prose **30.88** (T 1.66),
+  struct **37.16** (T ~?); auto is 8-39 % SLOWER than its own raw arm — the multi-row verify costs
+  ~19-20 ms per marginal row against a 21 ms whole step. Basalt spec-8: 104.52 / 102.72 / 161.05.
+- PLAN-decode-gap (`da321aa`) written: L1 split-K attn rows==1 (+ KLD --kld-t 1 gate), L3 verify-row
+  amortisation, L5 base 1.3 ms. L0 ncu profile lane added (decade kernels never ncu-profiled since W16).
