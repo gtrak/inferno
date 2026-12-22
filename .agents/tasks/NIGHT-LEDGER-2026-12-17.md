@@ -2556,3 +2556,18 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   identity k=3 PASS on the candidate arm. Note + 2 REFUTED rows.
 - **Recommendation accepted: `INFERNO_HYPER_HC8` remains default OFF** (raw +2.2 % not worth A −23 %).
   Merged lane/w20-hc8fix.
+
+## 05:55 (12-22) — W20-SAMP merged (rebased, all gates): sampled speculation — 1.48×/1.63× on sampled requests (73–85 vs 52 tok/s)
+
+- `INFERNO_SAMPLED_SPEC` default OFF; a sampled + narrow request (`top_k ≤ 64`) enters the drafted loop.
+  Verify forward returns all row logits (`out_logits` nullable ABI), drafter sample-row q likewise;
+  drawn proposal keeps d with prob min(1, p(d)/q(d)) else residual max(p−q,0); fixed proposal (suffix /
+  seeded) compared to the row's own draw (unassisted stream id-for-id); 3 SplitMix64 streams per seed;
+  `distribution(row)` narrow top-k insertion 0.241 ms vs 18.4 ms full sort.
+- Merged cleanly after conflict resolution with DRAFTER (both sides kept in local.rs; sampled arm caps
+  drafts by max_drafts.min(budget−1)).
+- **Merged-tree window: unassisted 52.42 → seeded compare 77.75 tok/s; unseeded drawn 85.18 tok/s =
+  1.48× / 1.63×.** `mtp_server_sampled` PASS twice (identity 6/6 text-and-token); host lib 263;
+  test-cpu; digest dc85c99fe0092e4d ×2; ids; mtp_verify k=3 PASS; mtp_server_identity PASS.
+- Caveat: default chat (temp 1.0, top_p 1.0, no top_k) is wide → unassisted; support check after the
+  row is the follow-up. `DrafterPortfolio::choose()` still used for sampled rows (DRAFTER design kept).
