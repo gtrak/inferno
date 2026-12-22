@@ -1,0 +1,30 @@
+gpu-lock: acquired whole box (2026-12-21T23:50:36+00:00, busiest card 2 MiB)
+device NVIDIA GeForce RTX 5060 Ti, 36 SMs; bf16 6.55 MB, hc8 3.48 MB
+bf16 rows 2:
+  ship         18.19 us    360.2 GB/s equal
+  grp_u2       17.15 us    382.1 GB/s equal
+hc8 rows 2 (inject-free 320 rows):
+  h_ship       14.69 us    236.9 GB/s equal
+  h_ung2       15.21 us    229.0 GB/s equal
+  h_f32_2      22.78 us    152.8 GB/s equal
+  h_raw2       23.23 us    149.9 GB/s equal
+  h_stg2       15.45 us    225.4 GB/s equal
+bf16 rows 3:
+  ship         19.25 us    340.4 GB/s equal
+  grp_u3       17.49 us    374.6 GB/s equal
+hc8 rows 3 (inject-free 320 rows):
+  h_ship       19.95 us    174.5 GB/s equal
+  h_ung3       18.52 us    188.0 GB/s equal
+  h_f32_3      20.02 us    173.9 GB/s equal
+  h_raw3       16.09 us    216.3 GB/s equal
+  h_stg3       15.53 us    224.2 GB/s equal
+bf16 rows 5:
+  ship         21.93 us    298.8 GB/s equal
+  grp_u5       18.94 us    345.9 GB/s equal
+hc8 rows 5 (inject-free 320 rows):
+  h_ship       26.57 us    131.0 GB/s equal
+  h_ung5       53.45 us     65.1 GB/s equal
+  h_f32_5      22.20 us    156.8 GB/s equal
+  h_raw5       31.13 us    111.8 GB/s equal
+  h_stg5        0.87 us   4019.7 GB/s DIFFER
+gpu-lock: released (status 0)

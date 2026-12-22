@@ -1,0 +1,41 @@
+== gates summary (arm f9adfcd / arm2 tip) ==
+27/35 kernels.elementwise.test.the row-batched hyper mix is bit-identical to the one-token split, row for row...  hyper mix rows=1: bit-identical to 1 one-token splits
+  hyper mix rows=2: bit-identical to 2 one-token splits
+  hyper mix rows=3: bit-identical to 3 one-token splits
+  hyper mix rows=5: bit-identical to 5 one-token splits
+  hyper mix rows=9: bit-identical to 9 one-token splits
+28/35 kernels.elementwise.test.the hc8 row-batched hyper mix is bit-identical to the one-token split at the verify depths...  hc8 rows=2 inject=true: bit-identical to 2 one-token splits
+  hc8 rows=3 inject=true: bit-identical to 3 one-token splits
+  hc8 rows=3 inject=false: bit-identical to 3 one-token splits
+  hc8 rows=5 inject=true: bit-identical to 5 one-token splits
+All 35 tests passed.
+rank 0: step 81.059 ms unassisted; verify 4 rows 29.428 ms; wrong-draft verify 91.606 ms + refill 0.139 ms; digests 25 control positions, 13 round(s) checked; ids [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237]
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 105.05s
+determinism: forward 61.842 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+determinism: forward 47.607 s (16384 tokens), device top-1 279, ROW-DIGEST dc85c99fe0092e4d
+determinism: runs 0/1: 0 of 248320 logits values differ, max |d| 0.000000e0, first at None
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 457.59s
+27/35 kernels.elementwise.test.the row-batched hyper mix is bit-identical to the one-token split, row for row...  hyper mix rows=1: bit-identical to 1 one-token splits
+  hyper mix rows=2: bit-identical to 2 one-token splits
+  hyper mix rows=3: bit-identical to 3 one-token splits
+  hyper mix rows=5: bit-identical to 5 one-token splits
+  hyper mix rows=9: bit-identical to 9 one-token splits
+28/35 kernels.elementwise.test.the hc8 row-batched hyper mix is bit-identical to the one-token split at the verify depths...  hc8 rows=2 inject=true: bit-identical to 2 one-token splits
+  hc8 rows=3 inject=true: bit-identical to 3 one-token splits
+  hc8 rows=3 inject=false: bit-identical to 3 one-token splits
+  hc8 rows=5 inject=true: bit-identical to 5 one-token splits
+All 35 tests passed.
+decode ids (65): 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,2480
+decode ids (65): 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,2480
+decode ids (65): 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,2480
+decode ids (65): 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,2480
+decode ids (65): 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,2480
+decode ids (65): 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,2480
+decode ids (host thread: route readback 0 us per forward over 0 copies (0 us each, 0 us/layer over this rank's 10 layers x 1 slices: 0 copy + 0 wait), moe lap 322 us, 5 host copy barriers (5000 per 1000 tokens)
+decode ids (65): 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,2480
+decode ids (65): 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,2480
+decode ids (65): 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,2480
+decode ids (65): 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,2480
+decode ids (host thread: route readback 0 us per forward over 0 copies (0 us each, 0 us/layer over this rank's 10 layers x 1 slices: 0 copy + 0 wait), moe lap 339 us, 5 host copy barriers (5000 per 1000 tokens)
+decode ids (65): 279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,248045,248046,198,248045,248045,248046,198,248045,248046,198,248045,248046,198,248045,248046,198,248045,2480
+decode ids (    copy site positions: 1 copies, 0 KiB, 1000 per 1000 tokens, 1 barriers, 13 us a copy (3 copy + 10 wait), 13000 us blocked per 1000 tokens
