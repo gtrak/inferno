@@ -45,6 +45,15 @@ const lanes_per_row: u32 = 8;
 /// Output rows covered by one block (`gemv_rows_per_block`).
 const rows_per_block: u32 = 32;
 
+/// Output rows one block of the **wave-aligned** shared-band rows entry covers
+/// (`gemv_q8_rows_f32x_shared_rows2_8`): one warp, `warp_threads /
+/// lanes_per_row` (four) rows a warp per layer and two layers a lane, so
+/// `2 * (warp_threads / lanes_per_row)` = eight rows a block. It is the 64-row
+/// block's own body at a grid that fills the card - see the launcher.
+pub const shared_rows_span: u32 = 2 * (warp_threads / lanes_per_row);
+/// Threads per block of that entry: the one warp the span is sized for.
+pub const shared_rows_threads: u32 = warp_threads;
+
 /// Warps per block of the decode split of `gemv_nvfp4_f32`
 /// (`gemv_split_warps`), and the output rows that covers. The split's only
 /// difference from the full-width kernel is these two numbers: the per-row
@@ -278,6 +287,17 @@ pub const q8_mma_rows: u32 = 64;
 pub const q8_mma_tokens: u32 = 64;
 pub const q8_mma_stage_k: u32 = dense_int8.block_elements;
 const q8_mma_threads: u32 = 128;
+
+/// The **small-N** int8 tile's numbers (`q8_small_*` in `kernels/gemv.cu`):
+/// the verify's `k + 1` rows. 16 token rows (one `m16` A-tile) x 8 output rows
+/// a warp x 2 warps = **16 output rows a block**, so `n` 2,560 is a 160-block
+/// grid instead of the 64-row tile's 40. `q8_small_stage_k` is the contraction
+/// width one stage of loads covers (four 32-element blocks).
+pub const q8_small_rows: u32 = 8;
+pub const q8_small_block_rows: u32 = 16;
+pub const q8_small_tokens: u32 = 16;
+pub const q8_small_stage_k: u32 = 128;
+const q8_small_threads: u32 = 64;
 
 /// Warps in `gemv_q8_quantize_rows_bf16`'s block (`q8_quantize_warps` in
 /// `kernels/gemv.cu`): one warp per 32-element block, four per thread block.
@@ -589,6 +609,14 @@ pub const Kernels = struct {
     /// `gemv_q8_rows_f32x_shared_rows2_f16`: the same kernel over f16 block
     /// scales (`dense_int8.scalesF16Enabled`).
     q8_rows_f32x_shared_rows2_f16: kernel.Function,
+    /// `gemv_q8_rows_f32x_shared_rows2_8`: the same body at the **wave-aligned**
+    /// grid - one warp and eight output rows a block (`rows_per_block` 8), so
+    /// `n` 2,560 is 320 blocks over 36 SMs instead of 40. Every word is the
+    /// 64-row entry's.
+    q8_rows_f32x_shared_rows2_8: kernel.Function,
+    /// `gemv_q8_rows_f32x_shared_rows2_8_f16`: the same kernel over f16 block
+    /// scales (`dense_int8.scalesF16Enabled`).
+    q8_rows_f32x_shared_rows2_8_f16: kernel.Function,
     /// `gemv_q8_rows_f32x_split`: the split grid of the f32-activation rows
     /// form - `split_rows_per_block` (eight) output rows a block on a 64-thread
     /// block, for a small `n` whose full-width grid leaves SMs idle.
@@ -668,6 +696,18 @@ pub const Kernels = struct {
     /// `gemv_q8_rows_mma32_headgroup_batched_f32x_f16`: the same kernel over f16 block scales, the
     /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
     q8_rows_mma32_headgroup_batched_f32x_f16: kernel.Function,
+    /// The **small-N** tile: 16 token rows x 8 output rows a warp, for the
+    /// verify's 2..9 rows (`INFERNO_Q8_ROWS_MMA`). Same arithmetic and same
+    /// `Q8_1` activation as the prefill tile, re-tiled; its products are
+    /// bit-identical to `gemv_q8_rows_mma32_staged(_f32x)` on the same rows.
+    q8_rows_mma32_small_f32x: kernel.Function,
+    /// `gemv_q8_rows_mma32_small_f32x_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_mma32_small_f32x_f16: kernel.Function,
+    q8_rows_mma32_small: kernel.Function,
+    /// `gemv_q8_rows_mma32_small_f16`: the same kernel over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
+    q8_rows_mma32_small_f16: kernel.Function,
     /// The **fold-free** arm: one int32 accumulator over the whole `k` and one
     /// scale multiply at the end, over the per-row layout
     /// (`dense_int8.foldfreeEnabled`). It changes the dense weights' arithmetic
@@ -754,6 +794,8 @@ pub const Kernels = struct {
             .q8_rows_f32x_f16 = try module.function("gemv_q8_rows_f32x_f16"),
             .q8_rows_f32x_shared_rows2 = try module.function("gemv_q8_rows_f32x_shared_rows2"),
             .q8_rows_f32x_shared_rows2_f16 = try module.function("gemv_q8_rows_f32x_shared_rows2_f16"),
+            .q8_rows_f32x_shared_rows2_8 = try module.function("gemv_q8_rows_f32x_shared_rows2_8"),
+            .q8_rows_f32x_shared_rows2_8_f16 = try module.function("gemv_q8_rows_f32x_shared_rows2_8_f16"),
             .q8_rows_f32x_split = try module.function("gemv_q8_rows_f32x_split"),
             .q8_rows_f32x_split_f16 = try module.function("gemv_q8_rows_f32x_split_f16"),
             .q8_qsplit_f32x = try module.function("gemv_q8_qsplit_f32x"),
@@ -786,6 +828,10 @@ pub const Kernels = struct {
             .q8_rows_mma32_batched_f16 = try module.function("gemv_q8_rows_mma32_batched_f16"),
             .q8_rows_mma32_headgroup_batched_f32x = try module.function("gemv_q8_rows_mma32_headgroup_batched_f32x"),
             .q8_rows_mma32_headgroup_batched_f32x_f16 = try module.function("gemv_q8_rows_mma32_headgroup_batched_f32x_f16"),
+            .q8_rows_mma32_small_f32x = try module.function("gemv_q8_rows_mma32_small_f32x"),
+            .q8_rows_mma32_small_f32x_f16 = try module.function("gemv_q8_rows_mma32_small_f32x_f16"),
+            .q8_rows_mma32_small = try module.function("gemv_q8_rows_mma32_small"),
+            .q8_rows_mma32_small_f16 = try module.function("gemv_q8_rows_mma32_small_f16"),
             .q8_rows_foldfree_batched_f32x = try module.function("gemv_q8_rows_foldfree_batched_f32x"),
             .q8_rows_foldfree_batched_f32x_f16 = try module.function("gemv_q8_rows_foldfree_batched_f32x_f16"),
             .q8_rows_foldfree_batched = try module.function("gemv_q8_rows_foldfree_batched"),
@@ -3452,12 +3498,20 @@ pub fn launchGemvQ8RowsF32x(
     try launchQ8Injected(q8Function(&kernels.q8_rows_f32x, &kernels.q8_rows_f32x_f16), stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, inject, false);
 }
 
-/// Launches `gemv_q8_rows_f32x_shared_rows2`: the weight-once rows form of the
+/// Launches `gemv_q8_rows_f32x_shared_rows2_8`: the weight-once rows form of the
 /// f32-activation int8 GEMV over `rows` (2..`shared_tokens_max`) activation
-/// rows, two output rows a lane. The block covers 64 output rows (the grid's
-/// row axis is `gridRows(shape.n, 2 * rows_per_block)`), and every written
-/// word is `launchGemvQ8RowsF32x`'s row for row (`the shared-band rows2 f32x
-/// gemv is bit-identical to the row-batched launch`).
+/// rows, two output rows a lane, at the **wave-aligned grid**: one warp (32
+/// threads) and `shared_rows_span` (eight) output rows a block, so `n` 2,560 is
+/// 320 blocks over a 36-SM card instead of 40.
+///
+/// The 256-thread entry's 64-row block puts that `n` on 1.1 blocks a SM and
+/// lands at 50 % of the 474.3 GB/s ceiling; the same body at the smaller block
+/// measures 1.21-1.30x on `o_proj` (2560x6144) and the shared expert's `down`
+/// (2560x640) at rows 2/3/5 (`bench_grid`, eight cold matrices), every word the
+/// row-batched launch's (`the shared-band rows2 f32x gemv is bit-identical to
+/// the row-batched launch` covers both entries). It is a grid change and
+/// nothing else: the arithmetic, the eight lanes a row and the accumulator are
+/// the 256-thread entry's, body for body.
 pub fn launchGemvQ8RowsF32xSharedRows2(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -3498,9 +3552,9 @@ pub fn launchGemvQ8RowsF32xSharedRows2(
     };
     assert(parameters.len == 9);
 
-    try q8Function(&kernels.q8_rows_f32x_shared_rows2, &kernels.q8_rows_f32x_shared_rows2_f16).launch(
-        .{ 1, gridRows(shape.n, rows_per_block * 2), 1 },
-        .{ block_threads, 1, 1 },
+    try q8Function(&kernels.q8_rows_f32x_shared_rows2_8, &kernels.q8_rows_f32x_shared_rows2_8_f16).launch(
+        .{ 1, gridRows(shape.n, shared_rows_span), 1 },
+        .{ shared_rows_threads, 1, 1 },
         0,
         stream.handle,
         parameters[0..],
@@ -4325,6 +4379,148 @@ pub fn launchGemvQ8RowsMma32HeadGroupF32x(
     try q8Function(&kernels.q8_rows_mma32_headgroup_batched_f32x, &kernels.q8_rows_mma32_headgroup_batched_f32x_f16).launch(
         .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
         .{ q8_mma_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// The switch for the **small-N** int8 tile: `INFERNO_Q8_ROWS_MMA`, the
+/// verify's `k + 1`-row dense q8 projections.
+pub const q8_rows_mma_variable = "INFERNO_Q8_ROWS_MMA";
+
+/// Whether the verify-rows dense q8 projections take the small-N int8 tile
+/// instead of the FFMA rows forms (`gemv_q8_rows_shared*` /
+/// `gemv_q8_rows_f32x*`).
+///
+/// **Default OFF.** The tile is the same arithmetic as the prefill int8 tile but
+/// its activation operand is `Q8_1`-quantised where the FFMA rows kernels read
+/// the f32/BF16 row itself, so it is an arithmetic change and owes the KLD arm
+/// this variable exists for. Unset, empty or `0` keeps the shipped FFMA forms.
+pub fn q8RowsMmaEnabled() bool {
+    const value = std.posix.getenv(q8_rows_mma_variable) orelse return false;
+    return value.len > 0 and !std.mem.eql(u8, value, "0");
+}
+
+/// Whether the small-N tile can cover this shape at this row count: `rows` in
+/// the verify's range, `n` a whole number of the block's output rows and `k` a
+/// whole number of its stages.
+pub fn q8SmallTileServes(shape: Shape, rows: u32) bool {
+    assert(shape.n > 0 and shape.k > 0);
+    assert(rows > 0);
+    return q8RowsMmaEnabled() and rows <= q8_small_tokens and
+        shape.n % q8_small_block_rows == 0 and shape.k % q8_small_stage_k == 0;
+}
+
+/// Launches `gemv_q8_rows_mma32_small_f32x`: the small-N int8 tile over **f32**
+/// activation rows, into f32 products.
+///
+/// The activation operand is `Q8_1`-quantised inside the tile
+/// (`q8_small_stage`), so this is **not** the FFMA rows form's product and
+/// carries the prefill int8 arm's activation-quantisation error. Its own
+/// arithmetic is the shipped prefill tile's and its products are bit-identical
+/// to `gemv_q8_rows_mma32_staged_f32x` on the same rows - the gate in this file
+/// asserts that word for word.
+///
+/// `rows` is 2..`q8_small_tokens` (the verify's `k + 1`); one tile covers them
+/// all, so the grid's y axis is 1 and there is no row table.
+pub fn launchGemvQ8RowsMmaSmallF32x(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_f32);
+    assert(rows > 0 and rows <= q8_small_tokens);
+    assert(shape.n % q8_small_block_rows == 0);
+    assert(shape.k % q8_small_stage_k == 0);
+    assert(y_row_stride >= y_first + shape.n);
+    checkQ8OutExtent(y, null, y_row_stride, y_first, shape, rows, .f32);
+
+    var weight_arg = weight.pointer;
+    var scale_arg = block_scale.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var first_arg: c_int = @intCast(y_first);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+    };
+    assert(parameters.len == 9);
+
+    try q8Function(&kernels.q8_rows_mma32_small_f32x, &kernels.q8_rows_mma32_small_f32x_f16).launch(
+        .{ gridRows(shape.n, q8_small_block_rows), 1, 1 },
+        .{ q8_small_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_q8_rows_mma32_small`: the same tile over **BF16** activation
+/// rows into BF16 products - the GDN `in_proj_qkv`, `in_proj_z` and `out_proj`
+/// form that `gemv_q8_rows_shared` serves today.
+pub fn launchGemvQ8RowsMmaSmall(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
+    assert(rows > 0 and rows <= q8_small_tokens);
+    assert(shape.n % q8_small_block_rows == 0);
+    assert(shape.k % q8_small_stage_k == 0);
+    assert(y_row_stride >= y_first + shape.n);
+    checkQ8OutExtent(y, null, y_row_stride, y_first, shape, rows, .bf16);
+
+    var weight_arg = weight.pointer;
+    var scale_arg = block_scale.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var first_arg: c_int = @intCast(y_first);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+    };
+    assert(parameters.len == 9);
+
+    try q8Function(&kernels.q8_rows_mma32_small, &kernels.q8_rows_mma32_small_f16).launch(
+        .{ gridRows(shape.n, q8_small_block_rows), 1, 1 },
+        .{ q8_small_threads, 1, 1 },
         0,
         stream.handle,
         parameters[0..],
@@ -8830,6 +9026,303 @@ fn checkQ8StagedPlaneSwap(harness: *Harness, shape: Shape, tokens: u32) !void {
     try std.testing.expect(!std.mem.eql(u8, planes[0], planes[1]));
 }
 
+/// Launches the shipped **64-row** K-32 int8 tile directly at `rows`, so the
+/// small tile's gate can hold itself to that tile's words at the verify's row
+/// counts: the dispatcher's launcher keeps the `rows >= q8_mma_tokens` contract
+/// of a whole tile (the fold-free head arm at 50 rows is the one other caller,
+/// and it has its own launcher).
+fn launchQ8RowsMma64Entry(
+    harness: *Harness,
+    shape: Shape,
+    rows: u32,
+    f32_function: *const kernel.Function,
+    f16_function: *const kernel.Function,
+    weights: *const cuda_context.DeviceBuffer,
+    scales: *const cuda_context.DeviceBuffer,
+    plane_codes: *const cuda_context.DeviceBuffer,
+    plane_scales: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    row_stride: u32,
+) !void {
+    assert(rows > 0);
+    assert(shape.n % q8_mma_rows == 0);
+    var weight_arg = weights.pointer;
+    var scale_arg = scales.pointer;
+    var plane_arg = plane_codes.pointer;
+    var plane_scale_arg = plane_scales.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = 0;
+    var y_rows_arg: u64 = 0;
+    var stride_arg: c_int = @intCast(row_stride);
+    var first_arg: c_int = 0;
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&plane_arg),
+        @ptrCast(&plane_scale_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+    };
+    assert(parameters.len == 12);
+    try q8Function(f32_function, f16_function).launch(
+        .{ gridRows(shape.n, q8_mma_rows), 1, 1 },
+        .{ q8_mma_threads, 1, 1 },
+        0,
+        harness.stream.handle,
+        parameters[0..],
+    );
+}
+
+/// One shape and row count through the **small-N** int8 tile and the 64-row
+/// staged tile on the same plane: the tiling is a grid and a staging change of
+/// one arithmetic, so every word must be the 64-row tile's, not merely close to
+/// it.
+fn checkQ8SmallTileAgrees(harness: *Harness, shape: Shape, tokens: u32) !void {
+    const allocator = std.testing.allocator;
+    assert(tokens > 0 and tokens <= q8_small_tokens);
+    assert(shape.n % q8_small_block_rows == 0);
+    assert(shape.n % q8_mma_rows == 0);
+    assert(shape.k % q8_small_stage_k == 0);
+
+    var weights_random = std.Random.DefaultPrng.init(0x0200_1000 + shape.n * 31 + tokens);
+    var activation_random = std.Random.DefaultPrng.init(0x0200_5000 + shape.n * 31 + tokens);
+    var prepared = try prepareQ8(
+        allocator,
+        shape,
+        tokens,
+        weights_random.random(),
+        activation_random.random(),
+    );
+    defer prepared.deinit();
+
+    const columns: usize = shape.k;
+    const blocks: usize = columns / dense_int8.block_elements;
+    const elements: usize = @as(usize, tokens) * shape.n;
+    const plane_codes = try allocator.alloc(i8, @as(usize, tokens) * columns);
+    defer allocator.free(plane_codes);
+    const plane_scales = try allocator.alloc(f32, @as(usize, tokens) * blocks);
+    defer allocator.free(plane_scales);
+    fillQ8Plane(prepared.activation, shape, tokens, plane_codes, plane_scales);
+    const code_bytes = std.mem.sliceAsBytes(plane_codes).len;
+    const plane_host = try allocator.alloc(u8, code_bytes + std.mem.sliceAsBytes(plane_scales).len);
+    defer allocator.free(plane_host);
+    @memcpy(plane_host[0..code_bytes], std.mem.sliceAsBytes(plane_codes));
+    @memcpy(plane_host[code_bytes..], std.mem.sliceAsBytes(plane_scales));
+
+    const weights = try upload(&harness.stream, prepared.blob);
+    defer weights.free();
+    const scales = viewAfter(weights, prepared.codes_bytes);
+    const plane = try upload(&harness.stream, plane_host);
+    defer plane.free();
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(prepared.activation));
+    defer x.free();
+    const out_bytes = allocBytes(@as(u64, elements) * f32_bytes);
+    const staged = try cuda_context.DeviceBuffer.allocate(out_bytes);
+    defer staged.free();
+    const small = try cuda_context.DeviceBuffer.allocate(out_bytes);
+    defer small.free();
+
+    try launchQ8RowsMma64Entry(
+        harness,
+        shape,
+        tokens,
+        &harness.kernels.q8_rows_mma32_batched_f32x,
+        &harness.kernels.q8_rows_mma32_batched_f32x_f16,
+        &weights,
+        &scales,
+        &viewAfter(plane, 0),
+        &viewAfter(plane, code_bytes),
+        &staged,
+        shape.n,
+    );
+    try launchGemvQ8RowsMmaSmallF32x(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &scales,
+        &x,
+        &small,
+        shape.n,
+        0,
+        shape,
+        tokens,
+    );
+    try harness.stream.synchronize();
+
+    const reference = try allocator.alloc(f32, elements);
+    defer allocator.free(reference);
+    try download(&harness.stream, &staged, std.mem.sliceAsBytes(reference));
+    const measured = try allocator.alloc(f32, elements);
+    defer allocator.free(measured);
+    try download(&harness.stream, &small, std.mem.sliceAsBytes(measured));
+
+    var differing: u64 = 0;
+    var magnitude: f32 = 0.0;
+    for (reference, measured) |expected, value| {
+        magnitude = @max(magnitude, @abs(expected));
+        differing += @intFromBool(@as(u32, @bitCast(expected)) !=
+            @as(u32, @bitCast(value)));
+    }
+    std.debug.print(
+        "  small int8 tile {d}x{d} rows {d}: {d}/{d} words differ from the 64-row tile\n",
+        .{ shape.n, shape.k, tokens, differing, elements },
+    );
+    try std.testing.expect(magnitude > 0.0);
+    try std.testing.expectEqual(@as(u64, 0), differing);
+}
+
+/// The same claim for the **BF16** entry point (`gemv_q8_rows_mma32_small`), the
+/// GDN projections' form: BF16 activation rows in, BF16 products out.
+fn checkQ8SmallTileBf16Agrees(harness: *Harness, shape: Shape, tokens: u32) !void {
+    const allocator = std.testing.allocator;
+    assert(tokens > 0 and tokens <= q8_small_tokens);
+    assert(shape.n % q8_small_block_rows == 0);
+    assert(shape.n % q8_mma_rows == 0);
+    assert(shape.k % q8_small_stage_k == 0);
+
+    var weights_random = std.Random.DefaultPrng.init(0x0200_9000 + shape.n * 31 + tokens);
+    var activation_random = std.Random.DefaultPrng.init(0x0200_d000 + shape.n * 31 + tokens);
+    var prepared = try prepareQ8(
+        allocator,
+        shape,
+        tokens,
+        weights_random.random(),
+        activation_random.random(),
+    );
+    defer prepared.deinit();
+
+    // The activation the kernels read is the f32 row rounded to BF16, so the
+    // plane is quantised from that same widened value.
+    const columns: usize = shape.k;
+    const blocks: usize = columns / dense_int8.block_elements;
+    const elements: usize = @as(usize, tokens) * shape.k;
+    const activation_words = try allocator.alloc(u16, elements);
+    defer allocator.free(activation_words);
+    const widened = try allocator.alloc(f32, elements);
+    defer allocator.free(widened);
+    for (prepared.activation, activation_words, widened) |value, *word, *restored| {
+        word.* = quant.f32_to_bf16(value);
+        restored.* = quant.bf16_to_f32(word.*);
+    }
+    const plane_codes = try allocator.alloc(i8, @as(usize, tokens) * columns);
+    defer allocator.free(plane_codes);
+    const plane_scales = try allocator.alloc(f32, @as(usize, tokens) * blocks);
+    defer allocator.free(plane_scales);
+    fillQ8Plane(widened, shape, tokens, plane_codes, plane_scales);
+    const code_bytes = std.mem.sliceAsBytes(plane_codes).len;
+    const plane_host = try allocator.alloc(u8, code_bytes + std.mem.sliceAsBytes(plane_scales).len);
+    defer allocator.free(plane_host);
+    @memcpy(plane_host[0..code_bytes], std.mem.sliceAsBytes(plane_codes));
+    @memcpy(plane_host[code_bytes..], std.mem.sliceAsBytes(plane_scales));
+
+    const weights = try upload(&harness.stream, prepared.blob);
+    defer weights.free();
+    const scales = viewAfter(weights, prepared.codes_bytes);
+    const plane = try upload(&harness.stream, plane_host);
+    defer plane.free();
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(activation_words));
+    defer x.free();
+    const out_elements: usize = @as(usize, tokens) * shape.n;
+    const out_bytes = allocBytes(@as(u64, out_elements) * bf16_bytes);
+    const staged = try cuda_context.DeviceBuffer.allocate(out_bytes);
+    defer staged.free();
+    const small = try cuda_context.DeviceBuffer.allocate(out_bytes);
+    defer small.free();
+
+    try launchQ8RowsMma64Entry(
+        harness,
+        shape,
+        tokens,
+        &harness.kernels.q8_rows_mma32_batched,
+        &harness.kernels.q8_rows_mma32_batched_f16,
+        &weights,
+        &scales,
+        &viewAfter(plane, 0),
+        &viewAfter(plane, code_bytes),
+        &staged,
+        shape.n,
+    );
+    try launchGemvQ8RowsMmaSmall(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &scales,
+        &x,
+        &small,
+        shape.n,
+        0,
+        shape,
+        tokens,
+    );
+    try harness.stream.synchronize();
+
+    const reference = try allocator.alloc(u16, out_elements);
+    defer allocator.free(reference);
+    try download(&harness.stream, &staged, std.mem.sliceAsBytes(reference));
+    const measured = try allocator.alloc(u16, out_elements);
+    defer allocator.free(measured);
+    try download(&harness.stream, &small, std.mem.sliceAsBytes(measured));
+
+    var differing: u64 = 0;
+    var magnitude: u16 = 0;
+    for (reference, measured) |expected, value| {
+        magnitude = @max(magnitude, expected);
+        differing += @intFromBool(expected != value);
+    }
+    std.debug.print(
+        "  small int8 bf16 tile {d}x{d} rows {d}: {d}/{d} words differ from the 64-row tile\n",
+        .{ shape.n, shape.k, tokens, differing, out_elements },
+    );
+    try std.testing.expect(magnitude > 0);
+    try std.testing.expectEqual(@as(u64, 0), differing);
+}
+
+// The small tile is the 64-row staged tile's product word for word over the
+// verify's own row counts, and its switch is the one variable it names.
+test "the small int8 tile is the staged tile's product word for word" {
+    try std.testing.expectEqualStrings("INFERNO_Q8_ROWS_MMA", q8_rows_mma_variable);
+    if (std.posix.getenv(q8_rows_mma_variable) == null) {
+        try std.testing.expect(!q8RowsMmaEnabled());
+    }
+
+    var harness = try Harness.open();
+    defer harness.close();
+
+    // The exports are loaded and are not the 64-row tile's: a cubin whose
+    // exports were missed would fall through to a name the harness already had.
+    try std.testing.expectEqualStrings(
+        "gemv_q8_rows_mma32_small_f32x",
+        std.mem.span(harness.kernels.q8_rows_mma32_small_f32x.name),
+    );
+    try std.testing.expectEqualStrings(
+        "gemv_q8_rows_mma32_small",
+        std.mem.span(harness.kernels.q8_rows_mma32_small.name),
+    );
+    try std.testing.expect(harness.kernels.q8_rows_mma32_small_f32x.handle !=
+        harness.kernels.q8_rows_mma32_staged_f32x.handle);
+
+    // The verify's own row counts - 2, 3, 5 and the 9 a `k = 8` window
+    // verifies - at a shape whose 64-row reference is one tile, and at a wider
+    // BF16-activation one.
+    const rows_cases = [_]u32{ 2, 3, 5, 9 };
+    for (rows_cases) |tokens| {
+        try checkQ8SmallTileAgrees(&harness, .{ .n = 64, .k = 256 }, tokens);
+        try checkQ8SmallTileBf16Agrees(&harness, .{ .n = 128, .k = 256 }, tokens);
+    }
+    // One row as well: the tile's mask is the same one at a `decodeForm(1)`
+    // forward, and the rows forms keep their own launch there.
+    try checkQ8SmallTileAgrees(&harness, .{ .n = 256, .k = 640 }, 1);
+}
+
 test "the int8 tensor-core tile's throughput against the FFMA tile" {
     if (!benchMode()) return error.SkipZigTest;
 
@@ -11939,12 +12432,76 @@ fn checkQ8RowsF32xSplitAgrees(harness: *Harness, shape: Shape, rows: u32) !void 
     try std.testing.expectEqual(@as(usize, 0), differing);
 }
 
-/// Byte-for-byte comparison of `gemv_q8_rows_f32x_shared_rows2` against the
-/// row-batched `launchGemvQ8RowsF32x` it replaces at the wide shapes' row
-/// counts (rows 2..=`shared_tokens_max`), into a padded row stride at a
-/// nonzero `y_first`.
+/// Launches one **named** shared-band rows entry (`rows2` or `rows2_8`)
+/// directly at `rows` - the gate that pins both grids needs a row count the
+/// dispatcher never sends them (`rows` 1 keeps the row-batched launch), and the
+/// dispatcher's launcher asserts its own `rows > 1` contract.
+fn launchQ8RowsF32xSharedEntry(
+    harness: *Harness,
+    shape: Shape,
+    rows: u32,
+    span: u32,
+    threads: u32,
+    f32_function: *const kernel.Function,
+    f16_function: *const kernel.Function,
+    weights: *const cuda_context.DeviceBuffer,
+    scales: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    row_stride: u32,
+    y_first: u32,
+) !void {
+    assert(rows > 0 and rows <= shared_tokens_max);
+    assert(span > 0 and threads > 0);
+    var weight_arg = weights.pointer;
+    var scale_arg = scales.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var stride_arg: c_int = @intCast(row_stride);
+    var first_arg: c_int = @intCast(y_first);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+    };
+    assert(parameters.len == 9);
+    try q8Function(f32_function, f16_function).launch(
+        .{ 1, gridRows(shape.n, span), 1 },
+        .{ threads, 1, 1 },
+        0,
+        harness.stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Byte-for-byte comparison of a shared-band rows entry against the
+/// row-batched `launchGemvQ8RowsF32x` it stands in for, into a padded row stride
+/// at a nonzero `y_first`. `span` 0 launches through the dispatcher's own
+/// launcher (`gemv_q8_rows_f32x_shared_rows2_8`); anything else launches the
+/// named pair directly at that span and thread count.
 fn checkQ8RowsF32xSharedRows2Agrees(harness: *Harness, shape: Shape, rows: u32) !void {
-    assert(rows > 1 and rows <= shared_tokens_max);
+    return checkQ8RowsF32xSharedSpanAgrees(harness, shape, rows, 0, 0, null, null);
+}
+
+fn checkQ8RowsF32xSharedSpanAgrees(
+    harness: *Harness,
+    shape: Shape,
+    rows: u32,
+    span: u32,
+    threads: u32,
+    f32_function: ?*const kernel.Function,
+    f16_function: ?*const kernel.Function,
+) !void {
+    assert(rows > 0 and rows <= shared_tokens_max);
     assert(shape.n > 0 and shape.k > 0);
     assert(shape.n % 8 == 0);
 
@@ -11990,18 +12547,36 @@ fn checkQ8RowsF32xSharedRows2Agrees(harness: *Harness, shape: Shape, rows: u32) 
         rows,
         null,
     );
-    try launchGemvQ8RowsF32xSharedRows2(
-        &harness.kernels,
-        &harness.stream,
-        &weights,
-        &scales,
-        &x,
-        &shared,
-        row_stride,
-        y_first,
-        shape,
-        rows,
-    );
+    if (f32_function) |function| {
+        try launchQ8RowsF32xSharedEntry(
+            harness,
+            shape,
+            rows,
+            span,
+            threads,
+            function,
+            f16_function.?,
+            &weights,
+            &scales,
+            &x,
+            &shared,
+            row_stride,
+            y_first,
+        );
+    } else {
+        try launchGemvQ8RowsF32xSharedRows2(
+            &harness.kernels,
+            &harness.stream,
+            &weights,
+            &scales,
+            &x,
+            &shared,
+            row_stride,
+            y_first,
+            shape,
+            rows,
+        );
+    }
     try harness.stream.synchronize();
 
     const expected = try allocator.alloc(f32, @intCast(@as(u64, rows) * row_stride));
@@ -12037,14 +12612,42 @@ test "the shared-band rows2 f32x gemv is bit-identical to the row-batched launch
     defer harness.close();
 
     try std.testing.expectEqualStrings(
+        "gemv_q8_rows_f32x_shared_rows2_8",
+        std.mem.span(harness.kernels.q8_rows_f32x_shared_rows2_8.name),
+    );
+    try std.testing.expectEqualStrings(
         "gemv_q8_rows_f32x_shared_rows2",
         std.mem.span(harness.kernels.q8_rows_f32x_shared_rows2.name),
     );
     // The verify's wide shapes (the shared expert's down and the indexed
-    // attention's o_proj are both n = 2,560) and a partial last 64-row block.
-    try checkQ8RowsF32xSharedRows2Agrees(&harness, .{ .n = 2560, .k = 256 }, 2);
-    try checkQ8RowsF32xSharedRows2Agrees(&harness, .{ .n = 2560, .k = 256 }, 3);
-    try checkQ8RowsF32xSharedRows2Agrees(&harness, .{ .n = 2560, .k = 256 }, 5);
+    // attention's o_proj are both n = 2,560) at every row count the dispatcher
+    // sends them, and a band that does not fill the last block.
+    for ([_]u32{ 2, 3, 5, 9 }) |rows| {
+        try checkQ8RowsF32xSharedRows2Agrees(&harness, .{ .n = 2560, .k = 256 }, rows);
+        // The 64-row entry the eight-row grid replaced, word for word, at the
+        // same rows: the two grids are pinned to each other and to the
+        // row-batched launch.
+        try checkQ8RowsF32xSharedSpanAgrees(
+            &harness,
+            .{ .n = 2560, .k = 256 },
+            rows,
+            rows_per_block * 2,
+            block_threads,
+            &harness.kernels.q8_rows_f32x_shared_rows2,
+            &harness.kernels.q8_rows_f32x_shared_rows2_f16,
+        );
+        // One row - the decode step, which keeps the row-batched launch and
+        // never reaches either entry - still has to produce the same words.
+        try checkQ8RowsF32xSharedSpanAgrees(
+            &harness,
+            .{ .n = 2560, .k = 256 },
+            1,
+            shared_rows_span,
+            shared_rows_threads,
+            &harness.kernels.q8_rows_f32x_shared_rows2_8,
+            &harness.kernels.q8_rows_f32x_shared_rows2_8_f16,
+        );
+    }
     try checkQ8RowsF32xSharedRows2Agrees(&harness, .{ .n = 648, .k = 64 }, 9);
 }
 

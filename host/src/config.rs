@@ -474,6 +474,14 @@ const FOREIGN_VARIABLES: [(&str, &str); 72] = [
     ),
     ("probe_repeats", "core/bench/main.zig"),
     (
+        "q8_rows_mma",
+        "core/kernels/gemv.zig: the small-N int8 dense tile for the verify's \
+         2..9 rows (read through `q8_rows_mma_variable`, default OFF - its \
+         activation is Q8_1-quantised, so it is an arithmetic arm; W20-MMATILE \
+         measured it at 0.36-0.79x of the FFMA rows forms and nothing \
+         dispatches to it by default)",
+    ),
+    (
         "q8_scales_f16",
         "core/weights/dense_int8.zig: the Q8_0 scale-width arm (f32 -> f16, \
          default ON since W13-STACK's B-RN fix; `0`/`off`/`false` selects the \

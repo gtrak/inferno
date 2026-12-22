@@ -13406,6 +13406,28 @@ pub const Model = struct {
             );
         } else {
             assert(tokens < gemv.tile_tokens);
+            // The small-N int8 tile first (`INFERNO_Q8_ROWS_MMA`, default off):
+            // the same rows the FFMA shared-band and split forms below serve,
+            // on the tensor pipe at the verify's own shape. Its activation is
+            // `Q8_1`-quantised inside the tile, which is the arm's KLD cost.
+            if (tokens > 1 and tokens <= gemv.shared_tokens_max and
+                self.decodeForm(tokens) and inject_record == null and
+                gemv.q8SmallTileServes(shape, tokens))
+            {
+                try gemv.launchGemvQ8RowsMmaSmallF32x(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    codes,
+                    scales,
+                    x,
+                    out,
+                    row_stride,
+                    first,
+                    shape,
+                    tokens,
+                );
+                return;
+            }
             // At the verify's row counts a **wide `n`** shares the weight row
             // across the batch instead: two output rows a lane over the weight
             // read once (`launchGemvQ8RowsF32xSharedRows2`). The decode step
@@ -16840,6 +16862,30 @@ pub const Model = struct {
                         destination,
                         null,
                         row_width,
+                        shape,
+                        tokens,
+                    );
+                } else if (tokens > 1 and tokens <= gemv.shared_tokens_max and
+                    self.decodeForm(tokens) and inject_record == null and
+                    gemv.q8SmallTileServes(shape, tokens))
+                {
+                    // **The small-N int8 tile** (`INFERNO_Q8_ROWS_MMA`, default
+                    // off) over the same rows the FFMA shared form below
+                    // serves: one `m16n8k32` A-tile of 16 token rows and 16
+                    // output rows a block, so the verify's 2..9 rows run the
+                    // tensor pipe at their own shape instead of an FFMA decode.
+                    // Its activation operand is `Q8_1`-quantised inside the tile,
+                    // which is what the switch's KLD arm is owed for; the codes
+                    // and the fold are the prefill tile's.
+                    try gemv.launchGemvQ8RowsMmaSmall(
+                        &self.gemv_kernels,
+                        &self.ple.stream,
+                        &matrix.codes,
+                        &matrix.scales,
+                        x,
+                        destination,
+                        row_width,
+                        0,
                         shape,
                         tokens,
                     );
