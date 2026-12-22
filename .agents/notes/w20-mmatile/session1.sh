@@ -18,6 +18,15 @@ timeout 600 "$OUT/bench_small" 100 > "$LOGS/bench_small.log" 2>&1
 echo "bench exit=$?"
 cat "$LOGS/bench_small.log"
 
+stamp "compile + run bench_grid (is the room a grid problem instead?)"
+timeout 900 /usr/local/cuda-13.2/bin/nvcc -gencode arch=compute_120a,code=sm_120a -O3 \
+  -D__CUDA_ARCH_SPECIFIC__ -o "$OUT/bench_grid" \
+  "$ROOT/.agents/notes/w20-mmatile/bench_grid.cu" > "$LOGS/bench_grid_build.log" 2>&1
+echo "bench_grid build exit=$?"
+timeout 600 "$OUT/bench_grid" 100 > "$LOGS/bench_grid.log" 2>&1
+echo "bench_grid exit=$?"
+cat "$LOGS/bench_grid.log"
+
 stamp "gemm-gemv shard (kernels.gemv. incl. the small-tile word-identity test)"
 timeout 2400 /usr/lib/zig0.14/bin/zig build test-gemm-gemv > "$LOGS/gemv_shard.log" 2>&1
 echo "shard exit=$?"
