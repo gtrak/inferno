@@ -78,7 +78,7 @@ off trunk `cfaa437`, 2026-12-22. **New harness** `server/tests/mtp_fixture_throu
 |---|---|---|---|
 | 1 | 11:19:20 → 12:08:05 | perfbench warm-up 6×64 @4,096 (18.1 ms/token, exit 0), plan probe 6×4 @8,320 (18.0 ms, exit 0), then the harness | harness **cut by its 2,700 s timeout** after `off/raw`, `off/sampled` and `auto/conv`; exit 124 |
 | 2 | 12:09:38 → 12:49:57 | perfbench warm-up 6×64 @4,096 (exit 0); **perfbench decode on conv's own ids** (64 steps, 18.2 ms); `auto`/struct; `adaptive` all three; the `off/raw` conv control | everything ran except the control, whose engine load **aborted** (`barrier_timeout` in the load warm-up, exit 134) |
-| 3 | queued 12:51:15 | the `auto`/prose cell + the `off/raw` conv control + a perfbench 128/512-step curve | **blocked**: another lane (slot-20, `w20-longctx`) held the box lock; see §5 |
+| 3 | queued 12:51:15, **cancelled 13:04** | the `auto`/prose cell + the `off/raw` conv control + a perfbench 128/512-step curve | **blocked**: another lane (slot-20, `w20-longctx`, `--scenario stream --context 262144`) held the box lock for 13 min and was still running; the queue was cancelled so a finished lane does not hold the box. Script kept for a follow-up (§5.1) |
 
 Binaries: window-1 harness `845c228f3c793fa463e30618b6d26df3a46ffa01726532fdcd2e39db62ecc817`
 (head `41774d2`), window-2/3 harness
