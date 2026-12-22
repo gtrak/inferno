@@ -1,0 +1,9 @@
+efficiency (device 0 NVIDIA GeForce RTX 5060 Ti, median [p10, p90] over 6 windows):
+  unavailable: bytes_per_token: 0 finite value(s), a median needs 6; achieved_bytes_per_second: 0 finite value(s), a median needs 6; pct_of_hbm_roofline: 0 finite value(s), a median needs 6; pct_of_pcie_link: 0 finite value(s), a median needs 6
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.2 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+/tmp/w21-likeforlike/logs/warm.log:decode: median 1165.110 ms, p10 1164.691 ms, p90 1165.843 ms over 6 samples
+/tmp/w21-likeforlike/logs/warm.log:  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.1 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+/tmp/w21-likeforlike/logs/probe8320.log:decode: median 75.073 ms, p10 74.819 ms, p90 75.395 ms over 6 samples
+/tmp/w21-likeforlike/logs/probe8320.log:  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.0 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+/tmp/w21-likeforlike/logs/s2-warm.log:decode: median 1166.415 ms, p10 1165.397 ms, p90 1171.013 ms over 6 samples
+/tmp/w21-likeforlike/logs/s2-warm.log:  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.1 ms; residual hop 0.0 ms (0.0 ms of it waiting)
