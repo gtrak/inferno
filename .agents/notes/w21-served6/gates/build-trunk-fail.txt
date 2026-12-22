@@ -1,0 +1,47 @@
+W21-SERVED6: trunk eec900c does not compile (observed 2026-12-22T06:45:48Z)
+
+$ cargo build --workspace --release
+   Compiling inferno-host v0.1.0 (.../slot-15/host)
+error[E0308]: mismatched types
+   |
+   = note: expected array `[(&'static str, &'static str); 72]`
+              found array `[(&'static str, &'static str); 74]`
+help: consider specifying the actual array length
+   |
+286 - const FOREIGN_VARIABLES: [(&str, &str); 72] = [
+286 + const FOREIGN_VARIABLES: [(&str, &str); 74] = [
+   |
+error: could not compile `inferno-host` (lib) due to 1 previous error
+
+Repair: commit 8e2125a, the length annotation only (72 -> 74).
+
+FIRST-PARENT CHAIN from eec900c, `const FOREIGN_VARIABLES: [(&str,&str); N]`
+annotation vs the number of `( "name"` entries inside the block.  The two
+merges that broke the count were invisible to a textual conflict: each side was
+consistent on its own (72 and 72) with a DIFFERENT new entry.
+
+  8d79e8b  2026-12-21 21:26  Merge lane/w19-optset   ann 71  n=72  +['hyper_hc8']        MISMATCH  (repaired by b17bee5)
+  b17bee5  2026-12-21 23:33  W19-HC8FLIP: repair merged trunk 0e9935b's two broken ...  ann 72  n=72
+  42c23d6  2026-12-21 23:49  W20-DEBT C4: housekeeping - dead env entry                ann 71  n=71  -['ranks']
+  e5d7d21  2026-12-22 05:21  Merge lane/w20-hc8fix    ann 72  n=72  +['hyper_hc8_draft']  ok
+  f5c76e5  2026-12-22 05:52  Merge lane/w20-samp      ann 72  n=73  +['sampled_spec']     MISMATCH  <- first break
+  0d68f3e  2026-12-22 05:52  night ledger 05:55 W20-SAMP merged                        ann 72  n=73  MISMATCH
+  865d4d4  2026-12-22 06:43  Merge lane/w20-mmatile   ann 72  n=74  +['q8_rows_mma']     MISMATCH  <- second
+  eec900c  2026-12-22 06:43  night ledger 06:45 W20-MMATILE merged                     ann 72  n=74  MISMATCH
+  8e2125a  2026-12-22 06:47  W21-SERVED6: trunk build repair (72 -> 74)                ann 74  n=74  ok
+
+The two sides of the breaking merges:
+  2aa90ec (trunk before SAMP)   ann 72  n=72   contains hyper_hc8_draft, not sampled_spec
+  20173bf (lane/w20-samp)       ann 72  n=72   contains sampled_spec,   not hyper_hc8_draft
+  f5c76e5 (merge)               ann 72  n=73   contains BOTH  -> one too few
+  0d68f3e (trunk before MMATILE) ann 72 n=73
+  a03a21c (lane/w20-mmatile)    ann 72  n=72   contains q8_rows_mma
+  865d4d4 (merge)               ann 72  n=74   contains all three -> two too few
+
+Entry sets are clean throughout: 74 distinct names at eec900c and no duplicate
+= 71 at 5ab5f46 - `ranks` (W20-DEBT C4) + `hyper_hc8` + `hyper_hc8_draft` +
+`sampled_spec` + `q8_rows_mma`.  Nothing was dropped by a merge; only the count.
+An identical break happened at 8d79e8b (W19-OPTSET merge) and was repaired by
+b17bee5 four hours earlier - the pattern is a merge of two branches that each
+bump the same hand-maintained count.
+

@@ -1,0 +1,39 @@
+== decode lines ==
+off                        A (24 tok): TTFT   522.1 ms  TPOT   18.2 ms  decode  55.05 tok/s  (load 1.48)
+off                        B (24 tok): TTFT   535.4 ms  TPOT   18.2 ms  decode  55.01 tok/s  (load 1.45)
+off               structured (32 tok): TTFT   435.4 ms  TPOT   19.1 ms  decode  52.35 tok/s  (load 1.47)
+mtp k=2                    A (24 tok): TTFT   554.8 ms  TPOT   11.8 ms  decode  84.92 tok/s  (load 1.54)
+mtp k=2                    B (24 tok): TTFT   569.2 ms  TPOT    9.5 ms  decode 105.26 tok/s  (load 1.53)
+mtp k=2           structured (32 tok): TTFT   664.6 ms  TPOT   14.1 ms  decode  70.85 tok/s  (load 2.11)
+mtp k=2 adaptive           A (24 tok): TTFT   555.5 ms  TPOT   11.0 ms  decode  90.68 tok/s  (load 1.80)
+mtp k=2 adaptive           B (24 tok): TTFT   569.3 ms  TPOT    9.4 ms  decode 106.94 tok/s  (load 1.75)
+mtp k=2 adaptive  structured (32 tok): TTFT   665.1 ms  TPOT   14.1 ms  decode  70.89 tok/s  (load 1.67)
+auto                       A (24 tok): TTFT   557.1 ms  TPOT   10.1 ms  decode  99.19 tok/s  (load 1.48)
+auto                       B (24 tok): TTFT   571.5 ms  TPOT    9.3 ms  decode 107.24 tok/s  (load 1.41)
+auto              structured (32 tok): TTFT   669.0 ms  TPOT   11.2 ms  decode  89.18 tok/s  (load 1.36)
+off (bracket)              A (24 tok): TTFT   522.8 ms  TPOT   18.2 ms  decode  55.04 tok/s  (load 1.20)
+off (bracket)              B (24 tok): TTFT   536.0 ms  TPOT   18.2 ms  decode  54.93 tok/s  (load 1.24)
+off (bracket)     structured (32 tok): TTFT   435.6 ms  TPOT   19.1 ms  decode  52.38 tok/s  (load 1.38)
+
+== timed counters ==
+mtp k=2 A timed counters: rounds 60 (10.00/req), drafts 114, accepted 78, emitted 138, accept 0.684, depth 1.90, T_stream 2.300, T_count 2.300, T_model 2.371, round 27.08 ms, draft/rd 2.78 ms, verify/rd 24.16 ms, refills 24 (0.103 ms), draft prefill 178.9 ms, suffix rounds 0/60; depth rounds k1=6 k2=54; positions p1=48/60=0.800 p2=30/42=0.714
+mtp k=2 B timed counters: rounds 48 (8.00/req), drafts 96, accepted 90, emitted 138, accept 0.938, depth 2.00, T_stream 2.875, T_count 2.875, T_model 2.875, round 27.31 ms, draft/rd 2.89 ms, verify/rd 24.42 ms, refills 6 (0.102 ms), draft prefill 184.5 ms, suffix rounds 0/48; depth rounds k2=48; positions p1=48/48=1.000 p2=42/48=0.875
+mtp k=2 structured timed counters: rounds 84 (14.00/req), drafts 168, accepted 102, emitted 186, accept 0.607, depth 2.00, T_stream 2.214, T_count 2.214, T_model 2.214, round 31.26 ms, draft/rd 3.15 ms, verify/rd 27.88 ms, refills 48 (0.104 ms), draft prefill 1360.2 ms, suffix rounds 0/84; depth rounds k2=84; positions p1=66/84=0.786 p2=36/66=0.545
+mtp k=2 adaptive A timed counters: rounds 60 (10.00/req), drafts 90, accepted 78, emitted 138, accept 0.867, depth 1.50, T_stream 2.300, T_count 2.300, T_model 2.600, round 25.36 ms, draft/rd 2.34 ms, verify/rd 22.86 ms, refills 12 (0.103 ms), draft prefill 179.1 ms, suffix rounds 0/60; depth rounds k1=30 k2=30; positions p1=48/60=0.800 p2=30/30=1.000
+mtp k=2 adaptive B timed counters: rounds 48 (8.00/req), drafts 90, accepted 90, emitted 138, accept 1.000, depth 1.88, T_stream 2.875, T_count 2.875, T_model 3.000, round 26.88 ms, draft/rd 2.77 ms, verify/rd 23.96 ms, refills 0 (0.000 ms), draft prefill 184.9 ms, suffix rounds 0/48; depth rounds k1=6 k2=42; positions p1=48/48=1.000 p2=42/42=1.000
+mtp k=2 adaptive structured timed counters: rounds 90 (15.00/req), drafts 144, accepted 96, emitted 186, accept 0.667, depth 1.60, T_stream 2.067, T_count 2.067, T_model 2.333, round 29.15 ms, draft/rd 2.66 ms, verify/rd 26.27 ms, refills 30 (0.104 ms), draft prefill 1360.9 ms, suffix rounds 0/90; depth rounds k1=36 k2=54; positions p1=72/90=0.800 p2=24/36=0.667
+auto A timed counters: rounds 48 (8.00/req), drafts 102, accepted 90, emitted 138, accept 0.882, depth 2.12, T_stream 2.875, T_count 2.875, T_model 3.250, round 28.98 ms, draft/rd 3.03 ms, verify/rd 25.77 ms, refills 12 (0.105 ms), draft prefill 178.0 ms, suffix rounds 0/48; depth rounds k1=18 k2=6 k3=24; positions p1=36/48=0.750 p2=30/30=1.000 p3=24/24=1.000
+auto B timed counters: rounds 48 (8.00/req), drafts 90, accepted 90, emitted 138, accept 1.000, depth 1.88, T_stream 2.875, T_count 2.875, T_model 3.000, round 26.81 ms, draft/rd 2.74 ms, verify/rd 24.08 ms, refills 0 (0.000 ms), draft prefill 185.2 ms, suffix rounds 0/48; depth rounds k1=6 k2=42; positions p1=48/48=1.000 p2=42/42=1.000
+auto structured timed counters: rounds 60 (10.00/req), drafts 150, accepted 126, emitted 186, accept 0.840, depth 2.50, T_stream 3.100, T_count 3.100, T_model 5.860, round 34.76 ms, draft/rd 2.51 ms, verify/rd 32.06 ms, refills 18 (0.104 ms), draft prefill 1360.4 ms, suffix rounds 24/60; depth rounds k1=30 k3=24 k8=6; positions p1=54/60=0.900 p2=24/30=0.800 p3=18/24=0.750 p4=6/6=1.000 p5=6/6=1.000 p6=6/6=1.000 p7=6/6=1.000 p8=6/6=1.000
+
+== arms ==
+=== arm: off (load 1.57) ready at 0.0 s
+control A ids (24): 40,2688,1167,16451,318,51,626,36814,1167,1068,16451,681,264,3349,3992,1558,27222,7633,539,52540,5559,579,48696,36814
+control B ids (24): 15771,49942,13,353,668,24660,46839,310,279,2614,15694,303,660,14090,25,271,16,13,2972,1536,2601,367,1255,92217
+control structured ids (32): 4754,993,3147,17,15,17,19,12,15,16,12,16,23,2129,18633,3147,792,26273,4693,2129,5856,763,16,20,20,15,13,17,20,1288,15501,3147
+=== arm: mtp k=2 (load 1.36) ready at 0.0 s
+=== arm: mtp k=2 adaptive (load 1.95) ready at 0.0 s
+=== arm: auto (load 1.39) ready at 0.0 s
+=== arm: off (bracket) (load 1.15) ready at 0.0 s
+window closed (load 1.38); a window's ratios are quotable and its absolute rate is not (rule 16)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 728.34s

@@ -1,0 +1,37 @@
+test-cpu
++- run test stderr
+forward arena: 280088576 B at 448 tokens (the same buffers summed: 528527872 B), 401408 B/token, 100257792 B once
+safetensors: unsupported dtype F16
+safetensors: weight: 11 bytes for 6 bf16 elements
+safetensors: synthetic.safetensors: b starts at 115, expected 117
+safetensors: long.safetensors: 1 trailing bytes
+safetensors: deep: rank 6 is too deep
+nvfp4 fixture: 32 codes match, widest error 0.9519 steps
+in-place stage 1280x2560: 6400 tiles read in place reproduce the fragment image exactly
+in-place stage 2560x640: 3200 tiles read in place reproduce the fragment image exactly
+in-place stage 64x128: 16 tiles read in place reproduce the fragment image exactly
+in-place map 1280x2560: bijective over 8 tiles per window, inverse exact
+in-place map 2560x640: bijective over 8 tiles per window, inverse exact
+SKIP: set INFERNO_MODEL_DIR for the hc8 whitelist
+config: cannot parse: MissingField
+dense fp8:   self_attn.q_proj x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0261 relative, bound 0.0625
+dense fp8:   self_attn.k_proj x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0261 relative, bound 0.0625
+dense fp8:   self_attn.v_proj x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0260 relative, bound 0.0625
+dense fp8:   self_attn.o_proj x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0261 relative, bound 0.0625
+dense fp8:   linear_attn.in_proj_qkv x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0260 relative, bound 0.0625
+dense fp8:   linear_attn.in_proj_z x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0261 relative, bound 0.0625
+dense fp8:   linear_attn.out_proj x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0261 relative, bound 0.0625
+dense fp8:   mlp.shared_expert.gate_proj x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0260 relative, bound 0.0625
+dense fp8:   mlp.shared_expert.up_proj x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0261 relative, bound 0.0625
+dense fp8:   mlp.shared_expert.down_proj x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0261 relative, bound 0.0625
+dense fp8:   lm_head x2405: worst 1.7857e-1 against its bound 2.6172e-1 (0.93560380 of the bound), rms 0.0260 relative, bound 0.0625
+dense fp8 control: truncation reaches 1.3714 of the e4m3 bound
+dense fp8 matmul: worst 0.1063 of the e4m3 bound, rms 0.0267 of the product, bound 0.0625
+SKIP: set INFERNO_MODEL_DIR to run the dense FP8 conversion
+SKIP: set INFERNO_MODEL_DIR to check the real config
+chunked vs recurrent: core_out 4.354e-7, state 3.179e-7 (scaled)
+requant grid: 7620 weight values bit-identical, 508 signed zeros
+integer dot: 4096 blocks, 0 order mismatches; off-grid control 2882/4096 blocks disagree between two orders
+SKIP: set INFERNO_MODEL_DIR to run the real requant proof
+SKIP: set INFERNO_MODEL_DIR to measure the three arms
+SKIP: set INFERNO_MODEL_DIR to compare scale placements
