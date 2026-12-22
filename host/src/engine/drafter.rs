@@ -2,25 +2,36 @@
 //! the verify path (`super::mtp::run_round` over
 //! `[pending, drafts..]` + `super::speculate::Round::accept`) to verify.
 //!
-//! **The selection rule.** Three drafters in priority order, chosen from the
-//! token history and the configuration alone — so every rank of a layer split
-//! chooses the same one on the same round, without a message between them:
+//! **The selection rule.** Three drafters, resolved from the token history,
+//! the configuration and (for one gate) the module's own first draft — the
+//! engine thread makes the choice and broadcasts the round, so every rank of a
+//! layer split verifies the same ids without a message between them:
 //!
 //! 1. **Suffix** (`INFERNO_SUFFIX_DRAFT`, default `0`): when the trailing
-//!    history has an earlier occurrence of at least `suffix_min_match` tokens,
-//!    the continuation that followed that occurrence is the round's drafts —
-//!    as far as every other occurrence of the same gram agrees with it, and
-//!    nothing at all when they disagree on the next id
+//!    history has an earlier occurrence of at least `suffix_min_match` tokens
+//!    (or, when that gram does not occur at all, of its `short_match`
+//!    fallback), the continuation that followed that occurrence is the round's
+//!    drafts — as far as every other occurrence of the same gram agrees with
+//!    it, and nothing at all when they disagree on the next id
 //!    ([`super::suffix::SuffixDrafter`]'s agreement bound: a gram the history
 //!    shows more than one continuation for is a gram the history says is
 //!    variable). No model pass: the drafter is a pure function of the stream.
 //!    Structured output (JSON, tool calls, code) is where it pays, and the
 //!    agreement bound is what keeps a round from spending `suffix_depth` verify
-//!    rows on the continuation of a *differing* field.
+//!    rows on the continuation of a *differing* field. A gram that more than
+//!    one occurrence agrees on is drafted to the agreed prefix (up to
+//!    `suffix_depth`); a single-occurrence match is first **corroborated by
+//!    the module's own first draft** (basalt's `sbuf[0] == drafts[0]` check in
+//!    `src/models/qwen4exp/serve/qfn_decode.cpp`): when the module's first
+//!    draft differs, the proposal is a new value that merely shares its prefix,
+//!    and the module's drafts are the round. A corroborated single-occurrence
+//!    match drafts the window its class's measured acceptance earns
+//!    ([`SuffixAcceptance`]).
 //! 2. **MTP** (`INFERNO_MTP_K`, default `0`, proposed at `INFERNO_MTP_DRAFT`,
 //!    default `INFERNO_MTP_K`): the draft module's `k` chained passes
-//!    ([`super::mtp::run_mtp_round`]).
-//! 3. **Plain**: one single-token forward, no drafts.
+//!    ([`super::mtp::run_mtp_drafts`]).
+//! 3. **Plain**: one single-token forward, no drafts (also what a round with a
+//!    single id of remaining token budget runs).
 //!
 //! The verify path is **unchanged**: a suffix round is
 //! [`run_round`](super::mtp::run_round) over the suffix proposal exactly as an
@@ -40,11 +51,13 @@
 //! `.agents/tasks/w9-suffix-drafter-2026-12-17.md`.
 //!
 //! **`INFERNO_MTP_DRAFT` is the portfolio's MTP depth, not the bound.** With
-//! `INFERNO_MTP_K = 8` the core admits nine rows, but the MTP chain's own
-//! measured optimum on prose is k = 2 (MTP-3): a fallback round that chained
-//! eight drafts would spend 8 draft passes for the same accept. The suffix
-//! depth is `INFERNO_SUFFIX_DRAFT`; the MTP fallback's is `INFERNO_MTP_DRAFT`,
-//! defaulting to `INFERNO_MTP_K` and refused above it.
+//! `INFERNO_MTP_K = 8` the core admits nine rows, but the MTP chain's served
+//! optimum on prose was measured at k = 2 (MTP-3), which is what the chain
+//! product's base rule asks for; deeper windows are only tried when the
+//! realized-ids ladder has the shallower rounds coming up full
+//! ([`AdaptiveDepth::planned_depth`]). The suffix depth is
+//! `INFERNO_SUFFIX_DRAFT`; the MTP arm's cap is `INFERNO_MTP_DRAFT`, defaulting
+//! to `INFERNO_MTP_K` and refused above it.
 //!
 //! **The device half is a trait.** [`run_drafted_round`] owns the policy (which
 //! drafter, what depth, the history and the seed); the rows go through a
@@ -57,7 +70,12 @@
 //! holds the request's own rolling acceptance ([`AdaptiveDepth`]) and
 //! `choose()` asks it for the MTP arm's depth, capped at `mtp_draft_k`; a fixed
 //! portfolio chains `mtp_draft_k` on every round. `observe` records only MTP
-//! rounds — a suffix round is no evidence about the module's head.
+//! rounds — a suffix round is no evidence about the module's head except in
+//! [`SuffixAcceptance`], its own class's table. Above the two drafts the served
+//! rule was calibrated on, the adaptive depth climbs a ladder of **measured**
+//! windows ([`AdaptiveDepth::planned_depth`]): one probe at a time, kept only
+//! when its own rounds emitted more per millisecond than the shallower window's
+//! best possible round.
 //!
 //! **Bookkeeping.** The portfolio's history is the ids the sequence holds plus
 //! the `pending` token a round is about to append: [`run_drafted_round`] pushes
