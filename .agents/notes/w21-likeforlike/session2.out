@@ -1,0 +1,40 @@
+gpu-lock: acquired whole box (2026-12-22T12:09:38+00:00, busiest card 2 MiB)
+=== session 2 open load=4.52 2.03 1.58 2026-12-22T12:09:38Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        6860         484           0       57577       57337
+MemTotal:       65739564 kB
+MemFree:          495424 kB
+Buffers:            3020 kB
+Cached:         58022448 kB
+0, 2 MiB, 0 %, 46
+1, 2 MiB, 0 %, 44
+2, 2 MiB, 0 %, 49
+3, 2 MiB, 0 %, 40
+3861ad1ccdac00e4e66ff4e8ba02c5846ab30d20a9ab1e796e649ec42cd1b8f4  /tmp/w21-likeforlike/s2/mtp_fixture_throughput
+d0d2e237769736c7d2b9d9a72ae44d260ce020f5ddece1806dbd7818d6f141fd  /tmp/w21-likeforlike/perfbench
+=== warmup: perfbench decode context=4096 steps=64 samples=6 load=4.52 2.03 1.58 2026-12-22T12:09:38Z
+warm exit=0
+=== control: perfbench decode on conv's own ids (64 steps, context 8320) load=2.36 2.38 1.79 2026-12-22T12:11:34Z
+conv-ids control exit=0
+efficiency (device 0 NVIDIA GeForce RTX 5060 Ti, median [p10, p90] over 6 windows):
+  unavailable: bytes_per_token: 0 finite value(s), a median needs 6; achieved_bytes_per_second: 0 finite value(s), a median needs 6; pct_of_hbm_roofline: 0 finite value(s), a median needs 6; pct_of_pcie_link: 0 finite value(s), a median needs 6
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.2 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+=== harness s2-auto-struct.log: INFERNO_FIXTURE_ARMS=auto INFERNO_FIXTURE_ONLY=struct load=1.63 2.09 1.76 2026-12-22T12:13:36Z
+harness s2-auto-struct.log exit=0
+=== harness s2-adaptive.log: INFERNO_FIXTURE_ARMS=adaptive load=1.55 1.36 1.51 2026-12-22T12:25:15Z
+harness s2-adaptive.log exit=0
+=== harness s2-off-raw-conv.log: INFERNO_FIXTURE_ARMS=off/raw INFERNO_FIXTURE_ONLY=conv load=1.02 1.14 1.27 2026-12-22T12:47:03Z
+/tmp/w21-likeforlike/session2.sh: line 39: 1282493 Aborted                    (core dumped) timeout 1500 env $COMMON "$@" "$OUT/s2/mtp_fixture_throughput" --nocapture > "$OUT/logs/$log" 2>&1
+harness s2-off-raw-conv.log exit=134
+=== session 2 close load=1.20 1.31 1.33 2026-12-22T12:49:57Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4781        2447           0       57666       59417
+MemTotal:       65739564 kB
+MemFree:         2513992 kB
+Buffers:            3020 kB
+Cached:         58113684 kB
+0, 2 MiB, 0 %, 46
+1, 2 MiB, 0 %, 45
+2, 2 MiB, 0 %, 50
+3, 2 MiB, 0 %, 42
+gpu-lock: released (status 0)

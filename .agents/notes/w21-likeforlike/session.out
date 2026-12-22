@@ -1,0 +1,47 @@
+gpu-lock: acquired whole box (2026-12-22T11:19:20+00:00, busiest card 2 MiB)
+=== session open load=0.68 1.29 0.74 2026-12-22T11:19:20Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        5086        1909           0       57899       59112
+MemTotal:       65739564 kB
+MemFree:         1954252 kB
+Buffers:            3020 kB
+Cached:         58345404 kB
+0, 2 MiB, 0 %, 35
+1, 2 MiB, 0 %, 30
+2, 2 MiB, 0 %, 33
+3, 2 MiB, 0 %, 36
+845c228f3c793fa463e30618b6d26df3a46ffa01726532fdcd2e39db62ecc817  /tmp/w21-likeforlike/mtp_fixture_throughput
+d0d2e237769736c7d2b9d9a72ae44d260ce020f5ddece1806dbd7818d6f141fd  /tmp/w21-likeforlike/perfbench
+total 80
+drwxrwxr-x 1 gary gary   128 Nov 23 14:56 .
+drwxrwxr-x 1 gary gary    26 Nov  2 14:19 ..
+-rw-rw-r-- 1 gary gary   178 Oct 26 16:10 conv.ids
+drwxrwxr-x 1 gary gary    76 Nov 10 17:14 deepseek41
+drwxrwxr-x 1 gary gary    76 Nov 19 18:53 hy4flash
+drwxrwxr-x 1 gary gary    76 Nov 23 14:56 inkling2
+-rw-rw-r-- 1 gary gary 69123 Oct 26 16:10 prefill.ids
+-rw-rw-r-- 1 gary gary    96 Oct 26 16:10 prose.ids
+-rw-rw-r-- 1 gary gary   419 Oct 26 16:10 struct.ids
+conv.ids: 38 ids
+struct.ids: 98 ids
+prose.ids: 19 ids
+=== warmup: perfbench decode context=4096 steps=64 samples=6 (warm.log) load=0.68 1.29 0.74 2026-12-22T11:19:20Z
+warm warm.log exit=0
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.1 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+=== warmup: perfbench decode context=8320 steps=4 samples=6 (probe8320.log) load=1.02 1.26 0.80 2026-12-22T11:21:17Z
+warm probe8320.log exit=0
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.0 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+=== harness: mtp_fixture_throughput (4 arms x 3 fixtures) load=1.51 1.43 0.92 2026-12-22T11:23:03Z
+harness exit=124
+=== session close (harness exit=124) load=1.33 1.28 1.34 2026-12-22T12:08:05Z
+               total        used        free      shared  buff/cache   available
+Mem:           64198        4685        1506           0       58702       59512
+MemTotal:       65739564 kB
+MemFree:         1542876 kB
+Buffers:            3020 kB
+Cached:         59174164 kB
+0, 2 MiB, 22 %, 52
+1, 2 MiB, 0 %, 50
+2, 2 MiB, 0 %, 58
+3, 2 MiB, 0 %, 52
+gpu-lock: released (status 124)
