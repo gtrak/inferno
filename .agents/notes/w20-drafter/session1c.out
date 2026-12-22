@@ -1,0 +1,18 @@
+gpu-lock: acquired whole box (2026-12-22T01:06:08+00:00, busiest card 2 MiB)
+=== W20-DRAFTER session1c (window 2 retry-capable) start 2026-12-22T01:06:08Z
+=== tree 11fce44c4caadb1029002cdd41e6c3e93bd6d69e dirty=0
+3cdf91c2f27fa40a05867364ea35d7565c1255f6fa9bfcee771abb5d4230e902  /tmp/w20-drafter/mtp_server_throughput
+4f127ef3510a4f475dcc65750ba0b24e5fef113c543b6f2ad5bf5a89dd6f7fa9  /tmp/w20-drafter/perfbench
+--- wait for a quiet box (1-min load < 2, up to 600 s)
+=== proceed load=1.85 3.26 3.10 2026-12-22T01:06:18Z
+=== perfbench warm-up 1 (6x64) load=1.85 3.26 3.10 2026-12-22T01:06:18Z
+warm-1 exit=0
+  unavailable: bytes_per_token: 0 finite value(s), a median needs 6; achieved_bytes_per_second: 0 finite value(s), a median needs 6; pct_of_hbm_roofline: 0 finite value(s), a median needs 6; pct_of_pcie_link: 0 finite value(s), a median needs 6
+  per token (median of 7 samples): 0 slabs, 0.0 MB moved, fetch span 0.0 ms (0.00 GB/s achieved), exposed 0.0 ms, overlapped 0.0 ms (0% of the span); host assembly 0.0 ms of the tier's 0.0 ms wall fetch; MoE lap 0.4 ms; whole forward 18.1 ms; residual hop 0.0 ms (0.0 ms of it waiting)
+=== harness attempt 1 (5 arms x 3 prompts) load=1.93 2.97 3.02 2026-12-22T01:08:13Z
+harness attempt 1 exit=0
+=== host lib (clean env) load=1.97 1.94 2.34 2026-12-22T01:20:00Z
+host-lib exit=0
+test result: ok. 228 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.06s
+=== close load=1.89 1.93 2.33 2026-12-22T01:20:07Z
+gpu-lock: released (status 0)
