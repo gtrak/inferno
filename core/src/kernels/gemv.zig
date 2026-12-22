@@ -9026,6 +9026,62 @@ fn checkQ8StagedPlaneSwap(harness: *Harness, shape: Shape, tokens: u32) !void {
     try std.testing.expect(!std.mem.eql(u8, planes[0], planes[1]));
 }
 
+/// Launches the shipped **64-row** K-32 int8 tile directly at `rows`, so the
+/// small tile's gate can hold itself to that tile's words at the verify's row
+/// counts: the dispatcher's launcher keeps the `rows >= q8_mma_tokens` contract
+/// of a whole tile (the fold-free head arm at 50 rows is the one other caller,
+/// and it has its own launcher).
+fn launchQ8RowsMma64Entry(
+    harness: *Harness,
+    shape: Shape,
+    rows: u32,
+    f32_function: *const kernel.Function,
+    f16_function: *const kernel.Function,
+    weights: *const cuda_context.DeviceBuffer,
+    scales: *const cuda_context.DeviceBuffer,
+    plane_codes: *const cuda_context.DeviceBuffer,
+    plane_scales: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    row_stride: u32,
+) !void {
+    assert(rows > 0);
+    assert(shape.n % q8_mma_rows == 0);
+    var weight_arg = weights.pointer;
+    var scale_arg = scales.pointer;
+    var plane_arg = plane_codes.pointer;
+    var plane_scale_arg = plane_scales.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = 0;
+    var y_rows_arg: u64 = 0;
+    var stride_arg: c_int = @intCast(row_stride);
+    var first_arg: c_int = 0;
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&plane_arg),
+        @ptrCast(&plane_scale_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+    };
+    assert(parameters.len == 12);
+    try q8Function(f32_function, f16_function).launch(
+        .{ gridRows(shape.n, q8_mma_rows), 1, 1 },
+        .{ q8_mma_threads, 1, 1 },
+        0,
+        harness.stream.handle,
+        parameters[0..],
+    );
+}
+
 /// One shape and row count through the **small-N** int8 tile and the 64-row
 /// staged tile on the same plane: the tiling is a grid and a staging change of
 /// one arithmetic, so every word must be the 64-row tile's, not merely close to
@@ -9075,19 +9131,18 @@ fn checkQ8SmallTileAgrees(harness: *Harness, shape: Shape, tokens: u32) !void {
     const small = try cuda_context.DeviceBuffer.allocate(out_bytes);
     defer small.free();
 
-    try launchGemvQ8RowsMmaStagedF32x(
-        &harness.kernels,
-        &harness.stream,
+    try launchQ8RowsMma64Entry(
+        harness,
+        shape,
+        tokens,
+        &harness.kernels.q8_rows_mma32_batched_f32x,
+        &harness.kernels.q8_rows_mma32_batched_f32x_f16,
         &weights,
         &scales,
         &viewAfter(plane, 0),
         &viewAfter(plane, code_bytes),
         &staged,
-        null,
         shape.n,
-        0,
-        shape,
-        tokens,
     );
     try launchGemvQ8RowsMmaSmallF32x(
         &harness.kernels,
@@ -9183,18 +9238,18 @@ fn checkQ8SmallTileBf16Agrees(harness: *Harness, shape: Shape, tokens: u32) !voi
     const small = try cuda_context.DeviceBuffer.allocate(out_bytes);
     defer small.free();
 
-    try launchGemvQ8RowsMmaStaged(
-        &harness.kernels,
-        &harness.stream,
+    try launchQ8RowsMma64Entry(
+        harness,
+        shape,
+        tokens,
+        &harness.kernels.q8_rows_mma32_batched,
+        &harness.kernels.q8_rows_mma32_batched_f16,
         &weights,
         &scales,
         &viewAfter(plane, 0),
         &viewAfter(plane, code_bytes),
         &staged,
-        null,
         shape.n,
-        shape,
-        tokens,
     );
     try launchGemvQ8RowsMmaSmall(
         &harness.kernels,
