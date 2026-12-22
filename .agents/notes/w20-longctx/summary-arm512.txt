@@ -1,0 +1,21 @@
+== /tmp/w20-longctx/logs/arm512.log
+chunk  context  tokens   median_ms     t/s   n
+    1    16384   16384     4869.2   3365   7
+    2    32768   16384     4419.8   3707   7
+    3    49152   16384     4376.3   3744   7
+    4    65536   16384     4319.6   3793   7
+    5    81920   16384     4284.6   3824   7
+    6    98304   16384     4266.3   3840   7
+    7   114688   16384     4272.0   3835   7
+    8   131072   16384     4295.6   3814   7
+    9   147456   16384     4335.2   3779   7
+   10   163840   16384     4370.5   3749   7
+   11   180224   16384     4403.2   3721   7
+   12   196608   16384     4376.1   3744   7
+   13   212992   16384     4426.1   3702   7
+   14   229376   16384     4438.3   3692   7
+  deep chunk per-rank medians (last chunk index seen):
+   rank 0: fwd   4436.3 moe   3497.5 hop     58.5 (wait     58.5) compute   4379.0 fetches        0     0.0 GB at  0.00 GB/s span      0.0 exposed     0.0 assemble     0.0
+   rank 1: fwd   4435.0 moe   3864.6 hop    114.8 (wait    114.4) compute   4320.4 fetches      138     0.4 GB at  1.40 GB/s span    272.1 exposed    39.9 assemble    19.9
+   rank 2: fwd   4435.0 moe   3838.9 hop    244.5 (wait    244.2) compute   4190.4 fetches       25     0.1 GB at  1.10 GB/s span     62.8 exposed     8.2 assemble     4.1
+   rank 3: fwd   4435.0 moe   3862.8 hop    386.9 (wait    385.9) compute   4048.0 fetches       24     0.1 GB at  1.21 GB/s span     54.7 exposed     6.7 assemble     4.4
