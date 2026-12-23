@@ -2737,3 +2737,16 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   moe_route_resolve 96 (=2x48). **A2 route speculation still misses and retries a full second walk for tokens>1**
   (W21-A2LONG's adaptive arming only covers tokens==1: `route_policy_step = tokens == 1 ...`). That is ~half the
   served verify wall (verify_ms 50.4 of round 56.6 ms). Auto conv 31.16 t/s vs raw 49.62 with T=1.77.
+
+## 08:30 (12-23) — W21-A2ROWS merged: adaptive A2 arming now covers verify rows — auto conv 31.2->50.9, prose 30.9->52.5, struct 37.2->81.5 t/s
+
+- The verify forward had been running TWO walks (A2 miss + full retry): served auto conv audit 2,635 launches / 73.64 ms
+  sampled device, every family 2x. Post-fix audit: **1,343 launches / 37.11 ms** (past=916 tokens=5, retried=0).
+- Clean `auto` fixture cells (default vs `INFERNO_ROUTE_SPECULATIVE=0` control):
+  conv **50.86** vs 51.39 t/s; prose **52.51** vs 52.70; struct **81.45** vs 82.60 (accept 0.826, depth 3.21, T 3.651,
+  verify 42.97 ms, ids identical to raw 9a04593e660a148f). Default is ~1 % slower than route-off in clean auto
+  cells (recorded; not chased).
+- Paired short-context decode: **-0.4493 / -0.4461 ms/token** (W19/W21 gain intact, same 65-id chain).
+  Digest `dc85c99fe0092e4d` x2, 0 of 248,320 logits differ; test-cpu, builds, fmt green. Pushed 182c5d5.
+- Scoreboard now (t/s, ours -> basalt): raw conv 49.62 / prose ~48.2 / struct 46.15 -> basalt 60.3 / 60.6 / 60.3;
+  auto conv 50.86 / prose 52.51 / struct 81.45 -> basalt spec-8 104.52 / 102.72 / 161.05.
