@@ -67,3 +67,64 @@ changed accumulation order.
    test-cpu`, `cargo build --release`, and `cargo fmt --check`.
 5. Commit code and the measurement note separately, push
    `origin lane/w21-hyperdown-split`, and report numbers or "not reached".
+
+## Execution record — no kernel landed (2026-12-23)
+
+The prediction was committed as `4e69a6a` before the first new build or GPU
+measurement. The standalone harnesses and logs are under
+`/tmp/w21-hyperdown-split/`; they include the current slot-20
+`core/src/kernels/elementwise.cu` directly. No engine kernel or launcher source
+was changed.
+
+Two exact-arithmetic designs were screened. Both preserve each logical lane's
+complete k chain and were checked word-for-word against `ew_hyper_down_bf16` at
+the production shape with random inputs (`debug: 0 differ`; `check: lowrank 0
+differ, injection 0 differ`).
+
+### A. Two-warp cooperative lane split (`ew_hyper_down_bf16_coop2`)
+
+The 64 threads cooperatively stage one complete 1024-element tile (two 16-byte
+vectors a thread), then warps 0 and 1 compute logical lanes 0..15 and 16..31,
+respectively. A shared-memory offset 16,8,4,2,1 tree reproduces `ew_warp_sum`.
+This is the bit-identical lane-ownership split; it does not split k between
+accumulators. ptxas: 38 registers, 0 local/shared spills, one barrier.
+
+Final paired session under the whole-box lock (start load 0.57/0.60/0.79,
+buff/cache 53,052 MiB; end load 1.00/0.72/0.82, buff/cache 52,875 MiB):
+
+| measurement | original | coop2 |
+|---|---:|---:|
+| warm standalone median, 6 samples + 12 warm-up launches | 16.689 us | 18.499 us (+1.810) |
+| ncu cold-L2 duration | 20.29 us | 35.10 us |
+| DRAM bytes / % | 6.71 MB / 67.77 % | 6.69 MB / 39.03 % |
+| achieved occupancy | 18.68 % | 37.28 % |
+| executed instructions | 809,132 | 1,266,244 |
+| local/shared spills | 0 / 0 | 0 / 0 |
+
+The occupancy prediction was borne out, but the roof prediction was refuted:
+the half-active compute and per-tile block barriers more than offset the extra
+warps. It is not faster and was not landed.
+
+### B. Exact three-output-row warp tile (`ew_hyper_down_bf16_group3`)
+
+As a separate exact mechanism check, the existing grouped body was instantiated
+with one activation row and three weight rows a warp (108 one-warp blocks, 12
+KiB shared). ptxas: 183 registers, 0 spills. This does not raise occupancy; it
+tests whether more independent weight chains per warp can reach the byte roof.
+
+Same final session: warm standalone original 16.708 us, group3 16.922 us
+(+0.214 us). Cold ncu group3 was 18.78 us, 6.71 MB, 73.30 % DRAM, 6.24 %
+achieved occupancy, 617,656 instructions, 0 spills, against the same-session
+original 20.29 us / 67.77 % / 18.68 %. The cold kernel improved 1.51 us but
+missed the <=15–16 us target and regressed in the warm standalone comparison;
+it was not landed either.
+
+## Stop / gates not run
+
+The required <=15–16 us target was **not reached** by either exact design. Since
+neither candidate is faster, there is no landing, rollback toggle, digest x2,
+64-step id run, paired perfbench burst, fixture wall run, `zig build test-cpu`,
+`cargo build --release`, or `cargo fmt --check` to report. The old engine entry
+remains unchanged. The next decision is whether to pursue a different mechanism
+or explicitly relax the bit-identity gate for a split-k/KLD arm; this lane does
+not make that arithmetic decision.
