@@ -2782,3 +2782,13 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   Raw room is structural (kernels at DRAM roof; launch floor ~1,071 vs basalt ~225 PDL; hyper-down split 0.64 ms;
   router barrier 0.49 ms). Assisted room: verify marginal 4.78 ms/row (NVFP4 rows 2.0, q8 rows 0.64, attention 0.29)
   + base step 20.15 vs basalt 16.1.
+
+## 11:30 (12-23) — W21-DEFAULTS merged: `INFERNO_SAMPLED_SPEC` default ON; served greedy auto 100.65 / 109.14 / 99.13 t/s (A/B/structured)
+
+- `INFERNO_SAMPLED_SPEC` absent/empty/on = ON; `0`/`off`/`false`/`no` = OFF. Top-p-only requests remain
+  unassisted (top_p <= 0.95 does not prove the 64-token narrow-support bound).
+- Fixture `auto` (already sampled): conv **51.32 t/s**, prose **52.26**, struct **83.21** (from 50.86 / 52.51 / 81.45).
+- Served `mtp_server_throughput` passed: greedy `auto` decode **100.65 / 109.14 / 99.13 t/s** (A/B/structured),
+  stable off bracket. `mtp_server_sampled` PASS (seeded assisted/unassisted identity, nonzero drafted rounds).
+  Host tests 268 passed / 1 ignored; fmt/release/fixture builds green. Commits 0329dc3, 236edc5.
+- Next: structural queue R1..R5 (`QUEUE-structural-2026-12-23.md`, `894bc47`).
