@@ -2711,3 +2711,16 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   ~19-20 ms per marginal row against a 21 ms whole step. Basalt spec-8: 104.52 / 102.72 / 161.05.
 - PLAN-decode-gap (`da321aa`) written: L1 split-K attn rows==1 (+ KLD --kld-t 1 gate), L3 verify-row
   amortisation, L5 base 1.3 ms. L0 ncu profile lane added (decade kernels never ncu-profiled since W16).
+
+## 05:00 (12-23) — W21-SPLITATTN merged (`9642807`): rows==1 decode default = split-K attention
+
+- KLD T=1 100-chunk pair (fresh processes): fold **0.05478** vs split-K **0.05438**; paired Δ −0.00040,
+  chunk-bootstrap 95 % CI [−0.00140,+0.00049] (arm 0.00130 inside the 0.05568 bar). T=66 cross-check
+  **0.05581** (unchanged — T=66 never launches rows==1; equals the recorded B-RN default).
+- Fixtures: conv off/raw 20.959 → **20.154 ms/token** (47.71 → 49.62 t/s, −0.805); struct 24.800 →
+  **21.698** (40.40 → 46.15 t/s, −3.102, identical greedy ids). Conv greedy stream moved
+  (0f2370ab54744dad → 54259b098ce03df9) — 1-ulp route flips under the KLD gate, not a fault.
+- 64-step decode 1412.777 → **1204.458 ms** per 64 steps (id chain identical, FNV 8e783d18bb0a5d76).
+- Gates: attention tests + `zig build test-cpu` + `cargo build --release` + `cargo fmt --check` green.
+- Default ON (`INFERNO_ATTN_DECODE_SPLIT`/`INFERNO_ATTN_FOLD` rollback off). ncu profiles deferred to Lane W.
+- Next: LANE V (verify attention) per NIGHT-PLAN-2026-12-23.md.
