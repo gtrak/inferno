@@ -77,9 +77,9 @@ measurement. The standalone harnesses and logs are under
 was changed.
 
 Two exact-arithmetic designs were screened. Both preserve each logical lane's
-complete k chain and were checked word-for-word against `ew_hyper_down_bf16` at
-the production shape with random inputs (`debug: 0 differ`; `check: lowrank 0
-differ, injection 0 differ`).
+complete k chain. A random-input per-lane debug comparison passed for both
+(`debug: 0 differ`), and the final output checks passed (`check: lowrank 0
+differ, injection 0 differ`; the group3 check also used random inputs).
 
 ### A. Two-warp cooperative lane split (`ew_hyper_down_bf16_coop2`)
 
