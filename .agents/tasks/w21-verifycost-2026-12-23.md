@@ -41,3 +41,35 @@ controls are the gate. `zig build test-cpu`, `cargo build --release`, and
 `cargo fmt --check` are required.
 
 No GPU measurement has been run for this lane when this prediction was written.
+
+## 1. Audit result and the single gated change (prediction updated before the edit)
+
+The fresh windows confirm the predicted family ranking. In the warm rows=2
+window the grouped NVFP4 gate/up family is 3.4067 ms and down is 1.8387 ms;
+the rows=4 window has 5.6716 ms and 3.1840 ms, and the post-A2ROWS rows=5
+reference has 7.3399 ms and 4.0395 ms. Attention and route resolution remain
+small (the preliminary rows=2/4/5 regression is about 0.29 and 0.03 ms/row,
+respectively). The cold rows=3 window is retained as a cold datapoint, not as a
+steady wall reference. The prior W21-VERIFYATTN warm probe is comparable in
+engine shape (same checkpoint hash and real loaded engine, with warm
+checkpoint restore); its rows=1/rows=5 counted-launch table also shows the
+NVFP4 families, rather than attention or route resolution, carrying the warm
+excess. It is historical evidence, not a new current-lane wall measurement.
+
+The source review found a specific repeated term in the two row-batched NVFP4
+kernels: each activation row calls `dot_e2m1_8_hw` again for the same packed
+weight word, so the E2M1 decode is repeated once per row. The Q8 shared-row
+kernel already decodes a unit once and reuses it across its row accumulators.
+The selected change is therefore to decode each NVFP4 unit's gate/up (or down)
+words once per unit and reuse those exact values across the row accumulators.
+The fmaf order, scales, reductions and output words stay unchanged; the
+rows==1 single-row kernels and the adaptive A2 policy are untouched. This is a
+term-removal change (repeated decode -> one decode per unit), not a tile or
+knob sweep.
+
+The change is bit-identity/path-choice only. The gate is the existing
+row-batched-versus-per-row identity test, two `dc85c99fe0092e4d` digests at
+16,384 with 64-step ids, unchanged fixture auto conv/prose/struct cells and
+raw off/raw controls, plus `zig build test-cpu`, `cargo build --release`, and
+`cargo fmt --check`. No KLD arm is needed unless the identity test fails; if
+it fails, the lane stops rather than silently accepting new arithmetic.
