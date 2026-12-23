@@ -2852,3 +2852,14 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   (chunk heterogeneity), NOT a trunk shift (orchestrator §3.4a). 100-chunk T=1 control today: fold 0.05478, split
   0.05438. A 100-chunk hc8-down pair (~3.2 h) not run (flip rejected on acceptance anyway).
 - Next: Track 2 (verify marginal 4.78 ms/row: NVFP4 row-group weight-slab reuse/scheduling design).
+
+## 21:40 (12-23) — W21-MMAVERIFY closed REFUTED (note only, `918de6e` merged): Track 2 kernel arms dead; pivoting to drafter acceptance
+
+- Candidate A (int8 MMA verify 2..9 rows): refuted by W20-MMATILE 0.36-0.79x (latency-bound ~8.9 warps/SM, inline
+  quantise, big shapes at 88-92 % ceiling); same small-grid argument applies to 64-row prefill MMA tiles. No re-run.
+- Candidate B (NVFP4 rows union dedup): refuted for the clean rows=2->3 slope; +3.70 ms/row NVFP4 implies
+  ~1.63 GB/row at 440 GB/s (union-of-experts bytes).
+- Slope audit (w21-verifyslab `4a08b7a`, warm sampled): rows2 23.28 -> rows3 28.56 -> rows4 33.14 ms
+  (+4.8-5.3 ms/row). W21-VERIFYSLAB worker killed (context retry loop at 269k tokens).
+- Next big swing: W21-DRAFTER2 (acceptance / tokens-per-window) dispatched; then hc8-down acceptance diagnosis;
+  concurrency option for served throughput pending operator.
