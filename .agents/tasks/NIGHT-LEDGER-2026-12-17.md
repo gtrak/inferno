@@ -2833,3 +2833,22 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   are real but not collectable by per-kernel edits at this size (ramp/tail/occupancy without reassociation).
 - Raw gap 20.15 vs 16.6 ms and assisted gap remain: requires a structural lane (launch-chain/graph revisit,
   hc8-down byte lever trade, or a new verify-row design) — operator decision pending.
+
+## 19:20 (12-23) — W21-RAWBASE merged (`dd99772`, note only): Track 3 — gap is device (93 %), graph/PDL not reached, hc8-down −0.42 ms raw but A/conv acceptance regression
+
+- **Arm A (launch-chain/gap, measured):** clean perfbench short 18.03 ms/token, steady 18.06, late (past high) 18.18.
+  Fixture conv clean control 20.35-20.45 ms (not 20.15). Late audit device fraction **93.2 %** (19.50 sampled of
+  20.92 forward); same-stream gap sub-ms (rank-3 0.29-0.30 ms); MoE boundary spans ~92 us/layer/rank (0.9-1.3 ms
+  totals). No multi-ms device-idle remainder -> raw gap is inside device kernels, not host/graph.
+  Whole-walk graph re-test: capture OK (314/267/227/267 nodes) but first replay aborted in route booking
+  (status 134, known warm/all-hit precondition); **graph/PDL not reached**, no landing.
+- **Arm B (hc8-down, current trunk):** paired perfbench 18.039 -> **17.622 ms/token (-0.419 ms)**; fixtures raw
+  conv -0.516 (50.89 t/s), prose -0.641 (51.93), struct -0.553 (47.29); auto prose -0.317, struct -0.806 (85.73),
+  **conv auto +1.023 (48.81; accept 0.5895 -> 0.4484, depth 1.30 -> 2.19)**. Served greedy auto: A **100.30 -> 69.88
+  (-30 %, accept .882 -> .643)**, B flat 108.85->109.52, structured flat 99.08->99.58. **NOT flipped** (same
+  acceptance mechanism as W19-HC8FLIP).
+- KLD: fresh paired 25-chunk T=1 off 0.06234 vs down 0.06251, Δ +0.00017 SE 0.0013 CI includes 0 (186 top-1 flips).
+  The 0.0623 control is a 25-chunk subset — first-25 of the 100-chunk control averages 0.06359 vs 100-chunk 0.05478
+  (chunk heterogeneity), NOT a trunk shift (orchestrator §3.4a). 100-chunk T=1 control today: fold 0.05478, split
+  0.05438. A 100-chunk hc8-down pair (~3.2 h) not run (flip rejected on acceptance anyway).
+- Next: Track 2 (verify marginal 4.78 ms/row: NVFP4 row-group weight-slab reuse/scheduling design).
