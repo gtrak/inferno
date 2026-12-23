@@ -73,3 +73,13 @@ row-batched-versus-per-row identity test, two `dc85c99fe0092e4d` digests at
 raw off/raw controls, plus `zig build test-cpu`, `cargo build --release`, and
 `cargo fmt --check`. No KLD arm is needed unless the identity test fails; if
 it fails, the lane stops rather than silently accepting new arithmetic.
+
+Before the first post-edit GPU window, the arm prediction is: rows>1 NVFP4
+row-batched gate/up and down recorded time falls because the same packed word
+is decoded once rather than once per row; rows==1 and all non-NVFP4 families
+are unchanged. The acceptance criterion for the arm is a lower paired auto
+conv `verify_ms` with identical ids and no fixture-cell regression beyond the
+sample spread, followed by a fresh marginal table. The <=4 ms/row and >=60
+conv / >=100 struct t/s targets remain goals, not claimed results. The first
+confirmation will be the clean auto conv cell; the full fixture matrix and
+digest follow only if that arm is correct and not slower.
