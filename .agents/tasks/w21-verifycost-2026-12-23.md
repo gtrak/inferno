@@ -83,3 +83,23 @@ sample spread, followed by a fresh marginal table. The <=4 ms/row and >=60
 conv / >=100 struct t/s targets remain goals, not claimed results. The first
 confirmation will be the clean auto conv cell; the full fixture matrix and
 digest follow only if that arm is correct and not slower.
+
+## 2. Decode-reuse arm refutation and revert
+
+The first post-edit clean auto conv cell was correct (`streams_agree=true`,
+`ids_fnv=9e9ba66a3d54ea65`) and measured 51.07 t/s median / 50.90 mean,
+against the prior unpaired 50.86 / 50.67; this is not a paired win claim. The
+post rows=2 SKIP=4 audit was 3.4168 ms gate/up versus 3.4188 ms before and
+1.9371 ms down versus 1.9335 ms before. The post rows=5 SKIP=4 audit was
+7.3499 ms gate/up versus 7.3399 ms before and 4.0330 ms down versus 4.0395 ms
+before. Neither is a material improvement.
+
+The decisive check is the compiled body: baseline and edited down SASS both
+contain 64 `F2FP.F16.E2M1.UNPACK_B` and 340 `FFMA` instructions; baseline and
+edited gate/up both contain 128 and 767 respectively. The compiler had already
+reused the decode, so the source edit did not remove the predicted term. Both
+versions use 128 registers in gate/up and 80 in down, with no spills. The edit
+was reverted; no kernel change remains. A rows=2 SKIP=1000 post-audit attempt
+also aborted with status 134 in the known concurrent audit recorder path and
+is not used as evidence. The next mechanism needs a new decision; this lane
+has not silently started a second kernel arm.
