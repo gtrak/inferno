@@ -2766,3 +2766,19 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   nvfp4 gate/up ~0.25 ms, router barrier ~0.49 ms nominal (not byte-bound). No counter-identified bit-identical
   edit with a credible 2-3 ms effect; lane stopped profile-only. Next structural items: hyper-down split design,
   router barrier, host/launch floor (~1,071 launches vs basalt's ~225 PDL).
+
+## 11:00 (12-23) — W21-VERIFYCOST merged (`6b7d1af`, note only): verify marginal 4.78 ms/row; decode-reuse hypothesis refuted by SASS
+
+- Post-A2ROWS marginal audit (rows 1..5, cold/warm, `INFERNO_KERNEL_AUDIT`): **4.78 ms/row** by the
+  rows=2/4/5 sampled-time regression. Leading slopes: NVFP4 gate/up **+1.29**, NVFP4 down **+0.72**,
+  q8 rows/shared **+0.64**, attention **+0.29**, route_resolve +0.03 ms/row. (Historical warm probe
+  3.96 ms/row is not a current-lane wall result.)
+- Arm tried and reverted: NVFP4 row-batched kernels decode each E2M1 unit once instead of per row.
+  Refuted — baseline and edited SASS have identical F2FP/FFMA counts (64/340 down, 128/767 gate/up),
+  rows=2/5 audits flat, auto conv 51.07 vs 50.86 unpaired. Compiler already reused the decode.
+- No source diff. Open: NVFP4 row-group weight-slab reuse/scheduling needs a new design + SASS gate.
+- Night total (merged trunk `6b7d1af`): raw conv 49.62 / prose ~48.2 / struct 46.15 vs basalt 60.3/60.6/60.3;
+  auto conv 50.86 / prose 52.51 / struct 81.45 vs basalt spec-8 104.52/102.72/161.05.
+  Raw room is structural (kernels at DRAM roof; launch floor ~1,071 vs basalt ~225 PDL; hyper-down split 0.64 ms;
+  router barrier 0.49 ms). Assisted room: verify marginal 4.78 ms/row (NVFP4 rows 2.0, q8 rows 0.64, attention 0.29)
+  + base step 20.15 vs basalt 16.1.
