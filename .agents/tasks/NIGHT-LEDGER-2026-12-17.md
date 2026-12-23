@@ -2724,3 +2724,16 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
 - Gates: attention tests + `zig build test-cpu` + `cargo build --release` + `cargo fmt --check` green.
 - Default ON (`INFERNO_ATTN_DECODE_SPLIT`/`INFERNO_ATTN_FOLD` rollback off). ncu profiles deferred to Lane W.
 - Next: LANE V (verify attention) per NIGHT-PLAN-2026-12-23.md.
+
+## 07:05 (12-23) — W21-VERIFYATTN closed (note only, `964d7e2` merged): warm verify excess is row-family bytes, not attention; and the served verify audit shows A2 retries a SECOND WALK on rows>1
+
+- Lane V measured: attention is linear and cheap per row (rows=1 0.19 ms -> rows=5 0.96 ms; attn_decode_row 12->60 launches).
+  Warm rows=1->5: 20.83 -> 36.68 ms device (+15.84), 74.5 % in unchanged-launch families (nvfp4 grouped gate_up+down
+  +7.42, q8 shared rows +1.56, hyper +0.87, gdn rows +1.99), route_resolve +0.07. Cold rows=1->5: +24.95 ms with
+  nvfp4 launches 48->196 and route_resolve +2.96 (fallback-amplified). Ranked fix: nvfp4 grouped-row weight reuse (7.42).
+- **New finding from the served auto audit** (`/tmp/w21-verifyattn/logs/fixture-auto-conv-audit-rows5.log`):
+  the fixture auto verify forward records **2,635 launches and 73.6 ms sampled device**, every family exactly 2x:
+  attn_decode_row 120 (=2 walks x 12 x 5), gemv_q8_rows_shared_f16 216 (=2x108), ew_hyper_down_rows5 194 (=2x97),
+  moe_route_resolve 96 (=2x48). **A2 route speculation still misses and retries a full second walk for tokens>1**
+  (W21-A2LONG's adaptive arming only covers tokens==1: `route_policy_step = tokens == 1 ...`). That is ~half the
+  served verify wall (verify_ms 50.4 of round 56.6 ms). Auto conv 31.16 t/s vs raw 49.62 with T=1.77.
