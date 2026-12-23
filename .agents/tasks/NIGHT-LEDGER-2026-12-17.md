@@ -2792,3 +2792,11 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   stable off bracket. `mtp_server_sampled` PASS (seeded assisted/unassisted identity, nonzero drafted rounds).
   Host tests 268 passed / 1 ignored; fmt/release/fixture builds green. Commits 0329dc3, 236edc5.
 - Next: structural queue R1..R5 (`QUEUE-structural-2026-12-23.md`, `894bc47`).
+
+## 12:05 (12-23) — R1 hyper-down split REFUTED (note only, `446536e` merged): no landing, engine unchanged
+
+- Two bit-identical standalone candidates tested: cooperative two-warp lane split (occupancy 18.68 -> 37.28 %
+  but cold ncu 20.29 -> 35.10 us, warm 16.69 -> 18.50 us) and three-output-row warp tile (cold 20.29 -> 18.78 us
+  but warm 16.71 -> 16.92 us, occupancy 6.24 %). Neither reached the <= 15-16 us target.
+- No gates run (no engine change). Any split-k that reassociates f32 accumulation needs a KLD arm.
+- R2 next in queue.
