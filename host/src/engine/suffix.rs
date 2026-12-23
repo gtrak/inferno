@@ -103,6 +103,25 @@ impl Default for SuffixConfig {
     }
 }
 
+/// Why the suffix lookup produced (or did not produce) this round's proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SuffixLookup {
+    /// The lookup was not attempted (the round was capped before drafting).
+    #[default]
+    NotAttempted,
+    /// No continuable primary or fallback occurrence proposed an id.
+    Miss,
+    /// The primary trigram (or configured primary key) produced the proposal.
+    Primary {
+        /// The selected occurrence was present only in the 8-gram long table.
+        long_only: bool,
+    },
+    /// The shorter fallback key produced the proposal.
+    Short,
+    /// Occurrences disagreed on the first continuation id.
+    Agreement { short: bool },
+}
+
 /// A trailing suffix that matched an earlier occurrence, and what followed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuffixMatch {
@@ -207,13 +226,20 @@ impl SuffixDrafter {
     /// continuation left inside the history, or the occurrences disagree on
     /// the id that follows ([`Self::agreed_prefix`]).
     pub fn propose(&self) -> Option<SuffixMatch> {
+        self.propose_detailed().0
+    }
+
+    /// The proposal and the lookup class that produced it. This is the
+    /// measurement seam for the portfolio: a miss and an agreement refusal are
+    /// different reasons to fall through to the model head.
+    pub fn propose_detailed(&self) -> (Option<SuffixMatch>, SuffixLookup) {
         if self.config.drafts == 0 {
-            return None;
+            return (None, SuffixLookup::NotAttempted);
         }
         let count = self.tokens.len();
         let min_match = self.config.min_match;
         if count <= min_match {
-            return None;
+            return (None, SuffixLookup::Miss);
         }
         let trailing_start = count - min_match;
         let key = gram_key(&self.tokens[trailing_start..]);
@@ -237,8 +263,25 @@ impl SuffixDrafter {
         // Recency is position order: the ranking's ties keep the most recent
         // occurrence, and the loop below walks the candidates newest-first.
         ends.sort_unstable();
-        if let Some(found) = self.propose_from(min_match, ends) {
-            return Some(found);
+        match self.propose_from(min_match, ends) {
+            Ok(found) => {
+                let occurrence_end =
+                    u32::try_from(found.occurrence_end).expect("a history position");
+                let long_only = count >= LONG_ORDER
+                    && self
+                        .long_index
+                        .get(&gram_key(&self.tokens[count - LONG_ORDER..]))
+                        .is_some_and(|list| list.contains(&occurrence_end))
+                    && !self
+                        .index
+                        .get(&key)
+                        .is_some_and(|list| list.contains(&occurrence_end));
+                return (Some(found), SuffixLookup::Primary { long_only });
+            }
+            Err(ProposalMiss::Disagree) => {
+                return (None, SuffixLookup::Agreement { short: false });
+            }
+            Err(ProposalMiss::NoMatch) => {}
         }
         // The fallback only fires when the primary key has **no occurrence at
         // all**: a gram the history shows twice with different continuations
@@ -247,7 +290,7 @@ impl SuffixDrafter {
         if self.fallback_enabled() {
             let short = self.config.short_match;
             if count <= short {
-                return None;
+                return (None, SuffixLookup::Miss);
             }
             let short_key = gram_key(&self.tokens[count - short..]);
             let ends: Vec<u32> = self
@@ -256,18 +299,22 @@ impl SuffixDrafter {
                 .map(|list| list.iter().copied().collect())
                 .unwrap_or_default();
             if ends.is_empty() {
-                return None;
+                return (None, SuffixLookup::Miss);
             }
             let mut ends = ends;
             ends.sort_unstable();
-            return self.propose_from(short, ends);
+            return match self.propose_from(short, ends) {
+                Ok(found) => (Some(found), SuffixLookup::Short),
+                Err(ProposalMiss::NoMatch) => (None, SuffixLookup::Miss),
+                Err(ProposalMiss::Disagree) => (None, SuffixLookup::Agreement { short: true }),
+            };
         }
-        None
+        (None, SuffixLookup::Miss)
     }
 
     /// The proposal over one key length's candidate `ends`: the longest
     /// match's continuation, bounded by agreement.
-    fn propose_from(&self, key_len: usize, ends: Vec<u32>) -> Option<SuffixMatch> {
+    fn propose_from(&self, key_len: usize, ends: Vec<u32>) -> Result<SuffixMatch, ProposalMiss> {
         let count = self.tokens.len();
         let trailing_start = count - key_len;
         let trailing = &self.tokens[trailing_start..];
@@ -285,7 +332,7 @@ impl SuffixDrafter {
             }
         }
         if matching.is_empty() {
-            return None;
+            return Err(ProposalMiss::NoMatch);
         }
         // The rank is the drafts a candidate can supply first, then how long
         // its match is: a longer match that ends near the history's end drafts
@@ -314,14 +361,14 @@ impl SuffixDrafter {
                 best = Some((take, matched, end));
             }
         }
-        let (take, matched, end) = best?;
+        let (take, matched, end) = best.ok_or(ProposalMiss::NoMatch)?;
         let (agreed, agreeing) = self.agreed_prefix(&matching, end, take);
         if agreed == 0 {
-            return None;
+            return Err(ProposalMiss::Disagree);
         }
         assert!(matched >= key_len && matched <= self.config.max_match);
         assert!(agreed <= take && agreed <= self.config.drafts);
-        Some(SuffixMatch {
+        Ok(SuffixMatch {
             matched,
             occurrence_end: end,
             drafts: self.tokens[end + 1..end + 1 + agreed].to_vec(),
@@ -378,6 +425,13 @@ impl SuffixDrafter {
         }
         (agreed, agreeing)
     }
+}
+
+/// Why one key length's candidate search did not yield a proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProposalMiss {
+    NoMatch,
+    Disagree,
 }
 
 /// Appends `position` to the gram `key`'s bounded occurrence list.

@@ -64,7 +64,8 @@
 //! engine's four-rank cluster is the remote one (`engine::local`).
 
 use crate::engine::drafter::{
-    Chosen, DraftedRound, DrafterKind, DrafterPortfolio, MAX_DRAFTS, MtpSeed,
+    Chosen, DraftDiag, DraftedRound, DrafterKind, DrafterPortfolio, MAX_DRAFTS, MtpSeed,
+    SampledDiag,
 };
 use crate::engine::mtp::{MtpRound, RoundError, RoundOutcome};
 use crate::engine::speculate::Accepted;
@@ -307,7 +308,16 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
     max_drafts: usize,
 ) -> Result<DraftedRound, RoundError> {
     portfolio.push(pending);
-    let chosen = match portfolio.choose() {
+    let (chosen, suffix_lookup) = portfolio.choose_detailed();
+    let mut diag = DraftDiag {
+        suffix: suffix_lookup,
+        sampled: Some(SampledDiag {
+            drawn: false,
+            residual: false,
+        }),
+        ..DraftDiag::default()
+    };
+    let chosen = match chosen {
         Chosen::Suffix(mut found) if max_drafts > 0 => {
             found.drafts.truncate(max_drafts);
             if found.drafts.is_empty() {
@@ -330,6 +340,10 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
                 found.drafts.iter().map(|id| Proposal::Fixed(*id)).collect();
             let mut emitted = Vec::new();
             let accepted = accept_sampled(&proposals, &rows.rows, sampler, &mut emitted)?;
+            diag.sampled = Some(SampledDiag {
+                drawn: false,
+                residual: false,
+            });
             let verify = settle_round(device, &rows, found.drafts.len(), accepted, emitted)?;
             let stood = usize::try_from(accepted.drafted).expect("a drafted count");
             let mut all_rows = Vec::with_capacity(found.drafts.len() + 1);
@@ -350,6 +364,7 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
                 mtp: None,
                 probe_ns: 0,
                 step_ns: 0,
+                diag,
             }
         }
         Chosen::Mtp { k } => {
@@ -392,6 +407,10 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
             let rows = device.verify_rows(pending, &drafts)?;
             let mut emitted = Vec::new();
             let accepted = accept_sampled(&proposals, &rows.rows, sampler, &mut emitted)?;
+            diag.sampled = Some(SampledDiag {
+                drawn,
+                residual: drawn && accepted.drafted < u32::try_from(drafts.len()).expect("a count"),
+            });
             let verify = settle_round(device, &rows, drafts.len(), accepted, emitted)?;
             portfolio.observe(drafts.len(), verify.drafted);
             let stood = usize::try_from(verify.drafted).expect("a drafted count");
@@ -423,6 +442,7 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
                 mtp: Some(round),
                 probe_ns: 0,
                 step_ns: 0,
+                diag,
             }
         }
         Chosen::Plain => {
@@ -455,6 +475,7 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
                 mtp: None,
                 probe_ns: 0,
                 step_ns: rows.verify_ns,
+                diag,
             }
         }
     };

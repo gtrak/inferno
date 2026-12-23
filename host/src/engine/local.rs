@@ -136,12 +136,13 @@ use crate::cache::{
     BlockPayload, CacheBudget, CacheConfig, CacheShape, HitPlan, PrefixCache, RowBytes,
 };
 use crate::engine::drafter::{
-    DraftedRound, DrafterKind, DrafterPortfolio, LadderMemory, MtpSeed, RoundDevice,
+    Corroboration, DraftedRound, DrafterKind, DrafterPortfolio, LadderMemory, MtpSeed, RoundDevice,
     SpeculationConfig, run_drafted_round_budget,
 };
 use crate::engine::loaded::{BlockBytes, Checkpoint, OpenReport, Sequence, StepReport};
 use crate::engine::mtp::{MTP_K_MAX, MtpDrafts, RoundError, RoundOutcome};
 use crate::engine::sampled::{DraftStepRows, RoundRows, SampledDevice, run_sampled_round};
+use crate::engine::suffix::SuffixLookup;
 use crate::engine::{
     Engine, EngineError, EngineToken, GenerateRequest, TOKEN_FLAG_ERROR, TOKEN_FLAG_FINAL,
     TOKEN_FLAG_FIRST, TokenSink,
@@ -415,6 +416,35 @@ impl Engine for LocalEngine {
         });
         {
             let fields = document.as_object_mut().expect("the metrics are an object");
+            for (name, value) in [
+                (
+                    "lookup_primary",
+                    spec.lookup_primary.load(Ordering::Relaxed),
+                ),
+                ("lookup_long", spec.lookup_long.load(Ordering::Relaxed)),
+                ("lookup_short", spec.lookup_short.load(Ordering::Relaxed)),
+                ("lookup_miss", spec.lookup_miss.load(Ordering::Relaxed)),
+                (
+                    "lookup_agreement",
+                    spec.lookup_agreement.load(Ordering::Relaxed),
+                ),
+                ("gate_passed", spec.gate_passed.load(Ordering::Relaxed)),
+                ("gate_refused", spec.gate_refused.load(Ordering::Relaxed)),
+                (
+                    "sampled_compare_rounds",
+                    spec.sampled_compare_rounds.load(Ordering::Relaxed),
+                ),
+                (
+                    "sampled_drawn_rounds",
+                    spec.sampled_drawn_rounds.load(Ordering::Relaxed),
+                ),
+                ("residuals", spec.residuals.load(Ordering::Relaxed)),
+            ] {
+                fields.insert(
+                    format!("inferno_gpu_local_spec_{name}"),
+                    serde_json::json!(value),
+                );
+            }
             for index in 0..MTP_K_MAX {
                 fields.insert(
                     format!("inferno_gpu_local_spec_pos{}_tested", index + 1),
@@ -423,6 +453,45 @@ impl Engine for LocalEngine {
                 fields.insert(
                     format!("inferno_gpu_local_spec_pos{}_accepted", index + 1),
                     serde_json::json!(spec.position_accepted[index].load(Ordering::Relaxed)),
+                );
+            }
+            for (name, tested, accepted) in [
+                (
+                    "suffix",
+                    &spec.position_suffix_tested,
+                    &spec.position_suffix_accepted,
+                ),
+                (
+                    "mtp",
+                    &spec.position_mtp_tested,
+                    &spec.position_mtp_accepted,
+                ),
+                (
+                    "compare",
+                    &spec.position_compare_tested,
+                    &spec.position_compare_accepted,
+                ),
+                (
+                    "drawn",
+                    &spec.position_drawn_tested,
+                    &spec.position_drawn_accepted,
+                ),
+            ] {
+                for index in 0..MTP_K_MAX {
+                    fields.insert(
+                        format!("inferno_gpu_local_spec_pos{}_{name}_tested", index + 1),
+                        serde_json::json!(tested[index].load(Ordering::Relaxed)),
+                    );
+                    fields.insert(
+                        format!("inferno_gpu_local_spec_pos{}_{name}_accepted", index + 1),
+                        serde_json::json!(accepted[index].load(Ordering::Relaxed)),
+                    );
+                }
+            }
+            for index in 0..MTP_K_MAX {
+                fields.insert(
+                    format!("inferno_gpu_local_spec_pos{}_residual", index + 1),
+                    serde_json::json!(spec.position_residual[index].load(Ordering::Relaxed)),
                 );
             }
             for (depth, counter) in spec.rounds_at_depth.iter().enumerate() {
@@ -585,6 +654,30 @@ struct SpecCounters {
     position_tested: [AtomicU64; MTP_K_MAX],
     /// Rounds where draft position `i` itself stood.
     position_accepted: [AtomicU64; MTP_K_MAX],
+    /// Suffix lookup outcomes, one per round that attempted the lookup.
+    lookup_primary: AtomicU64,
+    lookup_long: AtomicU64,
+    lookup_short: AtomicU64,
+    lookup_miss: AtomicU64,
+    lookup_agreement: AtomicU64,
+    /// Greedy single-occurrence corroboration outcomes.
+    gate_passed: AtomicU64,
+    gate_refused: AtomicU64,
+    /// Sampled rounds by proposal rule; residuals are first rejections in a
+    /// drawn round, where the target residual supplied the emitted id.
+    sampled_compare_rounds: AtomicU64,
+    sampled_drawn_rounds: AtomicU64,
+    residuals: AtomicU64,
+    /// Acceptance by drafter and by sampled proposal rule.
+    position_suffix_tested: [AtomicU64; MTP_K_MAX],
+    position_suffix_accepted: [AtomicU64; MTP_K_MAX],
+    position_mtp_tested: [AtomicU64; MTP_K_MAX],
+    position_mtp_accepted: [AtomicU64; MTP_K_MAX],
+    position_compare_tested: [AtomicU64; MTP_K_MAX],
+    position_compare_accepted: [AtomicU64; MTP_K_MAX],
+    position_drawn_tested: [AtomicU64; MTP_K_MAX],
+    position_drawn_accepted: [AtomicU64; MTP_K_MAX],
+    position_residual: [AtomicU64; MTP_K_MAX],
 }
 
 impl SpecCounters {
@@ -615,9 +708,75 @@ impl SpecCounters {
                 break;
             }
             self.position_tested[index].fetch_add(1, Ordering::Relaxed);
-            if (index as u64) < stood {
+            let accepted = (index as u64) < stood;
+            if accepted {
                 self.position_accepted[index].fetch_add(1, Ordering::Relaxed);
             }
+            let by_kind = match round.kind {
+                DrafterKind::Suffix => {
+                    (&self.position_suffix_tested, &self.position_suffix_accepted)
+                }
+                DrafterKind::Mtp => (&self.position_mtp_tested, &self.position_mtp_accepted),
+                DrafterKind::Plain => continue,
+            };
+            by_kind.0[index].fetch_add(1, Ordering::Relaxed);
+            if accepted {
+                by_kind.1[index].fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(sampled) = round.diag.sampled {
+                let (tested, accepted_by_rule) = if sampled.drawn {
+                    (&self.position_drawn_tested, &self.position_drawn_accepted)
+                } else {
+                    (
+                        &self.position_compare_tested,
+                        &self.position_compare_accepted,
+                    )
+                };
+                tested[index].fetch_add(1, Ordering::Relaxed);
+                if accepted {
+                    accepted_by_rule[index].fetch_add(1, Ordering::Relaxed);
+                }
+                if sampled.residual && index as u64 == stood {
+                    self.position_residual[index].fetch_add(1, Ordering::Relaxed);
+                    self.residuals.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        match round.diag.suffix {
+            SuffixLookup::Primary { long_only: false } => {
+                self.lookup_primary.fetch_add(1, Ordering::Relaxed);
+            }
+            SuffixLookup::Primary { long_only: true } => {
+                self.lookup_long.fetch_add(1, Ordering::Relaxed);
+            }
+            SuffixLookup::Short => {
+                self.lookup_short.fetch_add(1, Ordering::Relaxed);
+            }
+            SuffixLookup::Miss => {
+                self.lookup_miss.fetch_add(1, Ordering::Relaxed);
+            }
+            SuffixLookup::Agreement { .. } => {
+                self.lookup_agreement.fetch_add(1, Ordering::Relaxed);
+            }
+            SuffixLookup::NotAttempted => {}
+        }
+        match round.diag.gate {
+            Corroboration::Passed => {
+                self.gate_passed.fetch_add(1, Ordering::Relaxed);
+            }
+            Corroboration::Refused => {
+                self.gate_refused.fetch_add(1, Ordering::Relaxed);
+            }
+            Corroboration::NotAttempted => {}
+        }
+        match round.diag.sampled {
+            Some(sampled) if sampled.drawn => {
+                self.sampled_drawn_rounds.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(_) => {
+                self.sampled_compare_rounds.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {}
         }
         if round.kind == DrafterKind::Suffix {
             self.suffix_rounds.fetch_add(1, Ordering::Relaxed);
@@ -4392,6 +4551,7 @@ mod tests {
             probe_ns: 0,
             step_ns: 0,
             all_finite: true,
+            diag: Default::default(),
         });
         // A second round with no draft at all: the plain arm, one id.
         inner.stats.speculation.record(&DraftedRound {
@@ -4404,6 +4564,7 @@ mod tests {
             probe_ns: 0,
             step_ns: 500_000,
             all_finite: true,
+            diag: Default::default(),
         });
         let after = metrics(&engine);
         assert_eq!(after["inferno_gpu_local_spec_rounds"], 2);
@@ -4483,6 +4644,7 @@ mod tests {
             probe_ns: 0,
             step_ns: 0,
             all_finite: true,
+            diag: Default::default(),
         };
         // Three drafts, two stood: positions 1 and 2 agreed, position 3 was
         // reached and missed.
