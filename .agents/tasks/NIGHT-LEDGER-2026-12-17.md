@@ -2809,3 +2809,10 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   15.49 us (warm 13.98 vs 14.40, unstable, above target); four-warp column partition cold 42.37 / warm 25.92
   vs 14.66 baseline (much worse). `zig build test-moe` passed for both.
 - No gate runs owed (no landing). R3 next: q8 pair occupancy.
+
+## 13:15 (12-23) — R3 q8 pair/f32x occupancy REFUTED (note only, `1475573` merged): best ~5-6 % = 0.09 ms/token, below target
+
+- Bit-identical across screened grid forms. Best pair: n=640 13.47 -> 12.64 us (6.2 %), n=512 11.97 -> 11.36 us
+  (5.1 %), best DRAM 56.7 % cold; occupancy stays ~15-18 %. Best rows: k=6144 42.69 -> 40.90 us (4.2 %);
+  shared rows2_8 regressed (48.19 us). Projected family saving ~0.09 ms/token cold vs 0.3-0.5 target.
+- No landing/gates. R4 hyper-up next (nominal 0.49 ms).
