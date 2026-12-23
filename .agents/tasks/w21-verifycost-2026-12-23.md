@@ -56,10 +56,12 @@ checkpoint restore); its rows=1/rows=5 counted-launch table also shows the
 NVFP4 families, rather than attention or route resolution, carrying the warm
 excess. It is historical evidence, not a new current-lane wall measurement.
 
-The source review found a specific repeated term in the two row-batched NVFP4
-kernels: each activation row calls `dot_e2m1_8_hw` again for the same packed
-weight word, so the E2M1 decode is repeated once per row. The Q8 shared-row
-kernel already decodes a unit once and reuses it across its row accumulators.
+The initial source-review hypothesis was a specific repeated term in the two
+row-batched NVFP4 kernels: each activation row calls `dot_e2m1_8_hw` again for
+the same packed weight word, so the E2M1 decode might be repeated once per row.
+The Q8 shared-row kernel already decodes a unit once and reuses it across its
+row accumulators. Section 2 records that the compiled NVFP4 body already reused
+the decode and refutes this hypothesis.
 The selected change is therefore to decode each NVFP4 unit's gate/up (or down)
 words once per unit and reuse those exact values across the row accumulators.
 The fmaf order, scales, reductions and output words stay unchanged; the
@@ -103,3 +105,63 @@ was reverted; no kernel change remains. A rows=2 SKIP=1000 post-audit attempt
 also aborted with status 134 in the known concurrent audit recorder path and
 is not used as evidence. The next mechanism needs a new decision; this lane
 has not silently started a second kernel arm.
+
+## 3. Audit windows and marginal-cost attribution
+
+The table below is the collected audit record, not a set of clean wall-time
+measurements. `Q8` is the canonical Q8 rows/shared family (shape variants are
+summed); `G/U` and `D` are the NVFP4 grouped gate/up and down families. Family
+entries are recorded ms / launches. The rows=1 reference is the steady
+W21-RAWPROF window; the rows=4 SKIP=160 window and the rows=5 reference have
+incomplete forward coverage and are not steady wall references either.
+
+| rows | window | launches recorded / issued | sampled ms | forward ms (sampled/wall) | largest recorded families (ms / launches) |
+|---:|---|---:|---:|---:|---|
+| 1 | steady RAWPROF | 1,071 / 1,071 | 19.0135 | 20.8160 (91.3%) | Q8 5.4500/108; G/U 2.1725/48; hyper-down 1.8465/97; D 1.1445/48 |
+| 1 | cold SKIP=4 | 1,200 / 1,200 | 22.8026 | 207.3645 (11.0%) | Q8 5.3753/108; pair 2.2046/103; f32x 2.1859/103; G/U 2.1803/48 |
+| 2 | cold SKIP=4 | 1,363 / 1,363 | 26.1581 | 221.1945 (11.8%) | Q8 5.6587/108; G/U 3.4188/83; D 1.9335/83; hyper-down 1.8882/97 |
+| 2 | warm SKIP=1000 | 1,196 / 1,196 | 22.9790 | 32.2033 (71.4%) | Q8 5.6721/108; G/U 3.4067/52; D 1.8387/52; hyper-down 1.8903/97 |
+| 3 | cold SKIP=4 | 1,263 / 1,263 | 28.0415 | 46.9623 (59.7%) | G/U 5.3856/64; Q8 6.3230/112; D 2.8417/64; hyper-down 1.9509/97 |
+| 4 | cold SKIP=4 | 1,642 / 1,642 | 37.8611 | 436.2114 (8.7%) | G/U 7.2441/174; Q8 6.2896/108; D 4.2103/174; hyper-up 3.2451/97 |
+| 4 | SKIP=160, low coverage | 1,362 / 1,362 | 33.3861 | 59.8432 (55.8%) | Q8 7.0767/112; G/U 5.6716/82; hyper-up 3.2480/97; D 3.1840/82; hyper-down 2.4149/97 |
+| 5 | post-A2ROWS SKIP=4 reference | 1,343 / 1,344 | 37.1067 | 45.1733 (82.1%) | G/U 7.3399/71; Q8 7.5735/110; D 4.0395/71; hyper-down 2.2115/96; hyper-up 1.9693/96 |
+
+A current-lane warm rows=1 event dump was not obtained: the exact-token audit
+gate did not fire for the warm fixture, and SKIP=4 landed on a cold forward.
+The steady rows=1 reference is therefore used only as a reference, not as a
+paired wall measurement. Cold SKIP=4 forwards are excluded from the slope fit;
+rows=3 is also excluded because its window is cold.
+
+Using the canonical family times at rows 2 (warm), 4 (SKIP=160), and 5
+(post-A2ROWS reference), a least-squares slope in rows gives **4.77985 ms/row**
+for total sampled device time. The pairwise total slopes are 5.20355 ms/row
+from rows 2 to 4, 3.72060 ms/row from rows 4 to 5, and 4.70923 ms/row from rows
+2 to 5. The steady rows=1 to warm rows=2 difference is 3.96550 ms/row, but it
+crosses different context/fixture conditions and is not a clean marginal wall.
+
+The leading canonical-family regression slopes (rows 2/4/5) are:
+
+| family | ms/row |
+|---|---:|
+| NVFP4 grouped gate/up | +1.2855 |
+| NVFP4 grouped down | +0.7249 |
+| Q8 rows/shared | +0.6436 |
+| GDN decode | +0.3085 |
+| Q8 pair | +0.3073 |
+| attention decode | +0.2903 |
+| Q8 f32x | +0.2888 |
+| hyper up / down | +0.1578 / +0.1292 |
+| Q8 qsplit / gather | +0.1539 / +0.1345 |
+| route resolution | +0.0328 |
+
+These are audit-attribution slopes with device-event inflation and mixed
+coverage, not a claim that the served wall marginal is 4.77985 ms/row. For a
+historical warm cross-check only, the prior W21-VERIFYATTN probe has rows=1
+20.8318 ms and rows=5 36.6764 ms sampled, an excess of 15.8446 ms over four
+rows, or **3.96115 ms/row**; it is not a current-lane wall result. The <=4
+ms/row target, auto conv >=60 t/s, and struct >=100 t/s are not established by
+this profile. The recommended next mechanism for another lane is to investigate
+true NVFP4 row-group weight-slab reuse/scheduling (including the groups beyond
+`group_rows_tile` that loop over rows), priced with a new prediction and SASS
+check; decode reuse alone is already present in the compiler output. No second
+kernel mechanism was attempted in this lane.
