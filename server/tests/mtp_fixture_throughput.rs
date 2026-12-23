@@ -217,7 +217,8 @@ struct Arm {
     label: &'static str,
     speculation: SpeculationConfig,
     /// `INFERNO_SAMPLED_SPEC=1` for this arm: a sampled request with a narrow
-    /// `top_k` may then run the drafted loop (default off, W20-SAMP).
+    /// `top_k` may then run the drafted loop. False arms set `0` explicitly so
+    /// they remain off controls under the production default-on switch.
     sampled_spec: bool,
     /// Force `temperature 0` on every fixture: the raw decode number.
     raw: bool,
@@ -636,7 +637,7 @@ async fn the_basalt_fixtures_measure_like_for_like() {
             if arm.sampled_spec {
                 std::env::set_var("INFERNO_SAMPLED_SPEC", "1");
             } else {
-                std::env::remove_var("INFERNO_SAMPLED_SPEC");
+                std::env::set_var("INFERNO_SAMPLED_SPEC", "0");
             }
         }
         let engine = start_engine(&directory, &tokenizer, arm.speculation).await;

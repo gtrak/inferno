@@ -105,7 +105,7 @@
 //! the target's `p` and the drafter's `q`, and the round keeps a drawn draft
 //! with probability `min(1, p/q)` or draws the residual `max(p − q, 0)`. That
 //! is behind [`SAMPLED_SPEC_VARIABLE`] (`INFERNO_SAMPLED_SPEC`, **default
-//! off**) and only for a narrow mode; a request that fixed its own seed keeps
+//! on**) and only for a narrow mode; a request that fixed its own seed keeps
 //! the comparing rule instead (`engine::sampled`'s module doc), whose stream is
 //! the unassisted one id for id.
 //!
@@ -703,18 +703,20 @@ fn publish_cache_stats(inner: &Inner, cache: Option<&PrefixCache>) {
 }
 
 /// `INFERNO_SAMPLED_SPEC`: whether a sampled request may run the drafted loop
-/// (W20-SAMP). Default **off** — unset, `0`, `off`, `false` — so a sampled
-/// request runs unassisted exactly as it did before the mechanism landed;
-/// `1`, `on` or `true` turns it on. Read once at engine start, like
-/// `INFERNO_MTP_K`.
+/// (W20-SAMP, production default since W21-DEFAULTS). Absent, empty or any
+/// value other than an explicit off value turns it on; `0`, `off`, `false` and
+/// `no` turn it off. Read once at engine start, like `INFERNO_MTP_K`.
 const SAMPLED_SPEC_VARIABLE: &str = "INFERNO_SAMPLED_SPEC";
+
+/// The value half of the default-on sampled-spec switch.
+fn sampled_spec_value(value: Option<&str>) -> bool {
+    let value = value.map(|value| value.trim().to_ascii_lowercase());
+    !matches!(value.as_deref(), Some("0" | "off" | "false" | "no"))
+}
 
 /// Whether the sampled drafted loop is switched on in this process.
 fn sampled_spec_enabled() -> bool {
-    match std::env::var(SAMPLED_SPEC_VARIABLE) {
-        Ok(value) => matches!(value.trim(), "1" | "on" | "true" | "yes"),
-        Err(_) => false,
-    }
+    sampled_spec_value(std::env::var(SAMPLED_SPEC_VARIABLE).ok().as_deref())
 }
 
 /// Everything the engine handle and the engine thread share.
@@ -4230,6 +4232,29 @@ mod tests {
             logits: None,
             chunks,
             prefilled_rows: rows,
+        }
+    }
+
+    #[test]
+    fn sampled_spec_defaults_on_and_only_explicit_off_values_disable_it() {
+        for value in [
+            None,
+            Some(""),
+            Some(" "),
+            Some("1"),
+            Some("on"),
+            Some("yes"),
+        ] {
+            assert!(
+                sampled_spec_value(value),
+                "{value:?} must enable sampled spec"
+            );
+        }
+        for value in ["0", "off", "false", "no", " OFF "] {
+            assert!(
+                !sampled_spec_value(Some(value)),
+                "{value:?} must disable sampled spec"
+            );
         }
     }
 
