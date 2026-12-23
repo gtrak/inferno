@@ -36,3 +36,28 @@ is explicitly out of scope here. A T=1 pair would not exercise rows>1 verify
 arithmetic, while T=66 does. Unless a bit-identity proof is available, the
 paired control/arm gate will therefore use **T=66, 100 chunks**, with the same
 base and fresh processes; its wall and the 0.05568 bar will be reported.
+
+## 1. Audit refutation and revised target (2026-12-23)
+
+The rows==1 versus rows==5 audit at past 565 refutes the attention sub-hypothesis:
+`attn_decode_row` is 12 launches / 0.1912 ms at rows=1 and 60 launches /
+0.9563 ms at rows=5, linear and cheap. The audited device total rises from
+20.5115 ms to 45.4629 ms. The NVFP4 grouped families rise from 2.2314 ms +
+1.1638 ms (48 launches each) to 8.2096 ms + 4.9431 ms (196 launches each);
+`moe_route_resolve` is 0.1754 ms at rows=1 and 3.1367 ms at rows=5. The rows=9
+audit at the same position gives `attn_decode_row` 108 launches / 1.7077 ms,
+NVFP4 grouped gate/up rows 226 launches / 10.7416 ms and down rows 226 launches /
+7.4766 ms, with `gemv_q8_rows_shared_f16` 108 launches / 10.8904 ms and
+`moe_route_resolve` 48 launches / 5.9804 ms.
+
+The dispatch review names the multiplier: the 196 rows=5 launches are not a
+per-row loop inside the grouped kernel. The resolver runs on all 48 layers, but
+the cold route status misses send layers through the eager `moeRoutedSlab`
+fallback; `routedExpertSlabGroupedRows` then runs once per provider-capacity
+expert batch. The first target forward is cold (only 7.4% of its wall is in the
+launch brackets), so this is a fallback-batching finding, not yet a measurement
+of the warm device-route path. The revised target is to remove that fallback
+batch multiplier where the residency path permits it, with the NVFP4 grouped
+rows family targeted from 13.15 ms toward ~3.5 ms; no kernel edit is made from
+the cold number alone. A warm/hit rows=5 and rows=9 audit is required before the
+edit, and the rows==1 path remains untouched.
