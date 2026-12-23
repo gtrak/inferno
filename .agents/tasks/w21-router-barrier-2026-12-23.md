@@ -71,3 +71,69 @@ refuted rather than landed or hidden by a tolerance.
    `cargo fmt --check`.
 5. Commit code and the measurement note separately, push
    `origin lane/w21-router-barrier`, and report numbers or "not reached".
+
+## Execution record — both exact arms refuted; no kernel landed
+
+The prediction was committed as `afab4df` before the first new build or GPU
+measurement. Standalone sources, binaries and logs are under
+`/tmp/w21-router-barrier/`; they include the current slot-16 `moe.cu` directly.
+The small arrival arm and the larger warp-partition arm were each built outside
+a measurement window and run under the whole-box `tools/gpu-lock.sh`. The
+router bit-identity shard passed for both arms, including random, all-equal,
+twelve-equal, non-whole-block and k=640 cases; the full `zig build test-moe`
+shard also exited 0 with `INFERNO_GUARD_BANDS=0` for iteration. No arithmetic
+or KLD arm was taken.
+
+### A. Arrival-only arm (reverted)
+
+The two arrival CTA barriers became warp0 `__syncwarp` plus a shuffle of the
+atomic result. ptxas reported 65 registers, 0 local/shared spills and 22,816 B
+of shared memory. Same-session cold-L2 ncu:
+
+| measurement | baseline | arrival-only |
+|---|---:|---:|
+| duration | 15.49 us | 15.65 us |
+| DRAM bytes / % | 2.66 MB / 35.20 % | 2.66 MB / 34.90 % |
+| achieved occupancy | 14.47 % | 14.01 % |
+| executed instructions | 696,896 | 693,188 |
+| CTA-barrier stall guidance | 50.3 % | 50.7 % |
+
+Warm standalone, 6 samples + 12 warm-up launches, paired again at 12:04 UTC:
+baseline median **14.400 us**, arrival-only **13.984 us** (-0.416 us). An
+earlier pair was 14.560 -> 14.400 us, so the small warm effect is not stable
+enough to quote as a landing. The cold result was slower and neither arm reached
+the <=10–11 us target. This arm was reverted.
+
+Paired warm session: start load **0.76, 0.81, 0.77**, `buff/cache` **52,982
+MiB**; end load **0.78, 0.82, 0.77**, `buff/cache` **52,982 MiB**.
+
+### B. Four-warp column partition (reverted)
+
+Each warp owned two columns, used `__syncwarp` for its own cp.async stages, and
+read the activation directly from `a`; one final CTA barrier published the logit
+stores before warp0 arrival. The per-column accumulation chain and top-k were
+unchanged, and the bit-identity shard passed. ptxas reported 92 registers, 0
+local/shared spills and 18,688 B of shared memory, but the result was much
+slower:
+
+| measurement | baseline | four-warp partition |
+|---|---:|---:|
+| cold ncu duration | 15.49 us | **42.37 us** |
+| DRAM bytes / % | 2.66 MB / 35.20 % | 2.66 MB / 12.87 % |
+| achieved occupancy | 14.47 % | 14.71 % |
+| executed instructions | 696,896 | **2,577,412** |
+| average active threads/warp | 14.68 | 3.16 |
+| dominant stall guidance | CTA barrier 50.3 % | L1TEX 35.5 % |
+| warm median, 6 + 12 | 14.656 us | **25.920 us** |
+
+The larger session started at load **1.02, 0.84, 0.77**, `buff/cache` **53,169
+MiB**, and ended at load **1.06, 0.87, 0.79**, `buff/cache` **52,980 MiB**.
+The extra half-active instruction issue and direct activation reads refuted
+the prediction; the target was not reached.
+
+**Stop:** both kernel edits were reverted. The final tree has no router code
+change. Since neither arm was faster, no engine landing, digest x2, 64-step id
+run, paired perfbench burst, fixture wall run, `zig build test-cpu`, release
+Cargo build, or Cargo fmt gate was run. The next decision is whether to pursue
+a different router mechanism; this lane does not take a KLD arm without a new
+approved direction.
