@@ -2816,3 +2816,10 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   (5.1 %), best DRAM 56.7 % cold; occupancy stays ~15-18 %. Best rows: k=6144 42.69 -> 40.90 us (4.2 %);
   shared rows2_8 regressed (48.19 us). Projected family saving ~0.09 ms/token cold vs 0.3-0.5 target.
 - No landing/gates. R4 hyper-up next (nominal 0.49 ms).
+
+## 13:45 (12-23) — R4 hyper-up REFUTED (note only, `23ffb96` merged): no landing
+
+- Staged uint4 arm bit-identical; cold ncu 19.20 us / 70.64 % vs shipped 19.04 us / 71.13 %; warm 7.186 vs
+  6.864 us (+4.7 %). Occupancy arm compile-refuted (40 regs but 56 B stack, spills). No gates owed.
+- R1..R4 all refuted for landing (each 0-0.1 ms projected). R5 gdn reg-state next; after that the raw gap
+  needs a structural (launch-chain / byte / verify-row design) lane, not small-kernel tweaks.
