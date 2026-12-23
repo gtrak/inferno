@@ -2823,3 +2823,13 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   6.864 us (+4.7 %). Occupancy arm compile-refuted (40 regs but 56 B stack, spills). No gates owed.
 - R1..R4 all refuted for landing (each 0-0.1 ms projected). R5 gdn reg-state next; after that the raw gap
   needs a structural (launch-chain / byte / verify-row design) lane, not small-kernel tweaks.
+
+## 14:15 (12-23) — R5 gdn reg-state REFUTED (note only merged): all R1..R5 structural queue closed, none landed
+
+- R5: launch-bounds arm spilled; 2-way/4-way column splits bit-identical but slower (cold 24.0/23.8 us vs 15.58
+  control; warm 14.4 vs 8.9 us). No code change.
+- Queue closed: R1 hyper-down, R2 router barrier, R3 q8 pair, R4 hyper-up, R5 gdn reg — every small-kernel
+  structural arm landed 0-6 % (<= 0.1 ms projected), below the 0.3-0.6 ms bar. The ncu profile's roof gaps
+  are real but not collectable by per-kernel edits at this size (ramp/tail/occupancy without reassociation).
+- Raw gap 20.15 vs 16.6 ms and assisted gap remain: requires a structural lane (launch-chain/graph revisit,
+  hc8-down byte lever trade, or a new verify-row design) — operator decision pending.
