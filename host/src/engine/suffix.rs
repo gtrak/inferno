@@ -362,6 +362,17 @@ impl SuffixDrafter {
             }
         }
         let (take, matched, end) = best.ok_or(ProposalMiss::NoMatch)?;
+        // A longer backward match is what distinguishes the selected source
+        // from a common short gram. Only occurrences with that same extended
+        // match vote on its continuation; a different continuation after a
+        // shorter gram must not veto a unique long source.
+        let matching: Vec<usize> = matching
+            .into_iter()
+            .filter(|&other| {
+                other + 1 >= matched
+                    && self.tokens[other + 1 - matched..=other].eq(&self.tokens[count - matched..])
+            })
+            .collect();
         let (agreed, agreeing) = self.agreed_prefix(&matching, end, take);
         if agreed == 0 {
             return Err(ProposalMiss::Disagree);
@@ -816,9 +827,8 @@ mod tests {
         assert_eq!(found.occurrence_end, 7, "the old 8-gram occurrence");
         assert_eq!(found.drafts, vec![70, 71]);
         assert_eq!(
-            found.agreeing, 2,
-            "the long-table source and the newest short-list row share the next id; \
-             the trigram list's two slots are the newest filler row and the tail itself"
+            found.agreeing, 1,
+            "only the selected eight-token source votes; shorter trigram rows do not veto it"
         );
     }
 
@@ -826,7 +836,7 @@ mod tests {
     #[test]
     fn agreeing_counts_the_occurrences_that_share_the_first_drafted_id() {
         let mut corroborated = enabled(2, 3);
-        corroborated.push_all(&[1, 2, 3, 40, 41, 1, 2, 3, 40, 41, 1, 2, 3]);
+        corroborated.push_all(&[1, 2, 3, 40, 41, 9, 1, 2, 3, 40, 41, 1, 2, 3]);
         let found = corroborated.propose().expect("two rows agree");
         assert_eq!(
             found.agreeing, 2,

@@ -2636,6 +2636,15 @@ impl RoundDevice for ClusterRounds<'_> {
 }
 
 impl SampledDevice for ClusterRounds<'_> {
+    fn mtp_drafts(
+        &mut self,
+        pending: u32,
+        seed: MtpSeed,
+        k: usize,
+    ) -> Result<MtpDrafts, RoundError> {
+        RoundDevice::mtp_drafts(self, pending, seed, k)
+    }
+
     fn verify_rows(&mut self, pending: u32, drafts: &[u32]) -> Result<RoundRows, RoundError> {
         match round_rows_on_ranks(self.cluster, pending, drafts) {
             Ok((rows, position)) => {
