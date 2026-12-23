@@ -157,8 +157,8 @@ pub trait SampledDevice {
     /// target's per-row ids **and** logits. No accept rule, no rollback.
     fn verify_rows(&mut self, pending: u32, drafts: &[u32]) -> Result<RoundRows, RoundError>;
 
-    /// The module's argmax chain without a verify, used only to corroborate a
-    /// single-occurrence suffix proposal on the seeded comparing path.
+    /// The module's argmax chain without a verify, used to corroborate a fixed
+    /// suffix proposal on the seeded comparing path.
     fn mtp_drafts(
         &mut self,
         pending: u32,
@@ -809,6 +809,41 @@ mod tests {
                 "suffix drafts {suffix_drafts}: a compare round must emit the unassisted stream"
             );
         }
+    }
+
+    /// A repeated history must actually pass through the sampled corroboration
+    /// gate when the module is available; a plain or MTP-only round is not a
+    /// test of this path.
+    #[test]
+    fn a_compare_round_gates_a_suffix_proposal_on_the_module() {
+        let prompt = vec![100, 101, 102, 100, 101, 102];
+        let mut portfolio = DrafterPortfolio::new(DrafterConfig {
+            suffix_drafts: 2,
+            suffix_min_match: 2,
+            mtp_k: 2,
+            mtp_draft_k: 2,
+        });
+        portfolio.push_all(&prompt);
+        let mut device = FakeSampled::new(&prompt);
+        let mut sampler = Sampler::new(narrow_mode(), 0x5EED).expect("a valid mode");
+        let mut seed = Some(MtpSeed::after_prefill(&prompt));
+        // `100` makes the trailing `101 102 100` occur at the earlier copy.
+        let round = run_sampled_round(
+            &mut device,
+            &mut portfolio,
+            &mut sampler,
+            false,
+            100,
+            &mut seed,
+            MAX_DRAFTS,
+        )
+        .expect("the fake device runs the round");
+        assert_ne!(
+            round.diag.gate,
+            Corroboration::NotAttempted,
+            "the suffix proposal must be corroborated or refused"
+        );
+        assert!(!round.diag.sampled.expect("a sampled round").drawn);
     }
 
     /// **The gate for the drawn arm**: a drawn proposal's emitted token has the
