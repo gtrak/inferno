@@ -238,9 +238,9 @@ const scores_tc_threads: u32 = scores_tc_warps * 32;
 /// reports (`.agents/tasks/indexer-tensor-core.md`).
 const scores_variable = "INFERNO_INDEXER_MMA";
 
-/// `INFERNO_ATTN_DECODE_SPLIT=on`: the decode step's single query row runs the
+/// `INFERNO_ATTN_DECODE_SPLIT`: the decode step's single query row runs the
 /// split-K reduction (`attn_decode_row`, 32 warps a head) instead of the
-/// one-warp-per-head streaming row (`attn_prefill_row`).
+/// slot-order fold (`attn_prefill_row_fold`).
 ///
 /// Both read the same gather with the same masking; they differ in the order
 /// the 2,049 selected keys are summed, so the arm is an **arithmetic change**
@@ -251,18 +251,19 @@ const scores_variable = "INFERNO_INDEXER_MMA";
 /// against this form's 37.3 us (`tools/bench/attention_decode_row.cu`, 21.9x;
 /// the runtime-typed `attn_decode` is 49.6 us).
 ///
-/// Default **off**: the shipped path stays the streaming row until the KLD
-/// probe reports, and the `rows == 1` byte-identity test is the default's.
+/// Default **on**: the 100-chunk T=1 KLD arm is 0.05438 against the fold
+/// control's 0.05478, inside the 0.05568 bar (W21-SPLITATTN). The
+/// `rows == 1` fold-equivalence test remains the rollback's identity gate.
 ///
-/// Reads `INFERNO_ATTN_DECODE_SPLIT`: unset, empty or `off` is the streaming
-/// row; `on` is the split-K reduction. Spelled inside the `getenv` call because
+/// Reads `INFERNO_ATTN_DECODE_SPLIT`: unset, empty or `on` is split-K; `off`
+/// is the fold rollback. Spelled inside the `getenv` call because
 /// `host/build.rs` scans `core/src` for that literal.
 fn decodeSplitArm() kernel.KernelError!bool {
     assert(decode_warps > 0);
 
-    const value = std.posix.getenv("INFERNO_ATTN_DECODE_SPLIT") orelse return false;
-    if (value.len == 0 or std.mem.eql(u8, value, "off")) return false;
-    if (std.mem.eql(u8, value, "on")) return true;
+    const value = std.posix.getenv("INFERNO_ATTN_DECODE_SPLIT") orelse return true;
+    if (value.len == 0 or std.mem.eql(u8, value, "on")) return true;
+    if (std.mem.eql(u8, value, "off")) return false;
     std.debug.print(
         "INFERNO_ATTN_DECODE_SPLIT: {s} is not an arm; takes on | off\n",
         .{value},
@@ -1675,19 +1676,16 @@ pub const Attention = struct {
         assert(prefill_warps > 0);
         assert(args.rows > 0);
         // The decode step's single query row over its QSA selection is the
-        // context-scaling term: 1.89 ms a launch at `past` 4,000 against 30 us
-        // at `past` 16, three launches a rank. `prefillScalarFold` is that same
-        // arithmetic with the scores spread over a block of warps and the fold
-        // kept in slot order (byte-identical to `prefillScalarRow`, which is
-        // the one-warp streaming form the tests hold as the reference), and it
-        // takes the launch whenever the geometry is one it was compiled for and
-        // there is no per-row selection mask to apply. `prefillScalarSplit` is
-        // the same row and the same geometry reduced across 32 warps a head
-        // instead of streamed by one (`INFERNO_ATTN_DECODE_SPLIT`), which is a
-        // different summation order and therefore an arithmetic arm.
+        // context-scaling term. `prefillScalarSplit` is the default: the same
+        // row and geometry reduced across 32 warps a head instead of streamed
+        // by one. `prefillScalarFold` is the bit-identical slot-order rollback
+        // selected by `INFERNO_ATTN_DECODE_SPLIT=off`. Both take the launch
+        // only within their compiled geometry and shared-memory bound; other
+        // rows, head dims, masks and oversized counts use the general kernel.
         if (args.rows == 1 and
             args.shapes.head_dim == decode_row_head_dim and
-            args.selection_mask == null)
+            args.selection_mask == null and
+            args.count <= selected_slots_max)
         {
             if (self.decode_split) {
                 try self.prefillScalarSplit(args);
@@ -1869,9 +1867,10 @@ pub const Attention = struct {
     /// One block a head, the whole selection spread over the block's warps, and
     /// the row's position read from `positions[0]` as `prefillScalarRow` reads
     /// it - so the two are the same launch arguments and the same masking, and
-    /// the difference between them is the summation order alone. That makes the
-    /// arm an arithmetic change: the caller has to have asked for it, and the
-    /// counts it prints (`decode_row_split` test) are its price.
+    /// the difference between them is the summation order alone. The default
+    /// selects this reduction after the W21-SPLITATTN KLD gate;
+    /// `INFERNO_ATTN_DECODE_SPLIT=off` retains the fold rollback, and the
+    /// `decode_row_split` test records the arithmetic's price.
     fn prefillScalarSplit(self: *const Attention, args: PrefillArgs) !void {
         assert(args.rows == 1);
         assert(args.selection_mask == null);
@@ -6560,14 +6559,13 @@ test "the decode row kernel is byte-identical to the warp-scalar prefill" {
         var general_args = row_args;
         general_args.out = general_out;
         general_args.violations = general_violations;
-        // The streaming row is launched by name, not through the dispatch: the
-        // dispatch sends `rows == 1` at this head dim either here (the fold,
-        // which is what this test holds to the streaming row) or to the
-        // split-K reduction (`INFERNO_ATTN_DECODE_SPLIT`), and what this test
-        // holds is the streaming row's arithmetic. The control side is the
-        // general launch named explicitly.
+        // The dispatch sends `rows == 1` at this head dim to split-K by default
+        // or to the fold under `INFERNO_ATTN_DECODE_SPLIT=off`. This test launches
+        // the streaming row, general row and fold by name, so its identity gate
+        // is independent of the process's selected default. The general launch
+        // is the streaming row's control side.
         try harness.attention.prefillScalarGeneral(general_args);
-        // The fold is the shipped dispatch at this geometry: the same scores,
+        // The fold is the rollback dispatch at this geometry: the same scores,
         // the same slot order, the same online max/rescale sequence, with the
         // block's warps doing the scoring instead of one warp a head.
         var fold_args = row_args;
@@ -6605,8 +6603,8 @@ test "the decode row kernel is byte-identical to the warp-scalar prefill" {
 test "the split-K decode row matches the fp32 oracle and is one ulp off the streaming row" {
     var harness = try Harness.open(std.testing.allocator);
     defer harness.deinit();
-    // The arm the engine takes under `INFERNO_ATTN_DECODE_SPLIT=on`, whatever
-    // this process's environment says: what is under test is the split-K row.
+    // The default arm is split-K; set the field explicitly so this test still
+    // exercises that kernel when the process selects the `off` fold rollback.
     harness.attention.decode_split = true;
     const allocator = harness.allocator;
 
@@ -6670,8 +6668,8 @@ test "the split-K decode row matches the fp32 oracle and is one ulp off the stre
             .shapes = shapes,
         };
         // The dispatch sends `rows == 1` at this head dim to the split-K row
-        // while the arm is on, so this is the arm's launch; the control side is
-        // the streaming row named explicitly.
+        // when the field selects the default arm; the control side is the
+        // streaming row named explicitly.
         try harness.attention.prefill(args);
         var row_args = args;
         row_args.out = row_out;
