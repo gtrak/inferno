@@ -3132,7 +3132,7 @@ pub const Model = struct {
     route_eager_miss: bool = false,
     /// Print the per-forward outcome under the existing kernel audit switch.
     route_outcome_audit: bool = false,
-    /// Whether this one-token forward participates in the adaptive policy.
+    /// Whether this decode or verify-row forward participates in the adaptive policy.
     route_policy_step: bool = false,
     /// A2 is optimistic initially. After a speculative miss it runs eager
     /// observation steps; five consecutive all-hit eager steps re-arm it.
@@ -4570,7 +4570,7 @@ pub const Model = struct {
         // walk can restore and rerun the same rows. The flags are per-forward;
         // the retry clears `route_spec_active` so the rerun takes the A1/eager
         // path.
-        self.route_policy_step = tokens == 1 and
+        self.route_policy_step = tokens <= moe.dense_row_rows_max and
             self.route_points != null and self.route_speculative_enabled;
         self.route_spec_active = false;
         self.route_spec_attempted = false;
@@ -4686,7 +4686,7 @@ pub const Model = struct {
             assert(!self.route_audit.enabled or tokens > 1);
         }
         assert(self.state.length == past + tokens);
-        if (self.route_outcome_audit and tokens == 1) {
+        if (self.route_outcome_audit and tokens <= moe.dense_row_rows_max) {
             std.debug.print(
                 "route outcome rank={d} past={d} tokens={d} armed={d} retried={d} spec_miss={d} eager_miss={d}\n",
                 .{
@@ -5524,7 +5524,7 @@ pub const Model = struct {
     /// (`check_layers`).
     fn routeSpecArmed(self: *Model, tokens: u32) bool {
         if (!self.route_speculative_enabled) return false;
-        if (tokens == 1 and !self.route_spec_armed) return false;
+        if (!self.route_spec_armed) return false;
         if (self.route_points == null) return false;
         if (!self.check_layers) return false;
         if (tokens == 0 or tokens > moe.dense_row_rows_max) return false;
@@ -5533,10 +5533,11 @@ pub const Model = struct {
         return self.routeTermsHold(tokens, provider, top_k);
     }
 
-    /// Updates the one-token A2 policy after the head's cross-rank agreement.
+    /// Updates the A2 policy after the head's cross-rank agreement.
     /// `attempted` distinguishes a speculative outcome from an eager
     /// observation; `miss` is the any-rank answer for layer split and the
-    /// local answer for a single-rank model. Rows keep their existing policy.
+    /// local answer for a single-rank model. Decode and verify rows share the
+    /// same arming state and observation window.
     fn updateRouteSpecPolicy(self: *Model, attempted: bool, miss: bool) void {
         assert(self.route_policy_step);
         assert(self.route_points != null);
