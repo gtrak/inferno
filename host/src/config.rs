@@ -518,8 +518,8 @@ const FOREIGN_VARIABLES: [(&str, &str); 74] = [
     (
         "sampled_spec",
         "host/src/engine/local.rs: the sampled drafted loop's switch \\
-         (`INFERNO_SAMPLED_SPEC`, default off; `1`/`on`/`true` admits a narrow \\
-         sampled request to the drafted loop, W20-SAMP)",
+         (`INFERNO_SAMPLED_SPEC`, default on; absent/empty = on and `0`/`off` = \\
+         off; a narrow sampled request may use the drafted loop, W20-SAMP/W21-DEFAULTS)",
     ),
     ("tp4", "host/tests/real_decode.rs input"),
 ];

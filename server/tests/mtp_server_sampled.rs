@@ -468,7 +468,7 @@ async fn sampled_speculation_serves_the_unassisted_text_and_a_faster_window() {
 
     // ---- the control: speculation off, the sampled request unassisted ------
     // SAFETY: the test binary owns the process's environment for its lifetime.
-    unsafe { std::env::remove_var("INFERNO_SAMPLED_SPEC") };
+    unsafe { std::env::set_var("INFERNO_SAMPLED_SPEC", "0") };
     let off = start(&directory, &tokenizer, SpeculationConfig::default()).await;
     eprintln!(
         "=== arm: off (speculation disabled, load {})",

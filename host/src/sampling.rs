@@ -1432,6 +1432,21 @@ mod tests {
         assert_eq!(got.as_slice(), &reference[..SAMPLED_NARROW_MAX as usize]);
     }
 
+    /// A nucleus threshold alone is not a request-level narrow bound. On a
+    /// flat 128-token row, `top_p = 0.95` keeps 122 ranks, past the 64-token
+    /// bound, so admitting every `top_p <= 0.95` request would change the
+    /// sampling path without proving its support is narrow.
+    #[test]
+    fn top_p_alone_does_not_prove_the_narrow_support_bound() {
+        let mode = Mode::top_p(1.0, 0.95);
+        assert!(!mode.narrow());
+        let distribution = Sampler::new(mode, SEED)
+            .expect("a valid mode")
+            .distribution(&vec![0.0; 128])
+            .expect("a uniform row has mass");
+        assert!(distribution.len() > SAMPLED_NARROW_MAX as usize);
+    }
+
     /// `sample` is `distribution` + `draw` on the same stream: one uniform a
     /// token, the same ids — which is what lets a sampled speculative round
     /// reproduce the unassisted stream (`engine::sampled`).
