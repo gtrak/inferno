@@ -2750,3 +2750,19 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   Digest `dc85c99fe0092e4d` x2, 0 of 248,320 logits differ; test-cpu, builds, fmt green. Pushed 182c5d5.
 - Scoreboard now (t/s, ours -> basalt): raw conv 49.62 / prose ~48.2 / struct 46.15 -> basalt 60.3 / 60.6 / 60.3;
   auto conv 50.86 / prose 52.51 / struct 81.45 -> basalt spec-8 104.52 / 102.72 / 161.05.
+
+## 09:20 (12-23) — W21-RAWPROF merged (note only, `40a1967`): decode kernels are near the DRAM roof — raw room is structural, not a narrow edit
+
+- Engine ncu replay failed (LaunchFailed); counters are standalone cold-L2 harnesses built from the same .cu
+  sources at the audited grids. Current engine audit (steady long-context, `--past-tokens 3800`): 1,071 launches,
+  **19.0135 ms sampled in 20.8160 ms forward**, largest family `gemv_q8_rows_f16` 5.45 ms.
+- ncu roofline: `gemv_q8_rows_f16` n=10240 64.99 us / 28.49 MB = **89.7 % DRAM**, occ 87 %; qsplit 91.6 %;
+  nvfp4 gate_up 85.6 % / down 83.0 %; q8 rows f32x 81.5 %; hyper up 71.6 %; hyper down 66.3 % (occ 18.7 %,
+  grid-limited 324 x1-warp); router 34.5 % DRAM, CTA barrier 48.6 % stall; gdn reg 42 %. Attention split-K 13 %,
+  fold 1.2 % (it is a latency/streaming kernel, not byte-bound).
+- Q8 rows at m=2/4/8: bytes STAY ~28.5-28.7 MB (weight walk shared); duration 65 -> 79.6 -> 117.8 -> 193.3 us
+  (instruction-bound per row) — verify rows do share weight bytes in the kernel.
+- Largest nominal non-attention cold roof gaps: hyper-down 6.6 us/launch (~0.64 ms over 97), hyper-up ~0.49 ms,
+  nvfp4 gate/up ~0.25 ms, router barrier ~0.49 ms nominal (not byte-bound). No counter-identified bit-identical
+  edit with a credible 2-3 ms effect; lane stopped profile-only. Next structural items: hyper-down split design,
+  router barrier, host/launch floor (~1,071 launches vs basalt's ~225 PDL).
