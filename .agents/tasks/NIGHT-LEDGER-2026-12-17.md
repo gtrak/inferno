@@ -2800,3 +2800,12 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   but warm 16.71 -> 16.92 us, occupancy 6.24 %). Neither reached the <= 15-16 us target.
 - No gates run (no engine change). Any split-k that reassociates f32 accumulation needs a KLD arm.
 - R2 next in queue.
+
+## 12:45 (12-23) — R2 router barrier REFUTED (note only, `d50951a` merged): no landing
+
+- Corrected the queue's premise: `moe_router_row_topk` top-k is already warp-shuffle (`router_topk_warp_body`);
+  the 48.6 % CTA-barrier stall is the 10 per-512-chunk `__syncthreads` inside `dense_row_staged_body`.
+- Arms (both bit-identical, router tie/tail oracle tests pass): arrival-barriers-only removal cold 15.65 vs
+  15.49 us (warm 13.98 vs 14.40, unstable, above target); four-warp column partition cold 42.37 / warm 25.92
+  vs 14.66 baseline (much worse). `zig build test-moe` passed for both.
+- No gate runs owed (no landing). R3 next: q8 pair occupancy.
