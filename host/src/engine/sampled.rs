@@ -343,17 +343,15 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
         Chosen::Plain => Chosen::Plain,
     };
     // The greedy portfolio gates a single-occurrence suffix match on the
-    // module's first draft. The seeded sampled comparing path has the same
-    // fixed-proposal rule, so it needs the same gate: without it the suffix's
-    // low-probability false friends displace better MTP proposals. Drawn mode
+    // module's first draft. On the seeded sampled comparing path every fixed
+    // suffix proposal gets the same check: history corroboration alone does
+    // not make a false friend likely to be drawn from the target. Drawn mode
     // is left alone because its proposals carry q and use a different rule.
     let mut precomputed = None;
     let mut probe_ns = 0u64;
     if !drawn && max_drafts > 0 && portfolio.has_mtp() {
         if let Chosen::Suffix(found) = &chosen {
-            if found.agreeing < 2
-                && let Some(at) = *seed
-            {
+            if let Some(at) = *seed {
                 let k = portfolio.mtp_depth().min(max_drafts).max(1);
                 let probe = device.mtp_drafts(pending, at, k)?;
                 if probe.drafts.first() == found.drafts.first() {
