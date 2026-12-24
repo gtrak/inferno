@@ -428,12 +428,24 @@ impl AdaptiveDepth {
     /// made, when it made one: a round at the same depth as the last says
     /// nothing about the marginal, and a round with no measured wall says
     /// nothing at all.
+    ///
+    /// **A round far off the model is not a price observation.** The first
+    /// round of a fresh sequence measured 514 ms against a 30 ms model (cold
+    /// expert fetches and a cold draft module): one such wall drove `fixed` to
+    /// 504 ms and the marginal to the 40 ms ceiling, which locked the policy at
+    /// k = 1 for the rest of the prompt. A wall outside a factor of three of the
+    /// model (either way: a suspiciously cheap round is not a price either) is
+    /// skipped, so an outlier leaves the price as it found it.
     fn observe_cost(&mut self, drafts: usize, wall_ns: u64) {
         if wall_ns == 0 {
             return;
         }
         let depth = drafts as u32;
         let wall = wall_ns as f64;
+        let modelled = self.round_ns(depth);
+        if !(modelled * 0.5..=modelled * 3.0).contains(&wall) {
+            return;
+        }
         if let Some((last_depth, last_wall)) = self.last {
             if last_depth != depth && last_wall > 0.0 {
                 let slope = (wall - last_wall) / (f64::from(depth) - f64::from(last_depth));
@@ -490,6 +502,11 @@ impl AdaptiveDepth {
         assert!(drafts >= 1, "a round drafts at least one id");
         assert!(self.fixed_ns >= 0.0 && self.marginal_ns > 0.0);
         self.fixed_ns + self.marginal_ns * f64::from(drafts)
+    }
+
+    /// The measured marginal draft, in nanoseconds.
+    pub fn marginal_ns(&self) -> f64 {
+        self.marginal_ns
     }
 
     /// The round depth that minimises expected wall per emitted token over
@@ -1089,6 +1106,35 @@ mod tests {
             (before - after).abs() < 1e-6,
             "a same-depth round is no slope"
         );
+    }
+
+    /// A round far off the model is not a price observation: the first round of
+    /// a fresh sequence measured 514 ms against a 30 ms model, and taking it
+    /// drove the fixed part to 504 ms, the marginal to the ceiling and the
+    /// policy to k = 1 for the rest of the prompt.
+    #[test]
+    fn a_cold_round_off_the_model_does_not_move_the_price() {
+        let mut tracker = AdaptiveDepth::new(8);
+        let before = tracker.round_ns(1);
+        let before_marginal = tracker.marginal_ns();
+        tracker.observe(2, 2, 514_000_000);
+        assert!(
+            (tracker.round_ns(1) - before).abs() < 1e-6,
+            "a cold round leaves the price alone"
+        );
+        assert!((tracker.marginal_ns() - before_marginal).abs() < 1e-6);
+        // A suspiciously cheap round is no observation either.
+        tracker.observe(2, 2, 100_000);
+        assert!((tracker.round_ns(1) - before).abs() < 1e-6);
+        // The observation after it prices the round as usual: the outlier did
+        // not become the `last` wall the next transition is measured against.
+        tracker.observe(2, 2, 27_800_000);
+        assert!((tracker.round_ns(2) / 1e6 - 27.8).abs() < 0.01);
+        // And the depth the price implies is not crushed to k = 1: a head at
+        // the served prompt A acceptance keeps a second draft.
+        let mut tracker = AdaptiveDepth::new(8);
+        tracker.observe(2, 2, 514_000_000);
+        assert!(tracker.planned_depth(8) >= 2);
     }
 
     /// The per-position table decides the depth from the *measured* acceptance
