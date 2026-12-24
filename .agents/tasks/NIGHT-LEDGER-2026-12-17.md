@@ -2989,3 +2989,17 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
 - Note: the trunk auto is NOT suffix-only — MTP already carries 3,312/3,588 conv, 4,020/4,260 prose, 1,836/3,962
   struct rounds; basalt's "suffix fills a window" is a window-level rule (draft_policy.cpp), same shape as ours.
 - Kernel work continues: W21-KERNBENCH running on the lock (basalt-vs-ours standalone kernel benchmark, then port).
+
+## 21:40 (12-24) — W21-KERNBENCH merged: head-to-head vs basalt's own kernels — ours are faster per byte; basalt wins only on hyper (bytes) and shared pair (geometry); hc8 hyper-up body improved
+
+- Standalone cold-L2 harnesses for BOTH sides (`tools/bench/kernbench/`, 9 harnesses): basalt >= 15 % faster only on
+  hyper (20-24 %) and the shared gate/up pair (17 %) — both byte/geometry terms, not body wins: our hyper kernel is
+  1.48x faster per byte (314.6 vs 211.8 GB/s). Dense q8, nvfp4 experts, router, gdn, attention, head: ours at or
+  ahead of theirs per byte.
+- Ported one improvement: `ew_hyper_up_column_hc8` batches 4 blocks of loads (same lane/index mapping, same ascending
+  accumulation) + `ew_hyper_up_hc8_streams4` (`__launch_bounds__(128,10)`): standalone cold 24.0 -> 20.1 us,
+  ncu 47.1 -> 72.2 % occupancy, 17.41 -> 13.89 us; 0/2560 words different. test-attn-ew green (hc8 1.123e-7 rel rms).
+- With that body, the hc8 `up` arm (KLD 0.05521, inside 0.05568) turns from a loss into -0.19 ms/token (not -1 ms).
+  Default path untouched (INFERNO_HYPER_HC8 off).
+- Next candidate: evaluate flipping hc8 up (and/or down with the old down body) on the current drafter: does the
+  acceptance regression that blocked down persist for up? If up-only keeps acceptance, -0.19 ms raw is free.
