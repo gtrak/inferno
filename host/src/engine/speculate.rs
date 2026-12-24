@@ -538,33 +538,27 @@ impl AdaptiveDepth {
     }
 
     /// The served policy's choice: the rolling chain-product rule over the
-    /// 1-2 draft rounds (`base`), then a position-aware ladder over deeper
-    /// windows. A deep window is adopted only when every one of its draft
-    /// positions has realized evidence and its own chain product beats the
-    /// shallower rate by [`Self::PROBE_MARGIN`]. Thus p5-p8 near one can keep
-    /// a deep window alive without letting an early miss erase the late
-    /// positions' evidence, while an unobserved position still requires a
-    /// probe instead of being assigned the optimistic prior.
-    ///
-    /// The rolling `alpha` table still drives the base rule. The deep table is
-    /// cumulative realized comparisons/acceptances, carried with the
-    /// prompt-scoped ladder seed; a partial round records only the positions
-    /// it actually compared. A partial probe therefore does not permanently
-    /// poison positions beyond its first miss, and a small late-round drift
-    /// does not force the ladder back to k=1.
+    /// 1-2 draft rounds (`base`), then the trunk's realized-ids ladder. Once
+    /// the prompt has realized evidence at p5 or later, a fully observed deep
+    /// window may also override that ladder: its own per-position chain product
+    /// keeps late reliable positions alive after an early miss. Shallow windows
+    /// retain the trunk policy, so a short prompt with no p5+ evidence does not
+    /// spend extra drafts on deeper windows.
     pub fn planned_depth(&self, base: &RoundCost, current: &RoundCost, max_drafts: u32) -> u32 {
+        let planned = self.planned_depth_realized(base, current, max_drafts);
         let cap = max_drafts.min(self.k_max);
         let base_k = self.depth_within(base, cap.min(2));
-        if cap < 2 {
-            return base_k;
-        }
         let optimistic = |d: u32| f64::from(d + 1) / current.round_ns(d);
-        let mut best = base_k;
-        let mut best_rate = self.expected_tokens(base_k) / current.round_ns(base_k);
-        // Realized position evidence can adopt any fully observed deep window,
-        // including one that overrides a k=1 base after a later miss. Do not
-        // use the unobserved 0.714 prior as evidence for adoption.
-        for d in 3..=cap {
+        let mut best = planned;
+        let mut best_rate = if planned == base_k || !self.measured[(planned - 1) as usize] {
+            optimistic(planned)
+        } else {
+            self.realized[(planned - 1) as usize] / current.round_ns(planned)
+        };
+        // p5+ is the late-window evidence: requiring it here preserves the
+        // trunk's k=3/k=4 behaviour on short A/B/structured prompts while
+        // allowing p5-p8 near one to protect a genuinely deep window.
+        for d in 5..=cap {
             if !self.position_observed(d) {
                 continue;
             }
@@ -574,17 +568,51 @@ impl AdaptiveDepth {
                 best_rate = rate;
             }
         }
-        // Probe only the next rung above the best realized choice. As before,
-        // no unmeasured probe starts from a k=1 base; a probe needs a full
-        // round and an optimistic full-window rate that can actually pay.
-        let next = if best == 1 { 3 } else { best + 1 };
-        if next <= cap
-            && base_k >= 2
-            && self.last_full
-            && !self.position_observed(next)
-            && optimistic(next) > best_rate * (1.0 + Self::PROBE_MARGIN)
-        {
-            return next;
+        best
+    }
+
+    /// The trunk ladder over realized ids, retained for shallow windows and as
+    /// the baseline against which late-position evidence is compared.
+    fn planned_depth_realized(
+        &self,
+        base: &RoundCost,
+        current: &RoundCost,
+        max_drafts: u32,
+    ) -> u32 {
+        let cap = max_drafts.min(self.k_max);
+        let base_k = self.depth_within(base, cap.min(2));
+        if cap < 2 {
+            return base_k;
+        }
+        let optimistic = |d: u32| f64::from(d + 1) / current.round_ns(d);
+        let measured = |d: u32| self.realized[(d - 1) as usize] / current.round_ns(d);
+        let mut best = base_k;
+        let mut best_rate = optimistic(base_k);
+        if base_k < 2 && (!self.last_full || cap < 3) {
+            return base_k;
+        }
+        for d in 3..=cap {
+            let slot = (d - 1) as usize;
+            let next = if best == 1 { d == 3 } else { d == best + 1 };
+            if !next {
+                break;
+            }
+            if self.measured[slot] {
+                let rate = measured(d);
+                if rate > best_rate * (1.0 + Self::PROBE_MARGIN) {
+                    best = d;
+                    best_rate = rate;
+                } else {
+                    break;
+                }
+            } else if base_k >= 2
+                && self.last_full
+                && optimistic(d) > best_rate * (1.0 + Self::PROBE_MARGIN)
+            {
+                return d;
+            } else {
+                break;
+            }
         }
         best
     }
@@ -1154,12 +1182,10 @@ mod tests {
         );
     }
 
-    /// A fully observed deep window can override a k=1 base even when the
-    /// latest round missed: its own p1..p3 evidence, not `last_full`, decides.
-    /// A cold start and a partial probe with unobserved late positions keep the
-    /// base rule.
+    /// Shallow windows keep the trunk's k=1 fallback after an early miss;
+    /// only a window with late p5+ evidence gets the position-aware override.
     #[test]
-    fn a_measured_deeper_depth_overrides_a_k1_base_from_realized_positions() {
+    fn a_shallow_measured_depth_keeps_the_trunk_k1_fallback() {
         let plan = |t: &AdaptiveDepth| t.planned_depth(&RoundCost::SERVED, &RoundCost::CURRENT, 8);
         let mut tracker = AdaptiveDepth::new(8);
         assert_eq!(plan(&tracker), 1, "a cold start takes the base rule's k=1");
@@ -1167,8 +1193,8 @@ mod tests {
         tracker.observe(1, 0);
         assert_eq!(
             plan(&tracker),
-            3,
-            "a later early miss must not erase a fully observed deep window"
+            1,
+            "p1..p3 evidence alone must not change the shallow ladder"
         );
         // A partial k=3 has not compared p3; it is not adopted as deep evidence.
         let mut weak = AdaptiveDepth::new(8);
@@ -1182,6 +1208,26 @@ mod tests {
         unmeasured.observe(1, 0);
         unmeasured.observe(1, 1);
         assert_eq!(plan(&unmeasured), 1);
+    }
+
+    /// A fully observed p5 window can override a k=1 base after a later early
+    /// miss: its late positions remain evidence even when p1 is weak.
+    #[test]
+    fn a_late_position_window_overrides_a_k1_base_after_an_early_miss() {
+        let plan = |t: &AdaptiveDepth| t.planned_depth(&RoundCost::SERVED, &RoundCost::CURRENT, 8);
+        let mut tracker = AdaptiveDepth::new(8);
+        // Seed a fully observed p1..p8 window with p1 at .75 and every late
+        // position at one, while the rolling base remains a cold k=1.
+        for index in 0..8 {
+            tracker.position_tested[index] = 4;
+            tracker.position_accepted[index] = if index == 0 { 3 } else { 4 };
+        }
+        tracker.measured[7] = true;
+        tracker.realized[7] = 9.0;
+        assert!(
+            plan(&tracker) >= 5,
+            "p5+ evidence must survive an early p1 miss"
+        );
     }
 
     /// The ladder seed carries the realized table only: the alphas stay the
