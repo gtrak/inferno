@@ -2918,3 +2918,19 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
 - So the verify gap is not route-readback idle: the rows path cost is the forward work itself + per-launch host
   issue (~1.88 us x 1,284). Next: W21-FUSE2 (hyper norm fusion, GDN projection pairing, indexer small fusions,
   router+resolver retry) on the synthetic slot.
+
+## 17:30 (12-24) — W21-FUSE2 merged (`828d25a`): two more bit-identical fusions — launches 1,023 -> 975, short decode 18.0575 -> 17.867 ms/token; struct raw 47.98, auto 85.98
+
+- Arm A `d9e9fb3`: GDN `in_proj_qkv`+`in_proj_z` as one paired Q8 rows launch (`gemv_q8_pair_rows{,_f16}`,
+  `exec.zig projectGdnQkvZDecodePair` at tokens==1) — 0/16,384 words differ at both shapes; -36 launches.
+- Arm B `8412525`: `indexer_expand` folded into the last group's `indexer_group_topk` launch — word-identical; -12 launches.
+- Gates: digest dc85c99fe0092e4d x2, 65-id chain identical, test-cpu/test-gemm-gemv/test-attn-ew/fmt green; paired
+  clean decode 1150.620/1149.812 -> **1143.473 ms/64 = -0.1054 ms/token (18.0575 -> 17.867)**; audit 1,023 -> **975
+  launches**, 19.04 ms sampled in 20.44 ms forward (93.1%). Fixture: off/raw conv 49.93 / prose 50.39 / struct
+  **47.98**; auto 53.12 / 53.94 / **85.98** (struct ids unchanged 9a04593e660a148f).
+- Not built / recorded: hyper-norm fold (bit-identical form needs an atomic last-block tail in 3 producers, -0.1..-0.2 ms,
+  below bar; family target already below the 2.68 ms byte floor); router+resolver (~0.1 ms; the 134 abort = process-global
+  kernel_audit.beginStep state across rank threads); per-layer graph (exposed non-device 1.40 ms of 20.44 = 6.9 %,
+  a graph can only reach that).
+- Next: W21-PEERING (per-rank stage times, split boundaries for prefill max term, hop-ring vs fetch pool, exposed fetch,
+  device ordering/NUMA) on synthetic.
