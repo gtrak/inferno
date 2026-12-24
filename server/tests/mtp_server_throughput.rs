@@ -158,6 +158,55 @@ fn arms() -> Vec<(&'static str, SpeculationConfig)> {
     ]
 }
 
+/// The arms this window runs: `INFERNO_SERVER_ARMS` is a comma-separated list of
+/// the table's labels (default: every arm), so a diagnostic or a cut-off window
+/// runs one arm instead of the whole sweep.
+fn selected_arms(
+    table: Vec<(&'static str, SpeculationConfig)>,
+) -> Vec<(&'static str, SpeculationConfig)> {
+    let Ok(wanted) = std::env::var("INFERNO_SERVER_ARMS") else {
+        return table;
+    };
+    let labels: Vec<&str> = wanted
+        .split(',')
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .collect();
+    let picked: Vec<(&'static str, SpeculationConfig)> = table
+        .into_iter()
+        .filter(|(label, _)| labels.contains(label))
+        .collect();
+    assert_eq!(
+        picked.len(),
+        labels.len(),
+        "INFERNO_SERVER_ARMS names an arm this harness does not have: {wanted}"
+    );
+    picked
+}
+
+/// The prompts this window runs: `INFERNO_SERVER_PROMPTS` is a comma-separated
+/// list of prompt names (default: all three).
+fn selected_prompts(prompts: Vec<Prompt>) -> Vec<Prompt> {
+    let Ok(wanted) = std::env::var("INFERNO_SERVER_PROMPTS") else {
+        return prompts;
+    };
+    let names: Vec<&str> = wanted
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    let picked: Vec<Prompt> = prompts
+        .into_iter()
+        .filter(|prompt| names.contains(&prompt.name))
+        .collect();
+    assert_eq!(
+        picked.len(),
+        names.len(),
+        "INFERNO_SERVER_PROMPTS names a prompt this harness does not have: {wanted}"
+    );
+    picked
+}
+
 /// One prompt of the sweep: its name, the chat turn and the token budget.
 struct Prompt {
     name: &'static str,
@@ -536,8 +585,8 @@ async fn the_drafted_arms_serve_the_control_text_and_the_window_reports_their_wa
     let tokenizer = Arc::new(
         Tokenizer::from_model_directory(&directory).expect("the checkpoint's tokenizer loads"),
     );
-    let prompts = prompts(&tokenizer);
-    let table = arms();
+    let prompts = selected_prompts(prompts(&tokenizer));
+    let table = selected_arms(arms());
     // The control's answer per prompt (its text and its token count): every
     // arm must reproduce both.
     let mut control: HashMap<&'static str, (String, u32)> = HashMap::new();

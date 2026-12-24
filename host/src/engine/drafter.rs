@@ -619,17 +619,19 @@ impl DrafterPortfolio {
         portfolio
     }
 
-    /// Records one MTP round's outcome into the rolling acceptance: `drafts`
-    /// were proposed and `drafted` of them stood. A suffix round says nothing
-    /// about the module's head and is not recorded.
-    pub fn observe(&mut self, drafts: usize, drafted: u32) {
+    /// Records one MTP round's outcome into the rolling per-position
+    /// acceptance and the round price: `drafts` were proposed, `drafted` of
+    /// them stood, and the round's wall was `wall_ns` (its verify forward plus
+    /// its draft chain). A suffix round says nothing about the module's head
+    /// and is not recorded.
+    pub fn observe(&mut self, drafts: usize, drafted: u32, wall_ns: u64) {
         if drafts == 0 {
             return;
         }
         if let Some(adaptive) = self.adaptive.as_mut() {
             let proposed = drafts.min(MAX_DRAFTS);
             let stood = drafted.min(u32::try_from(proposed).expect("a drafted count"));
-            adaptive.observe(proposed, stood);
+            adaptive.observe(proposed, stood, wall_ns);
             if let Some((memory, prompt_hash)) = &self.ladder {
                 memory.store(*prompt_hash, adaptive.ladder_seed());
             }
@@ -640,11 +642,9 @@ impl DrafterPortfolio {
     /// pick capped at it when the deployment asked for an adaptive one.
     pub fn mtp_depth(&self) -> usize {
         match self.adaptive.as_ref() {
-            Some(adaptive) => (adaptive.planned_depth(
-                &RoundCost::SERVED,
-                &RoundCost::CURRENT,
-                u32::try_from(self.config.mtp_draft_k).expect("a draft depth"),
-            ) as usize)
+            Some(adaptive) => (adaptive
+                .planned_depth(u32::try_from(self.config.mtp_draft_k).expect("a draft depth"))
+                as usize)
                 .min(self.config.mtp_draft_k)
                 .max(1),
             None => self.config.mtp_draft_k,
@@ -1120,7 +1120,12 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
         Plan::Mtp { drafts } => {
             let verify = device.verify_round(pending, &drafts)?;
             let stood = usize::try_from(verify.drafted).expect("a drafted count");
-            portfolio.observe(drafts.len(), verify.drafted);
+            let chain = chain.expect("the MTP plan carries its draft chain");
+            portfolio.observe(
+                drafts.len(),
+                verify.drafted,
+                verify.verify_ns.saturating_add(chain.elapsed_ns()),
+            );
             let mut rows = Vec::with_capacity(drafts.len() + 1);
             rows.push(pending);
             rows.extend_from_slice(&drafts);
@@ -1129,7 +1134,6 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
                 last_token: rows[stood],
                 last_position: device.position() - 1,
             });
-            let chain = chain.expect("the MTP plan carries its draft chain");
             let round = MtpRound {
                 emitted: verify.emitted.clone(),
                 drafts: drafts.clone(),
@@ -1896,12 +1900,15 @@ mod tests {
             mtp_k: 4,
             mtp_draft_k: 4,
         };
-        // A head that stands every draft reaches the ceiling: the ladder climbs
-        // through depths 3 and 4 as their own rounds stand.
+        // The round price every observation here carries: `RoundCost::CURRENT`'s
+        // own shape, so the price does not move under the observations.
+        let wall = |drafts: usize| 20_300_000u64 + 4_850_000 * drafts as u64;
+        // A head that stands every draft reaches the ceiling: the estimate for
+        // every position climbs as its rounds stand.
         let mut standing = DrafterPortfolio::with_adaptive(config);
-        standing.observe(3, 3);
+        standing.observe(3, 3, wall(3));
         for _ in 0..12 {
-            standing.observe(4, 4);
+            standing.observe(4, 4, wall(4));
         }
         assert_eq!(standing.choose(), Chosen::Mtp { k: 4 });
         // The portfolio asks the policy: the same observations give the rule's
@@ -1909,16 +1916,12 @@ mod tests {
         let mut rule = AdaptiveDepth::new(4);
         let mut portfolio = DrafterPortfolio::with_adaptive(config);
         for (drafts, drafted) in [(4usize, 1u32), (3, 0), (2, 2), (4, 2), (4, 4), (2, 0)] {
-            rule.observe(drafts, drafted);
-            portfolio.observe(drafts, drafted);
+            rule.observe(drafts, drafted, wall(drafts));
+            portfolio.observe(drafts, drafted, wall(drafts));
             assert_eq!(
                 portfolio.choose(),
                 Chosen::Mtp {
-                    k: rule.planned_depth(
-                        &RoundCost::SERVED,
-                        &RoundCost::CURRENT,
-                        config.mtp_draft_k as u32,
-                    ) as usize
+                    k: rule.planned_depth(config.mtp_draft_k as u32) as usize
                 }
             );
         }
@@ -1928,13 +1931,13 @@ mod tests {
             ..config
         });
         for _ in 0..40 {
-            capped.observe(2, 2);
+            capped.observe(2, 2, wall(2));
         }
         assert_eq!(capped.choose(), Chosen::Mtp { k: 2 });
         // A fixed portfolio holds the configured depth whatever it is told.
         let mut fixed = DrafterPortfolio::new(config);
         for _ in 0..12 {
-            fixed.observe(4, 0);
+            fixed.observe(4, 0, wall(4));
         }
         assert_eq!(fixed.choose(), Chosen::Mtp { k: 4 });
         // The prior is not a verdict: a fresh tracker still drafts, inside the
@@ -2229,8 +2232,8 @@ mod tests {
     }
 
     /// The engine's prompt-scoped ladder memory: a second request of the same
-    /// prompt starts with the first request's realized table (its alphas stay
-    /// the fresh request's own), and a different prompt starts from nothing.
+    /// prompt starts with the first request's per-position evidence and round
+    /// price, and a different prompt starts from the priors.
     #[test]
     fn the_ladder_memory_carries_measurements_for_one_prompt_only() {
         let config = DrafterConfig {
@@ -2241,27 +2244,26 @@ mod tests {
         };
         let memory = Arc::new(LadderMemory::new());
         let mut first = DrafterPortfolio::with_adaptive_memory(config, Arc::clone(&memory), 42);
-        first.observe(3, 3);
-        let realized = |portfolio: &DrafterPortfolio, depth: u32| {
+        for _ in 0..8 {
+            first.observe(3, 3, 34_000_000);
+        }
+        let acceptance = |portfolio: &DrafterPortfolio, position: usize| {
             portfolio
                 .adaptive
                 .as_ref()
                 .expect("an adaptive portfolio")
-                .realized_ids(depth)
+                .position_acceptance(position)
         };
         let second = DrafterPortfolio::with_adaptive_memory(config, Arc::clone(&memory), 42);
-        assert_eq!(realized(&second, 3), Some(4.0));
-        assert_eq!(realized(&second, 2), None);
-        assert_eq!(
-            second.adaptive.as_ref().expect("adaptive").alpha(0),
-            0.5,
-            "the next request's alphas still start from the prior"
+        assert!(
+            (acceptance(&second, 1) - acceptance(&first, 1)).abs() < 1e-12,
+            "the same prompt carries its measured positions"
         );
+        assert!(acceptance(&second, 1) > 0.7, "the standing rounds carried");
         let other = DrafterPortfolio::with_adaptive_memory(config, Arc::clone(&memory), 43);
-        assert_eq!(
-            realized(&other, 3),
-            None,
-            "a different prompt starts from no measurements"
+        assert!(
+            (acceptance(&other, 1) - 0.65).abs() < 1e-12,
+            "a different prompt starts from the prior"
         );
     }
 }

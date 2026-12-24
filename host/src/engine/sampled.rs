@@ -456,7 +456,15 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
                 residual: drawn && accepted.drafted < u32::try_from(drafts.len()).expect("a count"),
             });
             let verify = settle_round(device, &rows, drafts.len(), accepted, emitted)?;
-            portfolio.observe(drafts.len(), verify.drafted);
+            let draft_wall = draft_ns
+                .iter()
+                .chain(band_ns.iter())
+                .fold(0u64, |sum, nanos| sum.saturating_add(*nanos));
+            portfolio.observe(
+                drafts.len(),
+                verify.drafted,
+                verify.verify_ns.saturating_add(draft_wall),
+            );
             let stood = usize::try_from(verify.drafted).expect("a drafted count");
             let mut all_rows = Vec::with_capacity(k + 1);
             all_rows.push(pending);

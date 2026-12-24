@@ -287,129 +287,110 @@ impl RoundCost {
     }
 }
 
-/// The rolling acceptance of one request's draft head, and the rule that picks
-/// the round's draft depth `k` from it.
+/// The rolling per-position acceptance of one request's draft head, and the
+/// rule that picks the round's draft depth `k` from it.
 ///
-/// **Why per request and rolling.** Acceptance is a property of the text: code
-/// and boilerplate accept at ~1.0, prose at 0.5-0.8, and it moves within one
-/// conversation. The depth that minimises the per-token wall is a function of
-/// that acceptance and of the round's own cost, so it moves with it — a fixed
-/// `k` pays the marginal row on rounds that cannot fill it and leaves ids on the
-/// table where the head is right.
+/// **What the rule is.** Draft position `i` (`0..k_max`) is compared only in a
+/// round that reaches it and every earlier draft stood, so its acceptance is
+/// conditional: `p_i = P(draft i stands | drafts 0..i stood)`. A `k`-draft
+/// round therefore emits `E[T(k)] = 1 + p_0 + p_0 p_1 + ...` ids, and the
+/// round's wall is `R(k) = fixed + marginal · k` — its first verify row, host
+/// work and draft advance plus one added verify row and one draft step per
+/// draft. The depth is the **arg-max of `E[T(k)] / R(k)`** over `1..=cap`.
 ///
-/// **The estimator is a rolling mean with a four-round memory.** Per draft index,
-/// `alpha_i` is an exponential moving average of that index's acceptances over
-/// the rounds that actually compared it (rate 0.25): a round compares index `i`
-/// only when every earlier draft stood, so an untested index is not evidence
-/// against itself, and an index never compared keeps its prior. Index 0 starts
-/// at 0.5; later indices start at the **measured chain prior**, 0.714 — the
-/// pooled conditional acceptance of a second draft over the served fixed-k
-/// sweep's k=2/3/4 arms (`p2 = .750/.875/.545/.833/.714/.778/.667/.667/.750`,
-/// W15-SERVED §2). The prior is what lets the served cost ask for a second
-/// draft as soon as the first one stands on text the sweep measured the chain at
-/// ~0.72, without starting every prompt deeper than 1. `mtp_measure` reports
-/// the cumulative conditional α̂ beside it.
+/// **The estimator: a decayed count with a prior, aged every round.**
+/// `tested[i]` and `accepted[i]` decay by [`Self::DECAY`] on *every* observed
+/// round — the positions the round compared as much as the ones it did not —
+/// and the compared ones gain 1.0. `p_i` is
+/// `(accepted_i + prior_i · PRIOR_WEIGHT) / (tested_i + PRIOR_WEIGHT)`, so:
 ///
-/// **Why a rolling mean and not a cumulative posterior.** MTP-4 measured prompt
-/// A with the two: a cumulative beta posterior that counts every round equally
-/// let the 18 warm-up rounds — where the draft chain is still finding the text's
-/// cycle — hold `alpha_0` at 0.54 while the last 30 rounds were accepting 0.76,
-/// and the rule sat at k = 1 (34.1 tok/s) against k = 2's 51.5. The acceptance
-/// the rule is deciding about is the next round's, so it is the recent one.
+/// * a position the policy stops reaching **relaxes toward its prior** instead
+///   of freezing at its last observation (the latch the trunk's per-index EMA
+///   had: one miss at index 1 set it to 0.536 and, because the rule then stayed
+///   at k = 1 forever, the index was never compared again and the estimate
+///   never recovered — W21-DRAFTERROOT);
+/// * the prior is the pooled measured acceptance of the MTP head's draft
+///   positions (`.agents/tasks/w21-mtpwindow-2026-12-24.md` §2.1: conv
+///   .739/.629/…, prose .633/.582/…, struct .872/.756/…; served A .75/.80, B
+///   1.0): 0.75 for the first draft, 0.65 for each later one, worth
+///   [`Self::PRIOR_WEIGHT`] observations — so one round moves an estimate but
+///   cannot decide it;
+/// * a depth is never remembered by its best round. The trunk's realized-ids
+///   table kept the *most* ids any round at depth `d` ever emitted, so one
+///   lucky full round enshrined `d` (fixture conv under `INFERNO_HYPER_HC8=down`
+///   ran 1,986 of 3,252 rounds at k = 3 while that depth's own rate was
+///   below the off arm's k = 1).
 ///
-/// **The rule.** Enumerate `k` in `1..=k_max` and take the smallest `k` whose
-/// expected wall per emitted token, `round_ns(k) / expected_tokens(k)`, is
-/// least.
+/// **The price is measured, not fitted.** The one thing that is not a constant
+/// across today's cells is the marginal draft: 4.9 ms on a greedy served round
+/// (A: 22.97 ms at k = 1, 28.55 ms at mean depth 2.125), 7.4–8.7 ms on the
+/// sampled fixtures (a 1 MB logits row a verified position) and on struct at
+/// 7 k context. So the tracker learns it: on a round whose depth differs from
+/// the last observed round's, `(wall − last_wall) / (depth − last_depth)` is an
+/// observation of the marginal (an EMA of it), and `fixed` follows from the
+/// last round's own wall. A tracker that has not changed depth yet prices with
+/// [`RoundCost::CURRENT`]'s shape (20.3 ms fixed, 4.85 ms marginal).
 ///
-/// **The expectation is the chain product.** `alpha_i` is conditional on the
-/// drafts before it having stood, so the probability that draft `i` is reached
-/// *and* stands is `alpha_0 * ... * alpha_i` and the expected ids a `k`-draft
-/// round emits is `1 + alpha_0 + alpha_0*alpha_1 + ...`. Summing the conditional
-/// probabilities instead counts a draft that a round only reaches one time in
-/// three as if it paid on every round: on prompt B that read a 2.13-id round as
-/// 2.77 and made the depth rule pick one draft deeper than the wall allowed.
+/// **Per prompt, not per request.** A prompt's text statistics do not change
+/// between two requests of it, so the decayed per-position counts and the
+/// learned price carry across requests of the same prompt through
+/// [`LadderSeed`] (the engine's prompt-scoped memory); a different prompt
+/// starts from the priors.
 #[derive(Debug, Clone, Copy)]
 pub struct AdaptiveDepth {
-    /// The rolling acceptance of each draft index, `0..k_max`: the per-index
-    /// prior ([`Self::PRIOR_ALPHA`]) until the index is compared.
-    alpha: [f64; crate::engine::mtp::MTP_K_MAX],
-    /// Realized comparisons and acceptances at each draft index. Unlike the
-    /// rolling `alpha` used by the served 1/2-draft base rule, these counts
-    /// drive the deep ladder: a late position's own acceptance is not replaced
-    /// by one early miss or by a depth's average emitted ids.
-    position_tested: [u32; crate::engine::mtp::MTP_K_MAX],
-    position_accepted: [u32; crate::engine::mtp::MTP_K_MAX],
+    /// Decayed comparisons of each draft position, `0..k_max`.
+    tested: [f64; crate::engine::mtp::MTP_K_MAX],
+    /// Decayed acceptances of each draft position.
+    accepted: [f64; crate::engine::mtp::MTP_K_MAX],
     /// The deepest round the model was opened for (`mtp_rows_max - 1`).
     k_max: u32,
-    /// The most ids a round at each draft depth has emitted (`1 + drafted`):
-    /// index `depth - 1`. `measured` says whether the depth has run at all.
-    /// The chain product predicts a round from per-index acceptances that
-    /// assume the positions are independent; a depth's own realized ids are
-    /// what the escalation ladder compares against.
-    realized: [f64; crate::engine::mtp::MTP_K_MAX],
-    measured: [bool; crate::engine::mtp::MTP_K_MAX],
-    /// Whether every draft of the last observed round stood.
-    last_full: bool,
+    /// The last observed round's depth and wall (verify plus drafts, ns).
+    last: Option<(u32, f64)>,
+    /// The round's wall at depth zero: its first verify row, the host work and
+    /// the draft advance, in nanoseconds.
+    fixed_ns: f64,
+    /// One more draft's wall: an added verify row and a draft step, in
+    /// nanoseconds.
+    marginal_ns: f64,
 }
 
 impl AdaptiveDepth {
-    /// The prior each index starts at, and the rate a round's acceptance moves
-    /// the rolling mean by: a four-round memory.
-    ///
-    /// **Why 0.25 and not 0.1.** Prompt A's warm-up (the prompt's own tail
-    /// positions) accepts at ~0.3 and the burst at 0.77: a ten-round memory takes
-    /// 15-20 rounds to climb across the rule's 0.63 threshold for a second draft,
-    /// which is most of a 64-id burst spent at k = 1 (measured 19:15, 21 of 31
-    /// rounds at k = 1, 32.9 tok/s against 51.5). Four rounds climbs in five.
-    ///
-    /// **The measured chain prior: index 0 at 0.5, later indices at 0.714.**
-    /// The served fixed-k sweep measures a second draft's conditional acceptance
-    /// at `p2 = .750/.875/.545/.833/.714/.778/.667/.667/.750` across the k=2/3/4
-    /// arms (mean 0.73). With the served cost (`R2/R1 = 1.271`, so a second draft
-    /// needs `a0*a1 > 0.2706*(1+a0)`) the window that preserves prompt A's
-    /// measured trace and turns prompt B to k=2 after its first stand is narrow
-    /// and exact:
-    ///
-    /// * **A's measured trace** (W15-CHOOSER window: `M,M,A,A,A` at k=1 —
-    ///   `r = 0,0,1,1,1` — then five k=2 rounds that stand both drafts) reaches
-    ///   `a0 = 0.59570` after its fourth round; staying at k=1 for round 5 needs
-    ///   `a1 ≤ 0.2706*(1+0.59570)/0.59570 = 0.7249`. A prior of 0.73 is 0.005
-    ///   over that bound and turned A one round early (4 k=1 + 6 k=2, 75.8 tok/s
-    ///   against 79.3) — the first W15-CHOOSER window measured it.
-    /// * **B after its first standing draft** is at `a0 = 0.625`; turning k=2
-    ///   there needs `a1 > 0.2706*1.625/0.625 = 0.7036`. With the prior in the
-    ///   window B rides the 8-round `1 k=1 + 7 k=2` trace: 91.7 tok/s against
-    ///   the trunk's 75.6 (W15-CHOOSER window).
-    ///
-    /// So the window is `a1 ∈ (0.7036, 0.7249]`, only 3 % wide (both bounds are
-    /// `c` times 2.60 and 2.68 — the two states are that close), and 0.714 is
-    /// its geometric middle: 1.5 % of margin on each side, inside the sweep's
-    /// measured p2 range. A flat 0.5 prior sits below the window and is the
-    /// reason the trunk arm paid two k=1 warm-up rounds on B; a prior at or
-    /// above 0.812 would start every prompt at k=2, which the start-k=2
-    /// feasible traces show costs A 3.5-8 tok/s.
-    const PRIOR_ALPHA: [f64; crate::engine::mtp::MTP_K_MAX] =
-        [0.5, 0.714, 0.714, 0.714, 0.714, 0.714, 0.714, 0.714];
-    const RATE: f64 = 0.25;
-    /// How much a deeper round must beat the best possible rate of the shallower
-    /// one before the policy spends a round on it, or keeps it (`basalt`'s
-    /// `margin_` in `draft_policy.hpp`).
-    const PROBE_MARGIN: f64 = 0.03;
+    /// The prior acceptance of each draft position — the pooled measured
+    /// acceptance of the MTP head's positions (W21-MTPWINDOW §2.1, served A/B):
+    /// the first draft stands ~0.75 of the time and each later one ~0.65.
+    const PRIOR_ACCEPTANCE: [f64; crate::engine::mtp::MTP_K_MAX] =
+        [0.75, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65];
+    /// How many observations the prior is worth: one round moves an estimate by
+    /// at most a third of the gap, and a position nothing has compared reads
+    /// its prior.
+    const PRIOR_WEIGHT: f64 = 2.0;
+    /// What one observed round ages every position's evidence by: a ten-round
+    /// memory, so the estimate follows the text within a request and an index
+    /// the policy stops reaching relaxes toward its prior.
+    const DECAY: f64 = 0.9;
+    /// The bounds a measured marginal is clamped to: below a millisecond no
+    /// round step is that cheap, and above 40 ms an added draft costs more than
+    /// two unassisted steps on this box.
+    const MARGINAL_FLOOR_NS: f64 = 1_000_000.0;
+    const MARGINAL_CEILING_NS: f64 = 40_000_000.0;
+    /// What one depth transition moves the measured marginal by.
+    const MARGINAL_RATE: f64 = 0.25;
 
-    /// A fresh request's tracker: no evidence yet, the measured per-index prior.
+    /// A fresh tracker: no evidence yet, so every position reads its prior and
+    /// the round is priced at [`RoundCost::CURRENT`]'s shape.
     pub fn new(k_max: u32) -> AdaptiveDepth {
         assert!(
             (1..=crate::engine::mtp::MTP_K_MAX as u32).contains(&k_max),
             "a depth of 1..=MTP_K_MAX"
         );
+        let cost = RoundCost::CURRENT;
         AdaptiveDepth {
-            alpha: Self::PRIOR_ALPHA,
-            position_tested: [0; crate::engine::mtp::MTP_K_MAX],
-            position_accepted: [0; crate::engine::mtp::MTP_K_MAX],
+            tested: [0.0; crate::engine::mtp::MTP_K_MAX],
+            accepted: [0.0; crate::engine::mtp::MTP_K_MAX],
             k_max,
-            realized: [0.0; crate::engine::mtp::MTP_K_MAX],
-            measured: [false; crate::engine::mtp::MTP_K_MAX],
-            last_full: false,
+            last: None,
+            fixed_ns: cost.fixed_ns + cost.advance_ns,
+            marginal_ns: cost.row_ns + cost.draft_ns,
         }
     }
 
@@ -418,87 +399,80 @@ impl AdaptiveDepth {
         self.k_max
     }
 
-    /// Records one round: `drafted` of `drafts.len()` drafts stood. Index `i`
-    /// was compared when `i <= drafted`, so the first failing draft is a trial
-    /// that missed and the indices past it are untouched.
-    pub fn observe(&mut self, drafts: usize, drafted: u32) {
+    /// Records one round: `drafted` of `drafts.len()` drafts stood, and the
+    /// round's wall was `wall_ns` (its verify forward plus its draft chain;
+    /// zero when the caller did not measure one).
+    ///
+    /// Position `i` was compared when `i <= drafted`, so the first draft that
+    /// did not stand is a miss and the positions past it are untouched; every
+    /// position ages one round toward its prior.
+    pub fn observe(&mut self, drafts: usize, drafted: u32, wall_ns: u64) {
         assert!(drafts >= 1 && drafts <= self.k_max as usize);
         assert!(drafted as usize <= drafts);
-        let tested = (drafted as usize + 1).min(drafts);
-        for index in 0..tested {
-            assert!(index < self.alpha.len());
-            let observed = if index < drafted as usize { 1.0 } else { 0.0 };
-            self.alpha[index] = (1.0 - Self::RATE) * self.alpha[index] + Self::RATE * observed;
-            self.position_tested[index] = self.position_tested[index].saturating_add(1);
+        for index in 0..self.k_max as usize {
+            self.tested[index] *= Self::DECAY;
+            self.accepted[index] *= Self::DECAY;
+        }
+        let compared = (drafted as usize + 1).min(drafts);
+        for index in 0..compared {
+            assert!(index < self.tested.len());
+            self.tested[index] += 1.0;
             if index < drafted as usize {
-                self.position_accepted[index] = self.position_accepted[index].saturating_add(1);
+                self.accepted[index] += 1.0;
             }
         }
-        // What the round actually emitted: its own id plus the drafts that
-        // stood. `drafts` is below `MTP_K_MAX` by the assert above. A depth's
-        // remembered value is the **most** a round there has emitted: the
-        // ladder asks whether the depth can pay, while the chain-product base
-        // rule is what reacts to a bad position (a partial round drops the
-        // base's rolling alphas). `drafts` >= 1 by the assert above.
-        let got = f64::from(drafted + 1);
-        let slot = drafts - 1;
-        self.realized[slot] = if self.measured[slot] {
-            self.realized[slot].max(got)
-        } else {
-            got
-        };
-        self.measured[slot] = true;
-        self.last_full = drafted as usize == drafts;
+        self.observe_cost(drafts, wall_ns);
     }
 
-    /// The rolling acceptance of draft index `index`.
-    pub fn alpha(&self, index: usize) -> f64 {
+    /// One round's wall prices the marginal draft from the depth transition it
+    /// made, when it made one: a round at the same depth as the last says
+    /// nothing about the marginal, and a round with no measured wall says
+    /// nothing at all.
+    fn observe_cost(&mut self, drafts: usize, wall_ns: u64) {
+        if wall_ns == 0 {
+            return;
+        }
+        let depth = drafts as u32;
+        let wall = wall_ns as f64;
+        if let Some((last_depth, last_wall)) = self.last {
+            if last_depth != depth && last_wall > 0.0 {
+                let slope = (wall - last_wall) / (f64::from(depth) - f64::from(last_depth));
+                let clamped = slope.clamp(Self::MARGINAL_FLOOR_NS, Self::MARGINAL_CEILING_NS);
+                self.marginal_ns =
+                    (1.0 - Self::MARGINAL_RATE) * self.marginal_ns + Self::MARGINAL_RATE * clamped;
+                assert!(
+                    self.marginal_ns >= Self::MARGINAL_FLOOR_NS
+                        && self.marginal_ns <= Self::MARGINAL_CEILING_NS,
+                    "the measured marginal stays a positive round step"
+                );
+            }
+        }
+        self.fixed_ns = (wall - self.marginal_ns * f64::from(depth)).max(0.0);
+        self.last = Some((depth, wall));
+    }
+
+    /// The acceptance of draft position `index`: its decayed acceptances over
+    /// its decayed comparisons, with the prior worth [`Self::PRIOR_WEIGHT`]
+    /// observations.
+    pub fn position_acceptance(&self, index: usize) -> f64 {
         assert!(index < self.k_max as usize);
-        let alpha = self.alpha[index];
-        assert!(alpha.is_finite() && (0.0..=1.0).contains(&alpha));
-        alpha
+        let prior = Self::PRIOR_ACCEPTANCE[index];
+        let accepted = self.accepted[index];
+        let tested = self.tested[index];
+        assert!(
+            accepted >= 0.0 && tested >= 0.0 && accepted <= tested + 1e-9,
+            "a position's acceptances are among its comparisons"
+        );
+        let p = (accepted + prior * Self::PRIOR_WEIGHT) / (tested + Self::PRIOR_WEIGHT);
+        assert!(p.is_finite() && (0.0..=1.0).contains(&p));
+        p
     }
 
     /// The expected ids a `drafts`-draft round emits: `1` for the round's own
     /// id plus, for each draft, the probability that every draft up to it stood
-    /// — `1 + alpha_0 + alpha_0*alpha_1 + ...` (the chain product, because
-    /// `alpha_i` is conditional on the drafts before it).
+    /// — `1 + p_0 + p_0 p_1 + ...` (the chain product, because `p_i` is
+    /// conditional on the drafts before it).
     pub fn expected_tokens(&self, drafts: u32) -> f64 {
-        assert!(drafts >= 1 && drafts <= self.k_max);
-        let mut total = 1.0;
-        let mut reach = 1.0;
-        for index in 0..drafts as usize {
-            reach *= self.alpha(index);
-            total += reach;
-        }
-        assert!(total >= 1.0 && total <= f64::from(drafts) + 1.0);
-        total
-    }
-
-    /// Whether every draft position below `drafts` has realized evidence.
-    fn position_observed(&self, drafts: u32) -> bool {
-        (0..drafts as usize).all(|index| self.position_tested[index] > 0)
-    }
-
-    /// The realized acceptance at one draft index. Untested positions retain
-    /// the rolling prior; a position that has been compared uses its own
-    /// realized rate, so p5-p8 can stay near one without being averaged with
-    /// p1's misses.
-    fn position_acceptance(&self, index: usize) -> f64 {
-        assert!(index < self.k_max as usize);
-        let tested = self.position_tested[index];
-        if tested == 0 {
-            return self.alpha(index);
-        }
-        let accepted = self.position_accepted[index];
-        assert!(accepted <= tested);
-        f64::from(accepted) / f64::from(tested)
-    }
-
-    /// Expected ids from the realized per-position table. This is the deep
-    /// ladder's estimate; `expected_tokens` remains the rolling base-rule
-    /// estimate above.
-    fn expected_tokens_position(&self, drafts: u32) -> f64 {
         assert!(drafts >= 1 && drafts <= self.k_max);
         let mut total = 1.0;
         let mut reach = 1.0;
@@ -510,155 +484,67 @@ impl AdaptiveDepth {
         total
     }
 
-    /// The round depth that minimises expected wall per emitted token, by the
-    /// chain-product rule, over `1..=max_drafts`.
-    pub fn depth_within(&self, cost: &RoundCost, max_drafts: u32) -> u32 {
-        assert!(
-            (1..=self.k_max).contains(&max_drafts),
-            "a depth of 1..={} (got {max_drafts})",
-            self.k_max
-        );
-        let mut best = 1u32;
-        let mut best_ns = cost.round_ns(1) / self.expected_tokens(1);
-        for drafts in 2..=max_drafts {
-            let per_token = cost.round_ns(drafts) / self.expected_tokens(drafts);
-            if per_token < best_ns {
-                best = drafts;
-                best_ns = per_token;
-            }
-        }
-        assert!(best >= 1 && best <= max_drafts);
-        assert!(best_ns > 0.0);
-        best
+    /// The round's wall at `drafts` drafts: the fixed part and the measured
+    /// marginal draft.
+    pub fn round_ns(&self, drafts: u32) -> f64 {
+        assert!(drafts >= 1, "a round drafts at least one id");
+        assert!(self.fixed_ns >= 0.0 && self.marginal_ns > 0.0);
+        self.fixed_ns + self.marginal_ns * f64::from(drafts)
     }
 
-    /// The round depth that minimises expected wall per emitted token.
-    pub fn depth(&self, cost: &RoundCost) -> u32 {
-        self.depth_within(cost, self.k_max)
-    }
-
-    /// The served policy's choice: the rolling chain-product rule over the
-    /// 1-2 draft rounds (`base`), then the trunk's realized-ids ladder. Once
-    /// the prompt has realized evidence at p5 or later, a fully observed deep
-    /// window may also override that ladder: its own per-position chain product
-    /// keeps late reliable positions alive after an early miss. Shallow windows
-    /// retain the trunk policy, so a short prompt with no p5+ evidence does not
-    /// spend extra drafts on deeper windows.
-    pub fn planned_depth(&self, base: &RoundCost, current: &RoundCost, max_drafts: u32) -> u32 {
-        let planned = self.planned_depth_realized(base, current, max_drafts);
+    /// The round depth that minimises expected wall per emitted token over
+    /// `1..=cap`, from the measured per-position acceptance and the measured
+    /// round price.
+    pub fn planned_depth(&self, max_drafts: u32) -> u32 {
         let cap = max_drafts.min(self.k_max);
-        let base_k = self.depth_within(base, cap.min(2));
-        let optimistic = |d: u32| f64::from(d + 1) / current.round_ns(d);
-        let mut best = planned;
-        let mut best_rate = if planned == base_k || !self.measured[(planned - 1) as usize] {
-            optimistic(planned)
-        } else {
-            self.realized[(planned - 1) as usize] / current.round_ns(planned)
-        };
-        // p5+ is the late-window evidence: requiring it here preserves the
-        // trunk's k=3/k=4 behaviour on short A/B/structured prompts while
-        // allowing p5-p8 near one to protect a genuinely deep window.
-        for d in 5..=cap {
-            if !self.position_observed(d) {
-                continue;
-            }
-            let rate = self.expected_tokens_position(d) / current.round_ns(d);
-            if rate > best_rate * (1.0 + Self::PROBE_MARGIN) {
-                best = d;
+        assert!(cap >= 1, "a round drafts at least one id");
+        let mut best = 1u32;
+        let mut best_rate = self.expected_tokens(1) / self.round_ns(1);
+        assert!(best_rate > 0.0);
+        for drafts in 2..=cap {
+            let rate = self.expected_tokens(drafts) / self.round_ns(drafts);
+            if rate > best_rate {
+                best = drafts;
                 best_rate = rate;
             }
         }
+        assert!(best >= 1 && best <= cap);
         best
     }
 
-    /// The trunk ladder over realized ids, retained for shallow windows and as
-    /// the baseline against which late-position evidence is compared.
-    fn planned_depth_realized(
-        &self,
-        base: &RoundCost,
-        current: &RoundCost,
-        max_drafts: u32,
-    ) -> u32 {
-        let cap = max_drafts.min(self.k_max);
-        let base_k = self.depth_within(base, cap.min(2));
-        if cap < 2 {
-            return base_k;
-        }
-        let optimistic = |d: u32| f64::from(d + 1) / current.round_ns(d);
-        let measured = |d: u32| self.realized[(d - 1) as usize] / current.round_ns(d);
-        let mut best = base_k;
-        let mut best_rate = optimistic(base_k);
-        if base_k < 2 && (!self.last_full || cap < 3) {
-            return base_k;
-        }
-        for d in 3..=cap {
-            let slot = (d - 1) as usize;
-            let next = if best == 1 { d == 3 } else { d == best + 1 };
-            if !next {
-                break;
-            }
-            if self.measured[slot] {
-                let rate = measured(d);
-                if rate > best_rate * (1.0 + Self::PROBE_MARGIN) {
-                    best = d;
-                    best_rate = rate;
-                } else {
-                    break;
-                }
-            } else if base_k >= 2
-                && self.last_full
-                && optimistic(d) > best_rate * (1.0 + Self::PROBE_MARGIN)
-            {
-                return d;
-            } else {
-                break;
-            }
-        }
-        best
-    }
-}
-
-/// The realized-ids and per-position measurements the depth ladder keeps
-/// across requests of one prompt. The rolling `alpha` base rule stays per
-/// request; the deep ladder carries what the windows actually emitted and the
-/// realized p1..p8 comparisons, so a probe that failed on this text is not
-/// paid again by the next request of the same prompt.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct LadderSeed {
-    realized: [f64; crate::engine::mtp::MTP_K_MAX],
-    measured: [bool; crate::engine::mtp::MTP_K_MAX],
-    position_tested: [u32; crate::engine::mtp::MTP_K_MAX],
-    position_accepted: [u32; crate::engine::mtp::MTP_K_MAX],
-}
-
-impl AdaptiveDepth {
-    /// The realized table this tracker holds, for the engine's prompt-scoped
-    /// memory.
+    /// The measured per-position acceptance and the prompt's round price, for
+    /// the engine's prompt-scoped memory. The price carries with the prompt for
+    /// the same reason the acceptance does: both are properties of the text.
     pub fn ladder_seed(&self) -> LadderSeed {
         LadderSeed {
-            realized: self.realized,
-            measured: self.measured,
-            position_tested: self.position_tested,
-            position_accepted: self.position_accepted,
+            tested: self.tested,
+            accepted: self.accepted,
+            fixed_ns: self.fixed_ns,
+            marginal_ns: self.marginal_ns,
         }
     }
 
-    /// The same tracker seeded with a prompt's realized table (its rolling
-    /// `alpha` and `last_full` are untouched: those are the request's own
-    /// base-rule state). The deep ladder receives the realized position table.
+    /// The same tracker seeded with another request's evidence for the same
+    /// prompt: its per-position acceptance and the round price it measured.
     pub fn with_ladder_seed(mut self, seed: LadderSeed) -> Self {
-        self.realized = seed.realized;
-        self.measured = seed.measured;
-        self.position_tested = seed.position_tested;
-        self.position_accepted = seed.position_accepted;
+        self.tested = seed.tested;
+        self.accepted = seed.accepted;
+        if seed.marginal_ns > 0.0 {
+            self.fixed_ns = seed.fixed_ns;
+            self.marginal_ns = seed.marginal_ns;
+        }
         self
     }
+}
 
-    /// The realized ids one depth emitted, when it has been measured.
-    pub fn realized_ids(&self, depth: u32) -> Option<f64> {
-        let slot = usize::try_from(depth - 1).expect("a depth");
-        self.measured[slot].then_some(self.realized[slot])
-    }
+/// The per-position evidence and the round price the depth policy keeps across
+/// requests of one prompt ([`AdaptiveDepth::ladder_seed`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LadderSeed {
+    tested: [f64; crate::engine::mtp::MTP_K_MAX],
+    accepted: [f64; crate::engine::mtp::MTP_K_MAX],
+    fixed_ns: f64,
+    marginal_ns: f64,
 }
 
 #[cfg(test)]
@@ -910,41 +796,44 @@ mod tests {
         }
     }
 
-    /// The measured round cost divided by the expected ids, in milliseconds.
-    fn ms_per_token(tracker: &AdaptiveDepth, drafts: u32) -> f64 {
-        RoundCost::MEASURED.round_ns(drafts) / tracker.expected_tokens(drafts) / 1e6
-    }
-
-    /// A tracker whose rolling means sit at `alphas[index]`: the tracker's own
-    /// state, set directly — the rule is a function of the means, not of how
-    /// they were reached.
-    fn tracker_with(alphas: &[f64]) -> AdaptiveDepth {
-        let mut tracker = AdaptiveDepth::new(u32::try_from(alphas.len()).expect("a depth"));
-        for (index, alpha) in alphas.iter().enumerate() {
-            tracker.alpha[index] = *alpha;
-            assert!((tracker.alpha(index) - alpha).abs() < 1e-12);
+    /// A tracker whose measured acceptance sits at `positions[i]`: the
+    /// tracker's own state, set directly — the rule is a function of the
+    /// estimates, not of how they were reached. Each position is given the same
+    /// `ROUNDS` comparisons so the prior's weight is a known fraction.
+    fn tracker_with(positions: &[f64]) -> AdaptiveDepth {
+        const ROUNDS: f64 = 100.0;
+        let mut tracker = AdaptiveDepth::new(u32::try_from(positions.len()).expect("a depth"));
+        for (index, p) in positions.iter().enumerate() {
+            assert!((0.0..=1.0).contains(p));
+            tracker.tested[index] = ROUNDS;
+            tracker.accepted[index] = ROUNDS * p;
+            let got = tracker.position_acceptance(index);
+            let want = (ROUNDS * p + AdaptiveDepth::PRIOR_ACCEPTANCE[index] * 2.0) / (ROUNDS + 2.0);
+            assert!(
+                (got - want).abs() < 1e-12,
+                "position {index}: {got} vs {want}"
+            );
         }
         tracker
     }
 
     #[test]
     fn expected_tokens_is_the_chain_product() {
-        // `alpha_i` is conditional on the drafts before it, so the probability a
+        // `p_i` is conditional on the drafts before it, so the probability a
         // draft i is reached *and* stands is the product. A head that is right
         // every time is k + 1 ids; a flat 0.5 gives 1 + .5 + .25 + ...; a head
         // whose third draft never stands is 1 + 1 + 1 + 0 = 3 for k = 3 and k = 4.
         let perfect = tracker_with(&[1.0, 1.0, 1.0, 1.0]);
-        assert_eq!(perfect.expected_tokens(1), 2.0);
-        assert_eq!(perfect.expected_tokens(4), 5.0);
-        let flat = tracker_with(&[0.5, 0.5, 0.5, 0.5]);
-        assert!((flat.expected_tokens(2) - 1.75).abs() < 1e-12);
-        assert!((flat.expected_tokens(3) - 1.875).abs() < 1e-12);
-        // The conditional reading that was wrong: summing them reads 2.5 for
-        // k = 3 here, a number no round can emit.
+        assert!(perfect.expected_tokens(1) > 1.99);
+        assert!((perfect.expected_tokens(4) - 5.0).abs() < 0.08);
+        // The conditional reading that would be wrong: summing them reads 2.5
+        // for k = 3 here, a number no round can emit.
         let cycle = tracker_with(&[1.0, 1.0, 0.0, 0.0]);
-        assert!((cycle.expected_tokens(2) - 3.0).abs() < 1e-12);
-        assert!((cycle.expected_tokens(3) - 3.0).abs() < 1e-12);
-        assert!((cycle.expected_tokens(4) - 3.0).abs() < 1e-12);
+        assert!((cycle.expected_tokens(2) - 3.0).abs() < 0.02);
+        assert!((cycle.expected_tokens(4) - 3.0).abs() < 0.03);
+        // A never-standing first draft: the chain product cannot exceed 1 + p0.
+        let fruitless = tracker_with(&[0.0, 0.0, 0.0, 0.0]);
+        assert!(fruitless.expected_tokens(4) < 1.1);
     }
 
     #[test]
@@ -978,86 +867,136 @@ mod tests {
         }
     }
 
+    /// The rule is the arg-max of `E[T(k)] / R(k)` over the depth bound: at a
+    /// flat acceptance `p` a higher `p` never chooses a shallower depth, and the
+    /// ends are the ends.
     #[test]
-    fn the_depth_rule_picks_the_argument_min_of_every_depth() {
-        // A flat acceptance sweep: `depth` returns the minimum over `1..=k_max`,
-        // so its choice can never be worse than any other depth at the same
-        // acceptance; and the monotone ends are the ends.
+    fn the_depth_rule_is_the_argument_max_of_expected_ids_per_millisecond() {
         for step in 0..=10u32 {
             let p = f64::from(step) / 10.0;
             let tracker = tracker_with(&[p; crate::engine::mtp::MTP_K_MAX]);
-            let chosen = tracker.depth(&RoundCost::MEASURED);
+            let chosen = tracker.planned_depth(crate::engine::mtp::MTP_K_MAX as u32);
             assert!(chosen >= 1 && chosen as usize <= crate::engine::mtp::MTP_K_MAX);
+            let rate = |d: u32| tracker.expected_tokens(d) / tracker.round_ns(d);
             for other in 1..=crate::engine::mtp::MTP_K_MAX as u32 {
                 assert!(
-                    ms_per_token(&tracker, chosen) <= ms_per_token(&tracker, other) + 1e-12,
-                    "alpha {p}: depth {chosen} is worse than {other}"
+                    rate(chosen) >= rate(other) - 1e-12,
+                    "p {p}: depth {chosen} is worse than {other}"
                 );
             }
-            if p <= 0.05 {
-                assert_eq!(chosen, 1, "alpha {p} cannot fill a round");
-            } else if p >= 0.95 {
-                assert_eq!(
-                    chosen as usize,
-                    crate::engine::mtp::MTP_K_MAX,
-                    "alpha {p} fills every row"
-                );
+            if p == 0.0 {
+                assert_eq!(chosen, 1, "a head that never stands cannot fill a round");
             }
         }
+        // A head that stands everything: the deepest window the bound admits.
+        let perfect = tracker_with(&[1.0; crate::engine::mtp::MTP_K_MAX]);
+        assert_eq!(perfect.planned_depth(4), 4);
+        assert_eq!(perfect.planned_depth(2), 2, "the bound caps the choice");
     }
 
+    /// The two latches the trunk's ladder had, as gates. **A miss at position 1
+    /// must not lock the depth at k = 1**: the trunk's per-index EMA moved only
+    /// for the positions a round compared, so one miss at index 1 drove it to
+    /// 0.536 and, because the k = 1 rule never compared index 1 again, the
+    /// estimate never recovered and k = 2 was unreachable for any p1 ≤ 1.
     #[test]
-    fn the_depth_rule_does_not_overrun_a_chain_that_dies_at_the_third_draft() {
-        // Prompt A's chain in MTP-3/MTP-4: drafts 0 and 1 always stand, draft 2
-        // never does. A round may not spend a verify row and a draft step on an
-        // id that cannot exist: the rule stops at k = 2 (the measured optimum:
-        // 50.6 tok/s against k = 3's 44.2).
-        let cycle = tracker_with(&[1.0, 1.0, 0.0, 0.0]);
-        assert_eq!(cycle.depth(&RoundCost::MEASURED), 2);
-        // And a head that never stands costs one draft a round: the marginal
-        // row is dearer than the id it cannot produce.
-        let fruitless = tracker_with(&[0.05, 0.05, 0.05, 0.05]);
-        assert_eq!(fruitless.depth(&RoundCost::MEASURED), 1);
-    }
-
-    #[test]
-    fn a_round_only_counts_the_draft_indices_it_compared() {
-        let mut tracker = AdaptiveDepth::new(3);
-        // An index never compared keeps its prior: 0.5 for the first draft, the
-        // measured chain prior 0.714 for the later ones.
-        assert_eq!(tracker.alpha(0), 0.5);
-        assert_eq!(tracker.alpha(1), 0.714);
-        assert_eq!(tracker.alpha(2), 0.714);
-        // Three drafts proposed, none stood: index 0 moves a quarter of the way
-        // to a miss, indices 1 and 2 were never compared and stay at the prior.
-        tracker.observe(3, 0);
-        assert!((tracker.alpha(0) - 0.375).abs() < 1e-12);
-        assert_eq!(tracker.alpha(1), 0.714);
-        assert_eq!(tracker.alpha(2), 0.714);
-        // A round where one draft stood moves index 0 up and index 1 down.
-        tracker.observe(3, 1);
-        assert!((tracker.alpha(0) - 0.53125).abs() < 1e-12);
-        assert!((tracker.alpha(1) - 0.5355).abs() < 1e-12);
-        assert_eq!(tracker.alpha(2), 0.714);
-        // Twenty rounds where every draft stood: all three approach 1. Index 2
-        // started at the higher prior, so it ends above index 0.
+    fn a_miss_at_the_second_position_does_not_lock_the_depth_at_one() {
+        let mut tracker = AdaptiveDepth::new(8);
+        // A head at the measured conv acceptance: p1 .74, every later ~.63.
+        let p = [0.74f64, 0.63, 0.63, 0.65, 0.64, 0.60, 0.70, 0.53];
+        let mut state: u64 = 0x5EED;
+        let mut next = |index: usize| -> bool {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = (state >> 33) as f64 / (1u64 << 31) as f64;
+            u < p[index.min(p.len() - 1)]
+        };
+        let mut chosen_k1 = 0usize;
+        let mut chosen_deep = 0usize;
+        for round in 0..400 {
+            let k = tracker.planned_depth(8) as usize;
+            if k == 1 {
+                chosen_k1 += 1;
+            } else {
+                chosen_deep += 1;
+            }
+            let mut stood = 0u32;
+            for index in 0..k {
+                if next(index) {
+                    stood += 1;
+                } else {
+                    break;
+                }
+            }
+            tracker.observe(k, stood, 34_000_000);
+            assert!(round < 400);
+        }
+        assert!(
+            chosen_deep > 100,
+            "the depth must track the measured acceptance: {chosen_k1} at k=1, {chosen_deep} deeper"
+        );
+        // And the estimate for a position that has gone uncompared relaxes back
+        // toward its prior instead of holding its last value.
+        let mut tracker = AdaptiveDepth::new(4);
         for _ in 0..20 {
-            tracker.observe(3, 3);
+            tracker.observe(3, 0, 0);
         }
-        for index in 0..3 {
-            assert!(
-                tracker.alpha(index) > 0.99 && tracker.alpha(index) < 1.0,
-                "index {index}: {}",
-                tracker.alpha(index)
-            );
+        let depressed = tracker.position_acceptance(0);
+        assert!(
+            depressed < 0.3,
+            "twenty misses drive the estimate down: {depressed}"
+        );
+        for _ in 0..20 {
+            tracker.observe(1, 1, 0);
         }
-        assert!(tracker.alpha(2) > tracker.alpha(0));
-        // The rolling mean forgets: one miss moves it a quarter of the gap, not
-        // by a trial's worth.
-        let before = tracker.alpha(0);
-        tracker.observe(3, 0);
-        assert!((tracker.alpha(0) - (0.75 * before)).abs() < 1e-12);
-        assert!((before - tracker.alpha(0)) > 0.15);
+        let recovered = tracker.position_acceptance(0);
+        assert!(
+            recovered > 0.6,
+            "the estimate follows the rounds it is compared in: {recovered}"
+        );
+    }
+
+    /// **A lucky round must not enshrine a depth.** The trunk's realized-ids
+    /// table kept the *most* ids any round at depth `d` ever emitted, so one
+    /// full round at depth 3 kept depth 3 forever — fixture conv under
+    /// `INFERNO_HYPER_HC8=down` ran 1,986 of 3,252 rounds there at a rate below
+    /// the off arm's k = 1.
+    #[test]
+    fn one_full_round_does_not_enshrine_a_depth() {
+        let mut tracker = AdaptiveDepth::new(8);
+        // A round of `k` drafts at 20 ms fixed and 8 ms a draft: the sampled
+        // fixture's own measured shape.
+        let wall = |k: usize| 20_000_000u64 + 8_000_000 * k as u64;
+        // One perfect k = 4 round, then a head at conv's measured acceptance.
+        tracker.observe(4, 4, wall(4));
+        assert!(
+            tracker.planned_depth(8) >= 2,
+            "one perfect round is one observation, not a verdict"
+        );
+        let p = [0.74f64, 0.63, 0.63, 0.65, 0.64, 0.60, 0.70, 0.53];
+        let mut state: u64 = 0xC0FFEE;
+        for _ in 0..60 {
+            let k = tracker.planned_depth(8) as usize;
+            let mut stood = 0u32;
+            for index in 0..k {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = (state >> 33) as f64 / (1u64 << 31) as f64;
+                if u < p[index] {
+                    stood += 1;
+                } else {
+                    break;
+                }
+            }
+            tracker.observe(k, stood, wall(k));
+        }
+        let chosen = tracker.planned_depth(8);
+        assert!(
+            chosen < 3,
+            "a depth that only ever emitted its full window once must not stick: {chosen}"
+        );
     }
 
     /// The served cost model is the fixed-depth sweep's own shape: ~20 ms fixed,
@@ -1089,229 +1028,134 @@ mod tests {
         assert!(second / first > RoundCost::MEASURED.round_ns(2) / RoundCost::MEASURED.round_ns(1));
     }
 
-    /// The current cost model fits today's served walls: a ~20 ms round and a
-    /// flat ~4.4 ms per added depth on A/B (`R2/R1 = 1.175`), so the ladder's
-    /// optimistic ratios are right.
+    /// The default price a tracker starts with is [`RoundCost::CURRENT`]'s
+    /// shape: 20.3 ms at depth zero and a 4.85 ms marginal draft.
     #[test]
-    fn the_current_cost_model_fits_the_served_walls() {
-        let cost = RoundCost::CURRENT;
-        let r1 = cost.round_ns(1) / 1e6;
-        let r2 = cost.round_ns(2) / 1e6;
-        assert!((r1 - 25.15).abs() < 0.3, "R(1) {r1}");
-        assert!((r2 - 30.0).abs() < 0.3, "R(2) {r2}");
-        let ratio = r2 / r1;
-        assert!((1.18..1.20).contains(&ratio), "R2/R1 {ratio}");
-        let marginal = r2 - r1;
-        assert!((marginal - 4.85).abs() < 0.2, "marginal {marginal}");
-        // The optimistic rate of a depth — a full round, d + 1 ids — must keep
-        // rising while the cost is linear, or the ladder could never climb.
-        for d in 1..8u32 {
-            let here = f64::from(d + 1) / cost.round_ns(d);
-            let next = f64::from(d + 2) / cost.round_ns(d + 1);
-            assert!(
-                next > here * 1.03,
-                "depth {d} -> {}: {next} vs {here}",
-                d + 1
-            );
-        }
+    fn the_default_price_is_the_current_served_round_shape() {
+        let tracker = AdaptiveDepth::new(8);
+        assert!((tracker.round_ns(1) / 1e6 - 25.15).abs() < 0.01);
+        assert!((tracker.round_ns(2) / 1e6 - 30.0).abs() < 0.01);
+        assert!(((tracker.round_ns(2) - tracker.round_ns(1)) / 1e6 - 4.85).abs() < 0.01);
     }
 
-    /// The ladder: the served 1-2 draft rule is unchanged; a deeper depth is
-    /// probed only after a full round, adopted only on its own measured ids,
-    /// and dropped on the first round that came up short.
+    /// The price is learned from the tracker's own rounds: a round at a
+    /// different depth than the last prices the marginal draft, and the fixed
+    /// part follows from the last round's wall.
     #[test]
-    fn the_ladder_escalates_on_full_rounds_and_drops_on_a_partial_one() {
+    fn the_price_is_learned_from_the_rounds_depth_transitions() {
+        // A greedy served round at k = 1 of 23 ms and a k = 2 round of 27.8 ms:
+        // one more draft costs 4.8 ms, and a series of those transitions learns
+        // it.
         let mut tracker = AdaptiveDepth::new(8);
-        let plan = |t: &AdaptiveDepth| t.planned_depth(&RoundCost::SERVED, &RoundCost::CURRENT, 8);
-        assert_eq!(plan(&tracker), 1, "the served prior starts at k=1");
-        // One standing draft turns base k=2 and, the round being full, probes 3.
-        tracker.observe(1, 1);
-        assert_eq!(plan(&tracker), 3, "a probe of the next depth above k=2");
-        // A full k=3 round is adopted, and the next probe is k=4.
-        tracker.observe(3, 3);
-        assert_eq!(plan(&tracker), 4);
-        // A k=4 round that emitted only 4 ids (3 drafts) is below the best
-        // possible rate of k=3: the ladder stays at 3 and does not retry 4.
-        tracker.observe(4, 3);
-        assert_eq!(plan(&tracker), 3);
-        assert_eq!(
-            plan(&tracker),
-            3,
-            "a depth that came up short is not re-probed"
-        );
-        // A later partial k=3 round does not lower the depth's remembered
-        // value: the ladder still prefers it over the k=2 base.
-        tracker.observe(3, 1);
-        assert_eq!(
-            plan(&tracker),
-            3,
-            "the depth's remembered value is the most it emitted"
-        );
-        // A depth that has only ever come up short stays out: measured at two
-        // ids, k=3 loses to the base and is not re-probed.
-        let mut short = AdaptiveDepth::new(8);
-        short.observe(3, 1);
-        assert_eq!(plan(&short), 1);
-        assert_eq!(plan(&short), 1, "k=3 is measured and loses; no re-probe");
-    }
-
-    /// The configured bound caps the ladder, and a fresh tracker never jumps
-    /// past it.
-    #[test]
-    fn the_ladder_stops_at_the_configured_depth() {
-        let mut tracker = AdaptiveDepth::new(3);
-        tracker.observe(1, 1);
-        assert_eq!(
-            tracker.planned_depth(&RoundCost::SERVED, &RoundCost::CURRENT, 3),
-            3
-        );
-        tracker.observe(3, 3);
-        assert_eq!(
-            tracker.planned_depth(&RoundCost::SERVED, &RoundCost::CURRENT, 3),
-            3,
-            "cannot probe past the configured depth"
-        );
-        let fresh = AdaptiveDepth::new(8);
-        assert_eq!(
-            fresh.planned_depth(&RoundCost::SERVED, &RoundCost::CURRENT, 8),
-            1
-        );
-        assert_eq!(
-            fresh.planned_depth(&RoundCost::SERVED, &RoundCost::CURRENT, 2),
-            1
-        );
-    }
-
-    /// Shallow windows keep the trunk's k=1 fallback after an early miss;
-    /// only a window with late p5+ evidence gets the position-aware override.
-    #[test]
-    fn a_shallow_measured_depth_keeps_the_trunk_k1_fallback() {
-        let plan = |t: &AdaptiveDepth| t.planned_depth(&RoundCost::SERVED, &RoundCost::CURRENT, 8);
-        let mut tracker = AdaptiveDepth::new(8);
-        assert_eq!(plan(&tracker), 1, "a cold start takes the base rule's k=1");
-        tracker.observe(3, 3);
-        tracker.observe(1, 0);
-        assert_eq!(
-            plan(&tracker),
-            1,
-            "p1..p3 evidence alone must not change the shallow ladder"
-        );
-        // A partial k=3 has not compared p3; it is not adopted as deep evidence.
-        let mut weak = AdaptiveDepth::new(8);
-        weak.observe(3, 1);
-        weak.observe(1, 0);
-        weak.observe(1, 1);
-        assert_eq!(plan(&weak), 1);
-        // No probes start from a k=1 base: an unmeasured k=3 is not tried even
-        // after a full round.
-        let mut unmeasured = AdaptiveDepth::new(8);
-        unmeasured.observe(1, 0);
-        unmeasured.observe(1, 1);
-        assert_eq!(plan(&unmeasured), 1);
-    }
-
-    /// A fully observed p5 window can override a k=1 base after a later early
-    /// miss: its late positions remain evidence even when p1 is weak.
-    #[test]
-    fn a_late_position_window_overrides_a_k1_base_after_an_early_miss() {
-        let plan = |t: &AdaptiveDepth| t.planned_depth(&RoundCost::SERVED, &RoundCost::CURRENT, 8);
-        let mut tracker = AdaptiveDepth::new(8);
-        // Seed a fully observed p1..p8 window with p1 at .75 and every late
-        // position at one, while the rolling base remains a cold k=1.
-        for index in 0..8 {
-            tracker.position_tested[index] = 4;
-            tracker.position_accepted[index] = if index == 0 { 3 } else { 4 };
-        }
-        tracker.measured[7] = true;
-        tracker.realized[7] = 9.0;
+        tracker.observe(1, 1, 23_000_000);
+        assert!((tracker.round_ns(1) / 1e6 - 23.0).abs() < 0.01);
+        tracker.observe(2, 2, 27_800_000);
         assert!(
-            plan(&tracker) >= 5,
-            "p5+ evidence must survive an early p1 miss"
+            (tracker.round_ns(2) - tracker.round_ns(1)) / 1e6 > 4.5,
+            "the marginal moves toward the measured slope"
+        );
+        for _ in 0..24 {
+            tracker.observe(1, 1, 23_000_000);
+            tracker.observe(2, 2, 27_800_000);
+        }
+        let marginal = (tracker.round_ns(2) - tracker.round_ns(1)) / 1e6;
+        assert!(
+            (marginal - 4.8).abs() < 0.3,
+            "the greedy marginal draft: {marginal} ms"
+        );
+        // A sampled round at 34 ms for k = 1 and 42 ms for k = 2 learns the
+        // 8 ms marginal instead: the same policy, a different measured price.
+        let mut sampled = AdaptiveDepth::new(8);
+        for _ in 0..24 {
+            sampled.observe(1, 1, 34_000_000);
+            sampled.observe(2, 2, 42_000_000);
+        }
+        let marginal = (sampled.round_ns(2) - sampled.round_ns(1)) / 1e6;
+        assert!(
+            (marginal - 8.0).abs() < 0.3,
+            "the sampled marginal draft: {marginal} ms"
+        );
+        assert!(
+            (sampled.round_ns(1) - 34_000_000.0).abs() < 1e6,
+            "the fixed part follows the measured k = 1 wall"
+        );
+        // A round at the same depth teaches the price nothing.
+        let mut steady = AdaptiveDepth::new(8);
+        steady.observe(2, 2, 40_000_000);
+        let before = steady.round_ns(2) - steady.round_ns(1);
+        steady.observe(2, 1, 90_000_000);
+        let after = steady.round_ns(2) - steady.round_ns(1);
+        assert!(
+            (before - after).abs() < 1e-6,
+            "a same-depth round is no slope"
         );
     }
 
-    /// The ladder seed carries the realized table only: the alphas stay the
-    /// request's own.
+    /// The per-position table decides the depth from the *measured* acceptance
+    /// and price: the conv fixture's own table picks k = 2 at its sampled price,
+    /// prose's picks k = 1 at its price, and a head that stands every draft
+    /// climbs while the rounds stay full.
     #[test]
-    fn a_ladder_seed_carries_measurements_not_alphas() {
+    fn the_depth_follows_the_measured_table_and_price() {
+        /// A tracker priced at `fixed`/`marginal` ms with measured positions.
+        fn tracker_at(p: &[f64], fixed_ms: f64, marginal_ms: f64) -> AdaptiveDepth {
+            let mut tracker = tracker_with(p);
+            tracker.fixed_ns = fixed_ms * 1e6;
+            tracker.marginal_ns = marginal_ms * 1e6;
+            tracker
+        }
+        // conv (W21-MTPWINDOW p1..p8) at its measured round: 25.7 + 7.4k ms.
+        let conv = [0.739, 0.629, 0.626, 0.654, 0.643, 0.600, 0.704, 0.526];
+        assert_eq!(tracker_at(&conv, 25.7, 7.4).planned_depth(8), 2);
+        // prose at its measured round: 23.3 + 7.5k ms.
+        let prose = [0.633, 0.582, 0.601, 0.570, 0.574, 0.429, 0.467, 0.571];
+        assert_eq!(tracker_at(&prose, 23.3, 7.5).planned_depth(8), 1);
+        // struct's MTP rounds at its measured round: 16.6 + 8.7k ms (its own
+        // measured optimum is k = 2: 0.0746 against k = 1's 0.0740).
+        let structure = [0.764, 0.811, 0.665, 0.65, 0.65, 0.65, 0.65, 0.65];
+        assert_eq!(tracker_at(&structure, 16.6, 8.7).planned_depth(8), 2);
+        // Served A: p1 .75, p2 p3 = 1.0, at the measured 22.6 + 4.9k ms.
+        let served_a = [0.75, 1.0, 1.0, 0.65, 0.65, 0.65, 0.65, 0.65];
+        assert_eq!(tracker_at(&served_a, 17.7, 4.9).planned_depth(8), 3);
+        // Served B: the first two drafts stand every time; the ladder climbs
+        // while the text keeps agreeing.
+        let mut b = tracker_at(&[1.0; 8], 17.7, 4.9);
+        let mut chosen = b.planned_depth(8);
+        assert!(
+            chosen >= 3,
+            "a head that stands everything goes deep: {chosen}"
+        );
+        for _ in 0..30 {
+            let k = b.planned_depth(8) as usize;
+            b.observe(k, k as u32, 17_700_000 + 4_900_000 * k as u64);
+            chosen = b.planned_depth(8);
+        }
+        assert_eq!(chosen, 8, "an all-standing head fills the window: {chosen}");
+        // And the cold start is the prior's choice: k = 2 from (0.75, 0.65…).
+        let fresh = AdaptiveDepth::new(8);
+        assert_eq!(fresh.planned_depth(8), 2);
+        assert_eq!(fresh.planned_depth(1), 1, "the bound caps the choice");
+    }
+
+    /// The seed carries the prompt's per-position evidence and price across
+    /// requests of that prompt, and a fresh tracker starts from the priors.
+    #[test]
+    fn a_ladder_seed_carries_the_prompts_evidence_and_price() {
         let mut first = AdaptiveDepth::new(8);
-        first.observe(3, 3);
+        for _ in 0..8 {
+            first.observe(3, 3, 34_000_000);
+        }
         let seed = first.ladder_seed();
         let second = AdaptiveDepth::new(8).with_ladder_seed(seed);
-        assert_eq!(second.realized_ids(3), Some(4.0));
-        assert_eq!(second.realized_ids(2), None);
-        assert_eq!(
-            second.alpha(0),
-            0.5,
-            "the fresh request starts from the prior"
+        assert!((second.position_acceptance(1) - first.position_acceptance(1)).abs() < 1e-12);
+        assert!((second.round_ns(3) - first.round_ns(3)).abs() < 1e-6);
+        assert!(
+            second.position_acceptance(1) > 0.7,
+            "the standing rounds carried"
         );
-        assert_eq!(first.realized_ids(3), Some(4.0));
-    }
-
-    /// The served rule over the measured A trace preserves the trunk's ten-round
-    /// pattern, and over B's first stand it asks for a second draft at once.
-    #[test]
-    fn the_served_rule_preserves_the_measured_a_trace_and_turns_b_after_one_stand() {
-        // Prompt A's recorded per-round trace (W15-CHOOSER served window, the
-        // trunk chooser): five k=1 rounds whose accepted count is 0/0/1/1/1,
-        // then five k=2 rounds that stand both drafts.
-        let mut tracker = AdaptiveDepth::new(2);
-        let accepted = [0u32, 0, 1, 1, 1, 2, 2, 2, 2, 2];
-        let mut chosen = Vec::new();
-        for drafted in accepted {
-            let k = tracker.depth(&RoundCost::SERVED);
-            chosen.push(k);
-            assert!(drafted <= k, "a round cannot accept more than it drafted");
-            tracker.observe(k as usize, drafted);
-        }
-        assert_eq!(
-            chosen,
-            vec![1, 1, 1, 1, 1, 2, 2, 2, 2, 2],
-            "prompt A's measured trace must survive the served cost"
-        );
-        // Prompt B's first k=1 draft stands: the next round asks for two drafts
-        // (the trunk rule with the flat 0.5 prior stayed at k=1 for two rounds;
-        // W13-KDEPTH §4).
-        let mut tracker = AdaptiveDepth::new(2);
-        assert_eq!(
-            tracker.depth(&RoundCost::SERVED),
-            1,
-            "the prior starts at k=1"
-        );
-        tracker.observe(1, 1);
-        assert_eq!(
-            tracker.depth(&RoundCost::SERVED),
-            2,
-            "one standing draft turns B to k=2"
-        );
-        // The flat 0.5 prior under the same served cost would still be at k=1:
-        // the prior, not the cost, is what closes that round.
-        let mut flat = AdaptiveDepth::new(2);
-        flat.alpha = [0.5; crate::engine::mtp::MTP_K_MAX];
-        flat.observe(1, 1);
-        assert_eq!(flat.depth(&RoundCost::SERVED), 1);
-    }
-
-    #[test]
-    fn the_rolling_mean_forgets_the_warm_up_like_a_four_round_memory() {
-        // Prompt A's measured shape (`w9-mtp4-adaptive-refit-2026-12-18.md` §3):
-        // eighteen warm-up rounds at a miss-and-hit mix, then thirty rounds at
-        // 0.76. A cumulative posterior is held down by the warm-up; the rolling
-        // mean reaches the recent acceptance.
-        let mut tracker = AdaptiveDepth::new(3);
-        for index in 0..18 {
-            tracker.observe(1, u32::from(index % 3 == 2));
-        }
-        let after_warm_up = tracker.alpha(0);
-        // Six rounds of the burst are enough to cross the rule's threshold for a
-        // second draft under the measured chain prior and served cost.
-        for index in 0..6 {
-            tracker.observe(1, u32::from(index % 4 != 0));
-        }
-        let recent = tracker.alpha(0);
-        assert!(after_warm_up < 0.5, "{after_warm_up}");
-        assert!(recent > 0.63, "{recent}");
-        assert!(tracker.depth(&RoundCost::SERVED) >= 2);
+        // A fresh tracker reads the prior, not the seeded estimate.
+        let fresh = AdaptiveDepth::new(8);
+        assert!((fresh.position_acceptance(1) - 0.65).abs() < 1e-12);
     }
 
     #[test]
