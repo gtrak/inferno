@@ -2904,3 +2904,17 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
 - Arm 2 (router+resolver fuse) reverted: audit aborted 134 / unreachable panic; WIP patch saved at
   /tmp/w21-fuse-arm2-wip.patch. Hyper fusion / down+combine not reached; fixture cells not re-measured for arm1.
 - Next: L3 W21-CONCURRENCY (served throughput via multiple in-flight requests through the layer ring).
+
+## 16:10 (12-24) — W21-VERIFYGAP merged (note only `9818913`): route readback is queued wait, not idle; no-sync arm refuted
+
+- rows=4 verify forward wall 34.72 ms = sum of 4 ranks' host layer time (33.05), route readback 26.55 ms **summed**
+  but it is blocking wait on the device's own queue (copy 2 us/layer): deleting it is worth only **-2.39 ms**
+  (33.45 vs 35.84 on all-hit rows=4), not 10-14. Inter-launch gap census rank 3: 2.69 ms over 340 pairs; host
+  launch issue 2.42 ms for 1,284 launches (1.88 us each); post-readback host work 6.50 ms summed.
+- Route outcome: all-rank all-hit rows=2 26.1%, rows=4 **9.8%**, rows=9 1.3%; no clustering (P(hit|last hit)=17.3%);
+  re-arm needs 5 consecutive hits which never occurs. Forcing verify rows onto no-sync route: all-hit rows=4
+  -2.39 ms but retried rows=4 70.09 vs 35.84 (+36.64) on 90.2% of forwards -> struct auto 82.39 -> 44.92 t/s.
+  Break-even P(all-hit|armed) > 93.9%. Arm reverted; no engine change.
+- So the verify gap is not route-readback idle: the rows path cost is the forward work itself + per-launch host
+  issue (~1.88 us x 1,284). Next: W21-FUSE2 (hyper norm fusion, GDN projection pairing, indexer small fusions,
+  router+resolver retry) on the synthetic slot.
