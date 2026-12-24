@@ -2934,3 +2934,19 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   a graph can only reach that).
 - Next: W21-PEERING (per-rank stage times, split boundaries for prefill max term, hop-ring vs fetch pool, exposed fetch,
   device ordering/NUMA) on synthetic.
+
+## 18:50 (12-24) — W21-PEERING merged (note only): no peering knob pays; steady decode fetch is ZERO (premise withdrawn); CPU tier has nothing to supply
+
+- Per-rank stage times: prefill chunk 16,384 device 2,581.8/2,238.7/2,100.2/2,287.2 ms for 14/12/10/12 (rank 0
+  paces, 7/8 leverage); decode 1 row 6.00/4.99/4.26/5.07 ms = 0.416-0.429 ms/layer on all four cards. Cards equal
+  in bandwidth (H2D 7.22-7.23 GB/s, HBM 434-436 GB/s, P2P 7.14-7.15/pair, 4-ring 8.95 GB/s = 0.62x host aggregate),
+  card 1 +3.8 % SM clock (compute kernels 3.1-3.8 % faster; ordering arm voided x2, not landed).
+- Split boundaries: 14/12/10/12 stays (13/13/10/12 -1.7 % inside model resolution; 13/12/11/12 measured +262 %
+  disaster: rank 2 moved 25,101 slabs/forward). Decode Sigma invariant to split (-0.03 ms/token, ids identical).
+- Hop ring depth 1: +15 pool slots, decode -0.005 ms, prefill +1.22 % -> closed.
+- **Exposed fetch: steady-state decode = 0.000 ms/token, 2 slabs/forward** (the 48 slabs/0.13 GB/~2 ms was the
+  process's FIRST burst: 11.8 slabs/token, 1.44-1.65 ms exposed, 43-89 ms wall). Prefill 41.3 GB/forward =
+  40 % of aggregate link, exposed <= 2.6 % and 0 on the pacing rank; no kernel contention. -> CPU-tier premise
+  withdrawn: nothing to supply from a tier that is not on the critical path.
+- So the fixture conv 20.0 vs short-warm 17.87 ms difference is NOT fetch; it is context/route effects, not a tier.
+  Remaining decode gap: launch/ramp structure and the context term; assisted: T + verify marginal.
