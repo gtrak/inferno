@@ -450,7 +450,14 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
             };
             let rows = device.verify_rows(pending, &drafts)?;
             let mut emitted = Vec::new();
+            // The accept rule's host work is part of the round's wall: one
+            // narrow distribution and one draw a verified position (~0.85 ms a
+            // row on this box), which is what makes the sampled round's marginal
+            // draft dearer than a greedy one's. The depth policy prices a round
+            // from what it measured, so this has to be in the measurement.
+            let accept_started = std::time::Instant::now();
             let accepted = accept_sampled(&proposals, &rows.rows, sampler, &mut emitted)?;
+            let accept_ns = u64::try_from(accept_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             diag.sampled = Some(SampledDiag {
                 drawn,
                 residual: drawn && accepted.drafted < u32::try_from(drafts.len()).expect("a count"),
@@ -463,7 +470,10 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
             portfolio.observe(
                 drafts.len(),
                 verify.drafted,
-                verify.verify_ns.saturating_add(draft_wall),
+                verify
+                    .verify_ns
+                    .saturating_add(draft_wall)
+                    .saturating_add(accept_ns),
             );
             let stood = usize::try_from(verify.drafted).expect("a drafted count");
             let mut all_rows = Vec::with_capacity(k + 1);
