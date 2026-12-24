@@ -94,7 +94,7 @@ use crate::engine::mtp::{
     MTP_K_MAX, MtpDrafts, MtpRound, RoundError, RoundOutcome, run_mtp_drafts, run_round,
 };
 use crate::engine::speculate::{AdaptiveDepth, LadderSeed, RoundCost};
-use crate::engine::suffix::{SuffixConfig, SuffixDrafter, SuffixMatch};
+use crate::engine::suffix::{SuffixConfig, SuffixDrafter, SuffixLookup, SuffixMatch};
 
 /// The most drafts one round may verify: the decode form's rows
 /// (`mtp_k_max + 1` = 9 since W9-ROWBOUND, `core/src/model/exec.zig`), one
@@ -656,10 +656,10 @@ impl DrafterPortfolio {
         self.config.mtp_draft_k > 0
     }
 
-    /// The suffix drafter's proposal for the trailing history, before the
-    /// portfolio's window policy and the module's corroboration gate.
-    pub fn suffix_proposal(&self) -> Option<SuffixMatch> {
-        self.suffix.propose()
+    /// The suffix drafter's proposal and lookup class, before the portfolio's
+    /// window policy and the module's corroboration gate.
+    pub fn suffix_proposal_detailed(&self) -> (Option<SuffixMatch>, SuffixLookup) {
+        self.suffix.propose_detailed()
     }
 
     /// How many of `found`'s drafted ids this round should carry.
@@ -708,25 +708,34 @@ impl DrafterPortfolio {
         self.suffix.push_all(ids);
     }
 
+    /// Chooses this round's drafter and the suffix lookup class behind it.
+    pub fn choose_detailed(&self) -> (Chosen, SuffixLookup) {
+        let (found, lookup) = self.suffix.propose_detailed();
+        if let Some(mut found) = found {
+            let window = self.suffix_window(&found);
+            found.drafts.truncate(window);
+            if !found.drafts.is_empty() {
+                return (Chosen::Suffix(found), lookup);
+            }
+        }
+        if self.config.mtp_draft_k > 0 {
+            return (
+                Chosen::Mtp {
+                    k: self.mtp_depth(),
+                },
+                lookup,
+            );
+        }
+        (Chosen::Plain, lookup)
+    }
+
     /// Chooses this round's drafter: suffix when a match exists, else MTP when
     /// a depth was configured, else a plain step. A pure function of the
     /// history and the configuration. (The round runner additionally gates a
     /// single-occurrence suffix match on the module's first draft; this is the
     /// ungated choice.)
     pub fn choose(&self) -> Chosen {
-        if let Some(mut found) = self.suffix.propose() {
-            let window = self.suffix_window(&found);
-            found.drafts.truncate(window);
-            if !found.drafts.is_empty() {
-                return Chosen::Suffix(found);
-            }
-        }
-        if self.config.mtp_draft_k > 0 {
-            return Chosen::Mtp {
-                k: self.mtp_depth(),
-            };
-        }
-        Chosen::Plain
+        self.choose_detailed().0
     }
 }
 
@@ -809,6 +818,35 @@ impl SuffixAcceptance {
     }
 }
 
+/// The greedy corroboration gate's outcome for one suffix lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Corroboration {
+    /// No single-occurrence greedy gate was attempted.
+    #[default]
+    NotAttempted,
+    /// The module's first draft agreed with the suffix proposal.
+    Passed,
+    /// The module's first draft disagreed and its chain became the round.
+    Refused,
+}
+
+/// The sampled proposal rule used by one round. `residual` marks that the
+/// first rejected drawn proposal was replaced from the target residual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SampledDiag {
+    pub drawn: bool,
+    pub residual: bool,
+}
+
+/// Device-free diagnostics attached to a drafted round for the served
+/// counters. They do not participate in draft selection or acceptance.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DraftDiag {
+    pub suffix: SuffixLookup,
+    pub gate: Corroboration,
+    pub sampled: Option<SampledDiag>,
+}
+
 /// One round of the drafted loop: the chosen drafter's ids, the verify path's
 /// accept, and the history bookkeeping that keeps every rank in step.
 #[derive(Debug, Clone)]
@@ -833,6 +871,8 @@ pub struct DraftedRound {
     pub step_ns: u64,
     /// True when every layer stayed finite through the round's forward(s).
     pub all_finite: bool,
+    /// Why the suffix lookup and sampled proposal rule produced this round.
+    pub diag: DraftDiag,
 }
 
 /// A round's device half: the forwards one drafted round runs over the
@@ -917,6 +957,7 @@ fn plain_round<D: RoundDevice + ?Sized>(
         mtp: None,
         probe_ns: 0,
         step_ns: outcome.verify_ns,
+        diag: DraftDiag::default(),
     })
 }
 
@@ -982,12 +1023,14 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
         Plain,
     }
     let mut probe_ns = 0u64;
+    let mut diag = DraftDiag::default();
     let mut chain: Option<MtpDrafts> = None;
     let plan = if cap == 0 {
         Plan::Plain
     } else {
-        match portfolio.suffix_proposal() {
-            Some(found) => {
+        match portfolio.suffix_proposal_detailed() {
+            (Some(found), lookup) => {
+                diag.suffix = lookup;
                 // A gram that more than one occurrence agrees on needs no
                 // corroboration; a single occurrence is checked against the
                 // module's own first draft before its window is taken.
@@ -1000,9 +1043,11 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
                         // The module's own first draft agrees: the single
                         // occurrence is corroborated by the head.
                         probe_ns = drafted.elapsed_ns();
+                        diag.gate = Corroboration::Passed;
                     } else {
                         refused = Some(drafted.drafts.clone());
                         chain = Some(drafted);
+                        diag.gate = Corroboration::Refused;
                     }
                 }
                 if let Some(drafts) = refused {
@@ -1023,7 +1068,8 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
                     }
                 }
             }
-            None => {
+            (None, lookup) => {
+                diag.suffix = lookup;
                 if portfolio.has_mtp() {
                     let Some(at) = *seed else {
                         return Err(RoundError::MtpSeedUnavailable);
@@ -1039,7 +1085,7 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
             }
         }
     };
-    let draft = match plan {
+    let mut draft = match plan {
         Plan::Suffix {
             matched,
             agreeing,
@@ -1068,6 +1114,7 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
                 mtp: None,
                 probe_ns,
                 step_ns: 0,
+                diag,
             }
         }
         Plan::Mtp { drafts } => {
@@ -1100,12 +1147,16 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
                 all_finite: verify.all_finite,
                 verify: Some(verify),
                 mtp: Some(round),
-                probe_ns: 0,
+                probe_ns,
                 step_ns: 0,
+                diag,
             }
         }
         Plan::Plain => plain_round(device, pending, seed)?,
     };
+    if draft.kind == DrafterKind::Plain {
+        draft.diag = diag;
+    }
     // The sequence appended `pending` and then the accepted drafts: the ids
     // past the first emitted one are the history the round added. The last
     // emitted id is the next round's `pending`, which that round will push.

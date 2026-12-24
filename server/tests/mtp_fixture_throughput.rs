@@ -581,6 +581,68 @@ fn print_counters(
         draft_ms / rounds,
         verify_ms / rounds,
     );
+    let lookup = |name: &str| {
+        metric_delta(
+            after,
+            before,
+            &format!("inferno_gpu_local_spec_lookup_{name}"),
+        )
+    };
+    let class_positions = |class: &str| {
+        let mut out = String::new();
+        for position in 1..=MAX_DRAFTS {
+            let tested = metric_delta(
+                after,
+                before,
+                &position_key(position, &format!("{class}_tested")),
+            );
+            let agreed = metric_delta(
+                after,
+                before,
+                &position_key(position, &format!("{class}_accepted")),
+            );
+            if tested > 0.0 {
+                out.push_str(&format!(
+                    " p{position}={agreed:.0}/{tested:.0}={:.3}",
+                    agreed / tested
+                ));
+            }
+        }
+        out
+    };
+    let mut residual_positions = String::new();
+    for position in 1..=MAX_DRAFTS {
+        let count = metric_delta(after, before, &position_key(position, "residual"));
+        if count > 0.0 {
+            residual_positions.push_str(&format!(" p{position}={count:.0}"));
+        }
+    }
+    eprintln!(
+        "  FIXTURE-DIAG arm={label} fixture={} primary={:.0} long={:.0} short={:.0} \
+         miss={:.0} agreement={:.0} gate_pass={:.0} gate_refuse={:.0} \
+         compare_rounds={:.0} drawn_rounds={:.0} residuals={:.0}; \
+         suffix_pos{} mtp_pos{} compare_pos{} drawn_pos{} residual_pos{}",
+        fixture.name,
+        lookup("primary"),
+        lookup("long"),
+        lookup("short"),
+        lookup("miss"),
+        lookup("agreement"),
+        metric_delta(after, before, "inferno_gpu_local_spec_gate_passed"),
+        metric_delta(after, before, "inferno_gpu_local_spec_gate_refused"),
+        metric_delta(
+            after,
+            before,
+            "inferno_gpu_local_spec_sampled_compare_rounds"
+        ),
+        metric_delta(after, before, "inferno_gpu_local_spec_sampled_drawn_rounds"),
+        metric_delta(after, before, "inferno_gpu_local_spec_residuals"),
+        class_positions("suffix"),
+        class_positions("mtp"),
+        class_positions("compare"),
+        class_positions("drawn"),
+        residual_positions,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
