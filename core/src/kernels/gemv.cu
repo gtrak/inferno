@@ -3475,10 +3475,12 @@ __device__ __forceinline__ void gemv_inject_tail(
     }
 }
 
-// One q8 weight row set against one BF16 activation row: the body of both
-// row-batched BF16 entry points.
+// One q8 weight row set against one BF16 activation row, for the `slot` the
+// caller's grid gave it: the body of the row-batched BF16 entry points and of
+// the paired rows launch, which picks its matrix's grid before calling.
 template <typename Out, typename Scale>
-__device__ __forceinline__ void gemv_q8_block(
+__device__ __forceinline__ void gemv_q8_row_at(
+    RowSlot slot,
     const int8_t *__restrict__ w,
     const Scale *__restrict__ w_scale,
     const __nv_bfloat16 *__restrict__ x,
@@ -3488,7 +3490,6 @@ __device__ __forceinline__ void gemv_q8_block(
     float *__restrict__ residual,
     float *__restrict__ block_f32,
     int streams, int hidden, int y_first) {
-    const RowSlot slot = row_slot(gemv_rows_per_block);
     if (slot.row >= n) {
         return;
     }
@@ -3536,6 +3537,24 @@ __device__ __forceinline__ void gemv_q8_block(
             inject_weight, residual, block_f32, streams, hidden,
             y_first + slot.row, __bfloat162float(__float2bfloat16(total)));
     }
+}
+
+// One q8 weight row set against one BF16 activation row: the body of both
+// row-batched BF16 entry points, on the grid's own `blockIdx.x`.
+template <typename Out, typename Scale>
+__device__ __forceinline__ void gemv_q8_block(
+    const int8_t *__restrict__ w,
+    const Scale *__restrict__ w_scale,
+    const __nv_bfloat16 *__restrict__ x,
+    Out *__restrict__ y,
+    int n, int k,
+    const float *__restrict__ inject_weight,
+    float *__restrict__ residual,
+    float *__restrict__ block_f32,
+    int streams, int hidden, int y_first) {
+    gemv_q8_row_at(row_slot(gemv_rows_per_block), w, w_scale, x, y, n, k,
+                   inject_weight, residual, block_f32, streams, hidden,
+                   y_first);
 }
 
 // One row-batched launch's body: which activation row a `blockIdx.y` batch is
@@ -3652,6 +3671,65 @@ gemv_q8_rows_f32_f16(const int8_t *__restrict__ w,
                      int y_row_stride, int y_first) {
     q8_rows_f32_entry<__half>(w, w_scale, x, y, n, k, m, x_rows, y_rows,
                               y_row_stride, y_first);
+}
+
+// The **paired** row-batched BF16-activation form: two Q8 weight matrices over
+// one activation row in one launch - the GDN `in_proj_qkv` / `in_proj_z` pair at
+// the decode step, which read the same `stream_bf16` row over the same `k`.
+//
+// The grid is the two single-matrix grids side by side: blocks `0 ..
+// blocks_first - 1` are the first matrix's rows, the rest the second's, and a
+// block of either half runs `gemv_q8_row_at` on the block index of its own
+// matrix. Every row is therefore the single-matrix launch's own body with that
+// launch's `RowSlot`, so a product word is word for word the word
+// `gemv_q8_rows` / `gemv_q8_rows_f16` writes for the same row.
+template <typename Scale>
+__device__ __forceinline__ void q8_pair_rows_entry(
+    const int8_t *__restrict__ w_first, const Scale *__restrict__ s_first,
+    __nv_bfloat16 *__restrict__ y_first, const int8_t *__restrict__ w_second,
+    const Scale *__restrict__ s_second, __nv_bfloat16 *__restrict__ y_second,
+    const __nv_bfloat16 *__restrict__ x, int n_first, int n_second, int k,
+    int blocks_first) {
+    const bool second = static_cast<int>(blockIdx.x) >= blocks_first;
+    const int block = second
+                          ? static_cast<int>(blockIdx.x) - blocks_first
+                          : static_cast<int>(blockIdx.x);
+    assert(blocks_first > 0);
+    assert(n_first > 0);
+    assert(n_second > 0);
+    gemv_q8_row_at(row_slot_at(block, gemv_rows_per_block),
+                   second ? w_second : w_first, second ? s_second : s_first,
+                   x, second ? y_second : y_first,
+                   second ? n_second : n_first, k, nullptr, nullptr, nullptr,
+                   0, 0, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_pair_rows(const int8_t *__restrict__ w_first,
+                  const float *__restrict__ s_first,
+                  __nv_bfloat16 *__restrict__ y_first,
+                  const int8_t *__restrict__ w_second,
+                  const float *__restrict__ s_second,
+                  __nv_bfloat16 *__restrict__ y_second,
+                  const __nv_bfloat16 *__restrict__ x, int n_first,
+                  int n_second, int k, int blocks_first) {
+    q8_pair_rows_entry<float>(w_first, s_first, y_first, w_second, s_second,
+                              y_second, x, n_first, n_second, k,
+                              blocks_first);
+}
+
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_pair_rows_f16(const int8_t *__restrict__ w_first,
+                      const __half *__restrict__ s_first,
+                      __nv_bfloat16 *__restrict__ y_first,
+                      const int8_t *__restrict__ w_second,
+                      const __half *__restrict__ s_second,
+                      __nv_bfloat16 *__restrict__ y_second,
+                      const __nv_bfloat16 *__restrict__ x, int n_first,
+                      int n_second, int k, int blocks_first) {
+    q8_pair_rows_entry<__half>(w_first, s_first, y_first, w_second, s_second,
+                               y_second, x, n_first, n_second, k,
+                               blocks_first);
 }
 
 // Body of both token-tiled BF16-activation entry points: the weight row set on the

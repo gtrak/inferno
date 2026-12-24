@@ -554,6 +554,12 @@ pub const Kernels = struct {
     /// `gemv_q8_rows_f16`: the same kernel over f16 block scales, the
     /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
     q8_rows_f16: kernel.Function,
+    /// `gemv_q8_pair_rows`: two Q8 matrices over one BF16 activation row in one
+    /// launch, the GDN `in_proj_qkv` / `in_proj_z` decode pair.
+    q8_pair_rows: kernel.Function,
+    /// `gemv_q8_pair_rows_f16`: the same over f16 block scales, the
+    /// `INFERNO_Q8_SCALES_F16` arm's entry.
+    q8_pair_rows_f16: kernel.Function,
     q8_rows_f32: kernel.Function,
     /// `gemv_q8_rows_f32_f16`: the same kernel over f16 block scales, the
     /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
@@ -781,6 +787,8 @@ pub const Kernels = struct {
             .fp8_pair_f32x = try module.function("gemv_fp8_pair_f32x"),
             .q8_rows = try module.function("gemv_q8_rows"),
             .q8_rows_f16 = try module.function("gemv_q8_rows_f16"),
+            .q8_pair_rows = try module.function("gemv_q8_pair_rows"),
+            .q8_pair_rows_f16 = try module.function("gemv_q8_pair_rows_f16"),
             .q8_rows_f32 = try module.function("gemv_q8_rows_f32"),
             .q8_rows_f32_f16 = try module.function("gemv_q8_rows_f32_f16"),
             .q8_rows_tiled = try module.function("gemv_q8_rows_tiled"),
@@ -3132,6 +3140,75 @@ pub fn launchGemvQ8Rows(
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
     try launchQ8Injected(q8Function(&kernels.q8_rows, &kernels.q8_rows_f16), stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, 0, shape, rows, .bf16, inject, false);
+}
+
+/// Launches `gemv_q8_pair_rows`: two Q8 weight matrices over **one** BF16
+/// activation row in one launch — the GDN `in_proj_qkv` / `in_proj_z` pair at
+/// the decode step, which read the same `stream_bf16` row over the same `k`.
+///
+/// Both matrices are the single-matrix rows launch's own product: the grid is
+/// the two grids side by side (`first`'s blocks, then `second`'s) and a block
+/// runs the single-matrix row body on the block index of its matrix, so each
+/// destination word is the word `launchGemvQ8Rows` writes for that row. Both
+/// destinations start at column 0 of their own buffer, which is what the
+/// one-token `y_row_stride` the callers pass means.
+pub fn launchGemvQ8PairRows(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    first_weight: *const cuda_context.DeviceBuffer,
+    first_scale: *const cuda_context.DeviceBuffer,
+    first_out: *const cuda_context.DeviceBuffer,
+    second_weight: *const cuda_context.DeviceBuffer,
+    second_scale: *const cuda_context.DeviceBuffer,
+    second_out: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    first_shape: Shape,
+    second_shape: Shape,
+) kernel.KernelError!void {
+    checkQ8RowsBuffers(first_weight, first_scale, x, first_shape, 1, q8_activation_bf16);
+    checkQ8RowsBuffers(second_weight, second_scale, x, second_shape, 1, q8_activation_bf16);
+    // One activation row serves both, so the contraction is one `k`.
+    assert(first_shape.k == second_shape.k);
+    assert(first_out.pointer % vector_alignment == 0);
+    assert(second_out.pointer % vector_alignment == 0);
+    assert(first_out.bytes >= @as(u64, first_shape.n) * bf16_bytes);
+    assert(second_out.bytes >= @as(u64, second_shape.n) * bf16_bytes);
+
+    const blocks_first = gridRows(first_shape.n, rows_per_block);
+    const blocks_second = gridRows(second_shape.n, rows_per_block);
+    var first_weight_arg = first_weight.pointer;
+    var first_scale_arg = first_scale.pointer;
+    var first_out_arg = first_out.pointer;
+    var second_weight_arg = second_weight.pointer;
+    var second_scale_arg = second_scale.pointer;
+    var second_out_arg = second_out.pointer;
+    var x_arg = x.pointer;
+    var first_n_arg: c_int = @intCast(first_shape.n);
+    var second_n_arg: c_int = @intCast(second_shape.n);
+    var k_arg: c_int = @intCast(first_shape.k);
+    var blocks_first_arg: c_int = @intCast(blocks_first);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&first_weight_arg),
+        @ptrCast(&first_scale_arg),
+        @ptrCast(&first_out_arg),
+        @ptrCast(&second_weight_arg),
+        @ptrCast(&second_scale_arg),
+        @ptrCast(&second_out_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&first_n_arg),
+        @ptrCast(&second_n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&blocks_first_arg),
+    };
+    assert(parameters.len == 11);
+
+    try q8Function(&kernels.q8_pair_rows, &kernels.q8_pair_rows_f16).launch(
+        .{ blocks_first + blocks_second, 1, 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
 }
 
 /// Launches `gemv_q8_rows_f32`: the same product with the head's f32 output.
@@ -7440,6 +7517,185 @@ test "the q8 bf16-activation rows kernel is word-identical at the GDN decode sha
             .{ shape.n, shape.k, measured },
         );
         try std.testing.expectEqual(expected, measured);
+    }
+}
+
+test "the paired q8 rows launch is word-identical to two single-matrix launches" {
+    var harness = try Harness.open();
+    defer harness.close();
+    defer dense_int8.setFoldfreeForTest(null);
+    dense_int8.setFoldfreeForTest(false);
+
+    const allocator = std.testing.allocator;
+    // The GDN decode pair (`in_proj_qkv` 10,240x2,560 with `in_proj_z`
+    // 6,144x2,560) and a partial-tile pair, whose two heights are whole
+    // numbers of rows but not of blocks. Both contract over one `k`, which is
+    // the pair launch's premise: one activation row serves both matrices.
+    const Pair = struct { first: Shape, second: Shape };
+    const pairs = [_]Pair{
+        .{
+            .first = .{ .n = 10240, .k = 2560 },
+            .second = .{ .n = 6144, .k = 2560 },
+        },
+        .{
+            .first = .{ .n = 72, .k = 2560 },
+            .second = .{ .n = 40, .k = 2560 },
+        },
+    };
+    const seeds = [_]u64{ 0x00d2_0301, 0x00d2_0302 };
+
+    for (pairs, seeds) |pair, seed| {
+        var weights_random = std.Random.DefaultPrng.init(seed);
+        var activation_random = std.Random.DefaultPrng.init(seed ^ 0xffff);
+        var first = try prepareQ8(
+            allocator,
+            pair.first,
+            1,
+            weights_random.random(),
+            activation_random.random(),
+        );
+        defer first.deinit();
+        var second = try prepareQ8(
+            allocator,
+            pair.second,
+            1,
+            weights_random.random(),
+            activation_random.random(),
+        );
+        defer second.deinit();
+
+        const first_weights = try upload(&harness.stream, first.blob);
+        defer first_weights.free();
+        const first_scales = viewAfter(first_weights, first.codes_bytes);
+        const second_weights = try upload(&harness.stream, second.blob);
+        defer second_weights.free();
+        const second_scales = viewAfter(second_weights, second.codes_bytes);
+        const activation_words = try allocator.alloc(u16, pair.first.k);
+        defer allocator.free(activation_words);
+        for (activation_words, first.activation) |*word, value| {
+            word.* = quant.f32_to_bf16(value);
+        }
+        const x = try upload(
+            &harness.stream,
+            std.mem.sliceAsBytes(activation_words),
+        );
+        defer x.free();
+        const first_single = try cuda_context.DeviceBuffer.allocate(
+            allocBytes(@as(u64, pair.first.n) * bf16_bytes),
+        );
+        defer first_single.free();
+        const second_single = try cuda_context.DeviceBuffer.allocate(
+            allocBytes(@as(u64, pair.second.n) * bf16_bytes),
+        );
+        defer second_single.free();
+        const first_paired = try cuda_context.DeviceBuffer.allocate(
+            allocBytes(@as(u64, pair.first.n) * bf16_bytes),
+        );
+        defer first_paired.free();
+        const second_paired = try cuda_context.DeviceBuffer.allocate(
+            allocBytes(@as(u64, pair.second.n) * bf16_bytes),
+        );
+        defer second_paired.free();
+
+        // The two launches the decode step used to issue, then the pair.
+        try launchGemvQ8Rows(
+            &harness.kernels,
+            &harness.stream,
+            &first_weights,
+            &first_scales,
+            &x,
+            null,
+            &first_single,
+            null,
+            pair.first.n,
+            pair.first,
+            1,
+            null,
+        );
+        try launchGemvQ8Rows(
+            &harness.kernels,
+            &harness.stream,
+            &second_weights,
+            &second_scales,
+            &x,
+            null,
+            &second_single,
+            null,
+            pair.second.n,
+            pair.second,
+            1,
+            null,
+        );
+        try launchGemvQ8PairRows(
+            &harness.kernels,
+            &harness.stream,
+            &first_weights,
+            &first_scales,
+            &first_paired,
+            &second_weights,
+            &second_scales,
+            &second_paired,
+            &x,
+            pair.first,
+            pair.second,
+        );
+        try harness.stream.synchronize();
+
+        const single_first_words = try allocator.alloc(u16, pair.first.n);
+        defer allocator.free(single_first_words);
+        try download(
+            &harness.stream,
+            &first_single,
+            std.mem.sliceAsBytes(single_first_words),
+        );
+        const single_second_words = try allocator.alloc(u16, pair.second.n);
+        defer allocator.free(single_second_words);
+        try download(
+            &harness.stream,
+            &second_single,
+            std.mem.sliceAsBytes(single_second_words),
+        );
+        const paired_first_words = try allocator.alloc(u16, pair.first.n);
+        defer allocator.free(paired_first_words);
+        try download(
+            &harness.stream,
+            &first_paired,
+            std.mem.sliceAsBytes(paired_first_words),
+        );
+        const paired_second_words = try allocator.alloc(u16, pair.second.n);
+        defer allocator.free(paired_second_words);
+        try download(
+            &harness.stream,
+            &second_paired,
+            std.mem.sliceAsBytes(paired_second_words),
+        );
+
+        var differing: usize = 0;
+        for (single_first_words, paired_first_words) |single, paired| {
+            if (single != paired) differing += 1;
+        }
+        for (single_second_words, paired_second_words) |single, paired| {
+            if (single != paired) differing += 1;
+        }
+        std.debug.print(
+            "    q8 pair {d}x{d} + {d}x{d}: {d} of {d} words differ\n",
+            .{
+                pair.first.n,
+                pair.first.k,
+                pair.second.n,
+                pair.second.k,
+                differing,
+                pair.first.n + pair.second.n,
+            },
+        );
+        // A pair that wrote zeros would match two zero writes: the single
+        // launches' own rows must be live before the comparison means anything.
+        var distinct: usize = 0;
+        for (single_first_words[1..]) |word| {
+            if (word != single_first_words[0]) distinct += 1;
+        }
+        try std.testing.expect(distinct * 4 > single_first_words.len);
+        try std.testing.expectEqual(@as(usize, 0), differing);
     }
 }
 
