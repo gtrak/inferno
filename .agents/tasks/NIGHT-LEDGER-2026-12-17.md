@@ -2894,3 +2894,13 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
 - Ladder change: `host/src/engine/speculate.rs` (+183/-50): shallow windows keep trunk ladder; position-aware
   override only with fully observed p5+ evidence. MTP-gated hybrid reverted (hurts struct: 82 vs 86, draft 3.8 ms).
 - Gates: mtp_server_sampled PASS, served throughput PASS, fixture cells, lib tests, fmt. Next: L2 W21-FUSE.
+
+## 12:50 (12-24) — W21-FUSE arm 1 merged (`d0eba70`): fused shared gate/up + silu (48 launches removed, -0.06 ms/token); arm 2 reverted
+
+- Arm 1: fused one-row Q8 shared gate/up pair + moe_silu_mul in one launch (`gemv.cu`/`gemv.zig`/`exec.zig`,
+  `INFERNO_SHARED_GATE_UP_SILU` control). Byte-identical at 640x2560 and 200x128; digest dc85c99fe0092e4d x2,
+  0 logits differ, 64-step ids identical; zig build test-cpu/test-moe green. Device audit 1,071 -> 1,023 launches,
+  19.75 -> 19.28 ms sampled; paired clean decode 18.0575 -> 17.9969 ms/token (-0.0607).
+- Arm 2 (router+resolver fuse) reverted: audit aborted 134 / unreachable panic; WIP patch saved at
+  /tmp/w21-fuse-arm2-wip.patch. Hyper fusion / down+combine not reached; fixture cells not re-measured for arm1.
+- Next: L3 W21-CONCURRENCY (served throughput via multiple in-flight requests through the layer ring).
