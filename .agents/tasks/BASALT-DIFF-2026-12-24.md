@@ -107,3 +107,22 @@ Decode at 1-8 rows is bandwidth/latency-bound, and the gap is execution structur
 4. drafter window: MTP head + suffix repeat fill at spec 8 vs our suffix-only ladder.
 Priorities: finish VERIFYGAP; fuse per-layer chains then graph+PDL; MTP+suffix drafter; CPU-tier compute;
 dense GEMV tiling (kernel efficiency, not precision) last.
+
+## 5. Tier correction (operator, 2026-12-24)
+
+`--resident-budget-gib 37` is the **DRAM** budget for the expert tier, not VRAM. At 37 GiB the measured served
+placement is **46.2 GB VRAM / 12.8 GB RAM / 4.3 GB SSD** (1,664 experts on SSD, 93.3 GB read from SSD during
+decode). Basalt fills VRAM with weights as far as it fits, puts a pinned-DRAM expert arena behind it, spills the
+rest to SSD, and **computes the non-VRAM experts on the CPU in place** (ggml `vec_dot_type` codes) — hence their
+decode timing shows PCIe 0.00 and CPU experts 0.25 against 7.88 ms of VRAM hits. ~27 % of the weights never cross PCIe.
+
+Ours: VRAM ~14.7 of 16.5 GB/card = 0.65 GB arena + 480 hot slabs + ~4,600-slab fetch pool (~12.7 GB, ~71 % of the
+rank's tier slabs); residual slabs are assembled from the checkpoint mapping (host page cache) and PCIe-copied
+on demand — fixture decode logs 48 slabs / 0.13 GB per rank per forward (~0.5 GB/token over 4 ranks), largely
+overlapped: fixture conv 20.2 ms vs short-warm 0-fetch 18.0 ms -> **~2 ms exposed**.
+
+CPU tier vs copy+GPU: per 2.76 MB slab, CPU read+dot from DRAM avoids a 0.41 ms copy at 6.7 GB/s/card and runs
+alongside the GPU; it loses once the fall-through is large (CPU RAM bandwidth + 24 shared cores). It is how
+basalt handles the 27 % outside VRAM, not a blanket win. For us this is a ~2 ms target (grows with context/route
+diversity) requiring a new CPU expert-compute path; cheaper first steps: raise the existing pool's residency
+(>71 %) and measure whether PCIe contention also slows GPU kernels (tier/fetch ledger).
