@@ -2863,3 +2863,17 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   (+4.8-5.3 ms/row). W21-VERIFYSLAB worker killed (context retry loop at 269k tokens).
 - Next big swing: W21-DRAFTER2 (acceptance / tokens-per-window) dispatched; then hc8-down acceptance diagnosis;
   concurrency option for served throughput pending operator.
+
+## 01:40 (12-24) — W21-DRAFTER2 merged (`eeea19a`): sampled suffix corroboration — auto conv 53.62, prose 54.36; struct unchanged
+
+- Change (host only: `sampled.rs`/`suffix.rs` + harness diagnostics): gate sampled suffix proposals and
+  corroborate every sampled suffix proposal (cluster adapter MTP probe, preserves one-target-draw identity).
+  Extended-match agreement bound tried then reverted (hurt struct: accept .8185, T 4.00, round 48.84).
+- Fixture auto medians: conv **53.62 t/s** (was 50.96 same-window baseline; accept .5895 -> .7130, T 1.814),
+  prose **54.36** (accept .5485 -> .6375), struct **81.98** (accept .8258, T 3.651 — unchanged; only 2 full
+  gens so cross-window diff not a regression). Targets (60 / struct 120) not reached.
+- Served mtp_server_throughput PASS: off bracket 55.23/55.35/55.09; auto greedy **100.72 / 108.93 / 99.07**
+  (same as W21-DEFAULTS). mtp_server_sampled PASS (seeded 78.95 vs 52.77 unassisted); host lib 269 passed;
+  server tests pass; fmt/build green. No core change -> no digest/KLD gate.
+- Next: early-position proposal quality is the limit (struct novel-value MTP misses; sampled fixed-compare draw);
+  further speed needs a new early-position mechanism. Also pending: hc8-down acceptance diagnosis; concurrency option.
