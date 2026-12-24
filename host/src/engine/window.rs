@@ -568,6 +568,14 @@ impl WindowPolicy {
             chance.len()
         );
         assert!(accepted < t, "a window of {t} rows accepted {accepted}");
+        // The calibrated expectation the round's accepted drafts are compared
+        // against, at the rates the round itself was priced with.
+        let mut expected = 0.0;
+        let mut product = 1.0;
+        for prob in chance.iter().take(t - 1) {
+            product *= self.chance_rate(*prob);
+            expected += product;
+        }
         // Drafts `0..accepted-1` stood given their prefix and draft `accepted`
         // (when the window carried it) did not; the drafts past it were never
         // tested.
@@ -577,12 +585,10 @@ impl WindowPolicy {
             self.c_ok[bin] = CHANCE_DECAY * self.c_ok[bin] + f64::from(u8::from(at < accepted));
             self.c_n[bin] = CHANCE_DECAY * self.c_n[bin] + 1.0;
         }
-        let mut expected = 0.0;
-        let mut product = 1.0;
-        for prob in chance.iter().take(t - 1) {
-            product *= self.chance_rate(*prob);
-            expected += product;
-        }
+        // The cost first: the chain's share is taken against the one-row cost
+        // this round's measurement has just moved, never against the prior's
+        // unit (which is not milliseconds at all).
+        self.observe(false, t, accepted, 0, rows_ms);
         if t > 1 {
             self.observe_chain(t - 1, chain_ms);
             // The chain threshold's own tally: the drafts the calibrated table
@@ -590,7 +596,6 @@ impl WindowPolicy {
             self.cum_exp = CUM_ADAPT_DECAY * self.cum_exp + expected;
             self.cum_obs = CUM_ADAPT_DECAY * self.cum_obs + f64::from(accepted as u32);
         }
-        self.observe(false, t, accepted, 0, rows_ms);
     }
 
     /// Records one lookup (suffix) round: the window of `t` rows, the drafts the

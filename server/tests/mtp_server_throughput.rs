@@ -132,6 +132,32 @@ fn auto() -> SpeculationConfig {
     }
 }
 
+/// The arms this window runs: `INFERNO_SERVER_ARMS` is a comma-separated list of
+/// labels (default: every arm), so a lane can price one pair of arms instead of
+/// the full matrix. A label the harness does not have is refused rather than
+/// silently skipped: an empty window would read like a measured one.
+fn selected_arms() -> Vec<(&'static str, SpeculationConfig)> {
+    let all = arms();
+    let Ok(wanted) = std::env::var("INFERNO_SERVER_ARMS") else {
+        return all;
+    };
+    let labels: Vec<&str> = wanted
+        .split(',')
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .collect();
+    let picked: Vec<(&'static str, SpeculationConfig)> = all
+        .into_iter()
+        .filter(|(label, _)| labels.contains(label))
+        .collect();
+    assert_eq!(
+        picked.len(),
+        labels.len(),
+        "INFERNO_SERVER_ARMS names an arm this harness does not have: {wanted}"
+    );
+    picked
+}
+
 fn arms() -> Vec<(&'static str, SpeculationConfig)> {
     let fixed = SpeculationConfig {
         enabled: true,
@@ -183,6 +209,30 @@ fn prompts(tokenizer: &Tokenizer) -> Vec<Prompt> {
             max_tokens: 32,
         },
     ]
+}
+
+/// The prompts this window runs: `INFERNO_SERVER_PROMPTS` is a comma-separated
+/// list of prompt names (default: all three).
+fn selected_prompts(tokenizer: &Tokenizer) -> Vec<Prompt> {
+    let all = prompts(tokenizer);
+    let Ok(wanted) = std::env::var("INFERNO_SERVER_PROMPTS") else {
+        return all;
+    };
+    let names: Vec<&str> = wanted
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    let picked: Vec<Prompt> = all
+        .into_iter()
+        .filter(|prompt| names.contains(&prompt.name))
+        .collect();
+    assert_eq!(
+        picked.len(),
+        names.len(),
+        "INFERNO_SERVER_PROMPTS names a prompt this harness does not have: {wanted}"
+    );
+    picked
 }
 
 /// One sample's timings.
@@ -536,8 +586,8 @@ async fn the_drafted_arms_serve_the_control_text_and_the_window_reports_their_wa
     let tokenizer = Arc::new(
         Tokenizer::from_model_directory(&directory).expect("the checkpoint's tokenizer loads"),
     );
-    let prompts = prompts(&tokenizer);
-    let table = arms();
+    let prompts = selected_prompts(&tokenizer);
+    let table = selected_arms();
     // The control's answer per prompt (its text and its token count): every
     // arm must reproduce both.
     let mut control: HashMap<&'static str, (String, u32)> = HashMap::new();
