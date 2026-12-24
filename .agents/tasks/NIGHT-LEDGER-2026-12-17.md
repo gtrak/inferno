@@ -2950,3 +2950,19 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   withdrawn: nothing to supply from a tier that is not on the critical path.
 - So the fixture conv 20.0 vs short-warm 17.87 ms difference is NOT fetch; it is context/route effects, not a tier.
   Remaining decode gap: launch/ramp structure and the context term; assisted: T + verify marginal.
+
+## 19:45 (12-24) — W21-CTXAUDIT merged (note only): the 2.16 ms short->fixture decode difference, decomposed; every fix closed
+
+- Clean paired walls same binary: short-armed 17.860 -> conv-fixture-eager 19.95 ms/token. Terms:
+  * route path armed -> eager (per-layer readback handshake): **+0.431 ms** (kernel tables identical, 987 vs 977 launches).
+  * QSA/indexer growth with past (mean 600): **+0.252 ms** (attn_decode_row -0.098, group_topk +0.049, block_scores
+    +0.056, gather +0.049); +0.416 at past 1,000.
+  * exposed cold-slab copy rank 0 ONLY: **+0.578 ms** (cold fetches 2.6/token, 7.99 GB at 6.35 GB/s, exposed 0.582;
+    ranks 1-3 0.000); host assembly of those slabs **+0.31 ms** (assemble 340-351 ms per 1,100-token burst, rank 0 only).
+  * residual ~+0.5. Everything else flat to +-0.006 ms past 55 -> 1,000; launches flat 977/981.
+- Route outcome rows=1: short burst 85.7 % armed-and-hitting; conv fixture stream armed only **0.09 %** of rank-forwards
+  (28 of 30,800) — disarmed at past 39 after the first miss, never re-arms (5-hit eager window never occurs). So 20.03
+  is an eager-path number, 17.86 an armed one.
+- Closed: A2 re-arm 40x negative (7 % all-hit vs +17 ms retry); even split for rank-0 residency = recorded +242 %
+  prefill cliff; eviction already mass (480 static hot 7.1 % vs 6.7 % random, <=0.2 ms); route-prediction prefetch dead.
+- Every named candidate measured shut -> NOT REACHED for a >=0.3 ms arm; audit is the deliverable.
