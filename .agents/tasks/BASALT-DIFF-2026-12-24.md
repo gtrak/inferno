@@ -91,3 +91,19 @@ hc8 hyper -298 MB (-0.6 ms), plus int8 activations (speed, no bytes) and int8 KV
    recipe instead of our fp8 shapes).
 5. **CPU-tier compute instead of PCIe slab copy** for the non-resident experts (long-context/cold-tier).
 6. **Drafter**: MTP head for the window + suffix repeat fill — the combination that gets their T 7.78 struct.
+
+## 4. Correction (operator, 2026-12-24): quantization is NOT the decode gap
+
+We beat basalt on **prefill** (~2x: 3,934 avg / 4,767 steady t/s vs their 2,354 @12k / 1,611 @32k) through the
+same dense/fp8 GEMM stack — so the weight formats and our GEMM math are not what loses decode (their own
+prefill runs dense in fp16, so the Q6_K dense pack is a decode-only choice anyway).
+Decode at 1-8 rows is bandwidth/latency-bound, and the gap is execution structure:
+1. effective bandwidth on the same byte class: 372 GB/s (79 %) vs 335 GB/s (71 %) -> ~2.3 ms of the 3.6 ms
+   raw gap = 1,071 launches of small kernels at 34-72 % roof vs their ~225 launches of fused per-layer
+   chains + per-layer graphs + PDL; (the other ~1.3 ms is their hc8 hyper bytes, a decode-only format);
+2. the verify path: their window is the same row-tagged kernels; ours has the rows form, counted route
+   readbacks and ~10-14 ms host gap (W21-VERIFYGAP);
+3. expert tier: they compute RAM-tier experts on the CPU in place (PCIe 0.00), we copy slabs to a VRAM pool;
+4. drafter window: MTP head + suffix repeat fill at spec 8 vs our suffix-only ladder.
+Priorities: finish VERIFYGAP; fuse per-layer chains then graph+PDL; MTP+suffix drafter; CPU-tier compute;
+dense GEMV tiling (kernel efficiency, not precision) last.
