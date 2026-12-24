@@ -45,6 +45,10 @@ const lanes_per_row: u32 = 8;
 /// Output rows covered by one block (`gemv_rows_per_block`).
 const rows_per_block: u32 = 32;
 
+/// Output rows covered by the shared gate/up+silu block: two rows a warp,
+/// with gate and up in separate eight-lane groups of that warp.
+const pair_silu_rows_per_block: u32 = (block_threads / warp_threads) * 2;
+
 /// Output rows one block of the **wave-aligned** shared-band rows entry covers
 /// (`gemv_q8_rows_f32x_shared_rows2_8`): one warp, `warp_threads /
 /// lanes_per_row` (four) rows a warp per layer and two layers a lane, so
@@ -426,6 +430,7 @@ const control_blocks: u32 = 4 * 36;
 comptime {
     assert(block_threads % 32 == 0);
     assert(block_threads / 32 * (32 / lanes_per_row) == rows_per_block);
+    assert(pair_silu_rows_per_block * 2 * lanes_per_row == block_threads);
     assert(rows_per_block % lanes_per_row == 0);
     assert(nvfp4_block_elems == quant.nvfp4_block_size);
     assert(timing_samples > 1);
@@ -637,6 +642,10 @@ pub const Kernels = struct {
     /// `gemv_q8_pair_f32x_f16`: the same kernel over f16 block scales, the
     /// `INFERNO_Q8_SCALES_F16` arm's entry (`dense_int8.scalesF16Enabled`).
     q8_pair_f32x_f16: kernel.Function,
+    /// The shared expert's gate/up pair and `moe_silu_mul` in one launch.
+    q8_pair_f32x_silu: kernel.Function,
+    /// The f16-scale spelling of `gemv_q8_pair_f32x_silu`.
+    q8_pair_f32x_silu_f16: kernel.Function,
     /// `gemv_q8_pair_f32x` over `rows` activation rows in one launch, the
     /// `k + 1`-row verify form.
     q8_pair_f32x_rows: kernel.Function,
@@ -804,6 +813,8 @@ pub const Kernels = struct {
             .q8_qsplit_f32x_rows_f16 = try module.function("gemv_q8_qsplit_f32x_rows_f16"),
             .q8_pair_f32x = try module.function("gemv_q8_pair_f32x"),
             .q8_pair_f32x_f16 = try module.function("gemv_q8_pair_f32x_f16"),
+            .q8_pair_f32x_silu = try module.function("gemv_q8_pair_f32x_silu"),
+            .q8_pair_f32x_silu_f16 = try module.function("gemv_q8_pair_f32x_silu_f16"),
             .q8_pair_f32x_rows = try module.function("gemv_q8_pair_f32x_rows"),
             .q8_pair_f32x_rows_f16 = try module.function("gemv_q8_pair_f32x_rows_f16"),
             .q8_pair_f32x_rows_split = try module.function("gemv_q8_pair_f32x_rows_split"),
@@ -3785,6 +3796,56 @@ pub fn launchGemvQ8PairF32x(
 
     try q8Function(&kernels.q8_pair_f32x, &kernels.q8_pair_f32x_f16).launch(
         .{ gridRows(shape.n, rows_per_block), 2, 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_q8_pair_f32x_silu`: the shared expert's two Q8 projections
+/// and `moe_silu_mul` in one launch. Gate and up occupy separate eight-lane
+/// groups of one warp and exchange their reduced totals by shuffle, so the
+/// epilogue sees the same two totals as the paired launch followed by
+/// `moe_silu_mul`; only `act` is written.
+pub fn launchGemvQ8PairF32xSilu(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    first_weight: *const cuda_context.DeviceBuffer,
+    first_scale: *const cuda_context.DeviceBuffer,
+    second_weight: *const cuda_context.DeviceBuffer,
+    second_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    act: *const cuda_context.DeviceBuffer,
+    shape: Shape,
+) kernel.KernelError!void {
+    checkQ8RowsBuffers(first_weight, first_scale, x, shape, 1, q8_activation_f32);
+    checkQ8RowsBuffers(second_weight, second_scale, x, shape, 1, q8_activation_f32);
+    assert(act.pointer % vector_alignment == 0);
+    assert(act.bytes >= @as(u64, shape.n) * f32_bytes);
+
+    var first_weight_arg = first_weight.pointer;
+    var first_scale_arg = first_scale.pointer;
+    var second_weight_arg = second_weight.pointer;
+    var second_scale_arg = second_scale.pointer;
+    var act_arg = act.pointer;
+    var x_arg = x.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&first_weight_arg),
+        @ptrCast(&first_scale_arg),
+        @ptrCast(&second_weight_arg),
+        @ptrCast(&second_scale_arg),
+        @ptrCast(&act_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+    };
+    assert(parameters.len == 8);
+
+    try q8Function(&kernels.q8_pair_f32x_silu, &kernels.q8_pair_f32x_silu_f16).launch(
+        .{ gridRows(shape.n, pair_silu_rows_per_block), 1, 1 },
         .{ block_threads, 1, 1 },
         0,
         stream.handle,
@@ -13049,6 +13110,120 @@ test "the paired int8 f32x gemv is bit-identical to two single-matrix launches" 
     // A shape whose rows do not fill the last grid block, so the padding path
     // is compared as well.
     try checkPairQ8F32x(&harness, .{ .n = 200, .k = 128 });
+}
+
+/// Byte-for-byte comparison of the shared expert's fused Q8 gate/up/silu
+/// launch against the old pair plus the real `moe_silu_mul` entry point.
+fn checkPairQ8Silu(harness: *Harness, shape: Shape) !void {
+    assert(shape.n > 0 and shape.k > 0);
+
+    const allocator = std.testing.allocator;
+    var first_random = std.Random.DefaultPrng.init(0x0092_3800 + shape.n + shape.k);
+    var second_random = std.Random.DefaultPrng.init(0x0092_3801 + shape.n + shape.k);
+    var activation_random = std.Random.DefaultPrng.init(0x0092_3802 + shape.n + shape.k);
+    var first = try prepareQ8(allocator, shape, 1, first_random.random(), activation_random.random());
+    defer first.deinit();
+    var second = try prepareQ8(allocator, shape, 1, second_random.random(), activation_random.random());
+    defer second.deinit();
+
+    const first_weights = try upload(&harness.stream, first.blob);
+    defer first_weights.free();
+    const second_weights = try upload(&harness.stream, second.blob);
+    defer second_weights.free();
+    const first_scales = viewAfter(first_weights, first.codes_bytes);
+    const second_scales = viewAfter(second_weights, second.codes_bytes);
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(first.activation));
+    defer x.free();
+
+    const gate_up = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, 2) * shape.n * f32_bytes),
+    );
+    defer gate_up.free();
+    const second_out = viewAfter(gate_up, @as(u64, shape.n) * f32_bytes);
+    const reference_act = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * f32_bytes),
+    );
+    defer reference_act.free();
+    const fused_act = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * f32_bytes),
+    );
+    defer fused_act.free();
+
+    // The reference chain: the existing pair writes [gate | up], then the
+    // actual MoE cubin's silu kernel reads that layout.
+    try launchGemvQ8PairF32x(
+        &harness.kernels,
+        &harness.stream,
+        &first_weights,
+        &first_scales,
+        &gate_up,
+        &second_weights,
+        &second_scales,
+        &second_out,
+        null,
+        &x,
+        shape,
+    );
+    const moe_image = embeddedCubin("moe") orelse return error.TestExpectedCubin;
+    const moe_module = try kernel.Module.load(moe_image);
+    defer moe_module.unload();
+    const silu_function = try moe_module.function("moe_silu_mul");
+    var gate_up_arg = gate_up.pointer;
+    var rows_arg: c_int = 1;
+    var intermediate_arg: c_int = @intCast(shape.n);
+    var reference_act_arg = reference_act.pointer;
+    var silu_parameters = [_]?*anyopaque{
+        @ptrCast(&gate_up_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&intermediate_arg),
+        @ptrCast(&reference_act_arg),
+    };
+    try silu_function.launch(
+        .{ (shape.n + block_threads - 1) / block_threads, 1, 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        harness.stream.handle,
+        silu_parameters[0..],
+    );
+
+    try launchGemvQ8PairF32xSilu(
+        &harness.kernels,
+        &harness.stream,
+        &first_weights,
+        &first_scales,
+        &second_weights,
+        &second_scales,
+        &x,
+        &fused_act,
+        shape,
+    );
+    try harness.stream.synchronize();
+
+    const expected = try allocator.alloc(f32, shape.n);
+    defer allocator.free(expected);
+    const measured = try allocator.alloc(f32, shape.n);
+    defer allocator.free(measured);
+    try download(&harness.stream, &reference_act, std.mem.sliceAsBytes(expected));
+    try download(&harness.stream, &fused_act, std.mem.sliceAsBytes(measured));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(measured));
+    std.debug.print(
+        "    q8 pair+silu {d}x{d}: byte-identical to pair + moe_silu_mul\n",
+        .{ shape.n, shape.k },
+    );
+}
+
+test "the fused q8 gate/up silu is bit-identical to the pair plus moe_silu_mul" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "gemv_q8_pair_f32x_silu",
+        std.mem.span(harness.kernels.q8_pair_f32x_silu.name),
+    );
+    try checkPairQ8Silu(&harness, .{ .n = 640, .k = 2560 });
+    // A partial final row block exercises the same padding path as the old
+    // pair, while the production shape above covers the decode geometry.
+    try checkPairQ8Silu(&harness, .{ .n = 200, .k = 128 });
 }
 
 /// Byte-for-byte comparison of `gemv_q8_pair_f32x_rows` against one

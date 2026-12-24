@@ -45,6 +45,15 @@ static constexpr int gemv_rows_per_warp = 32 / gemv_lanes_per_row;
 static constexpr int gemv_warps_per_block = gemv_block_threads / 32;
 static constexpr int gemv_rows_per_block = gemv_rows_per_warp * gemv_warps_per_block;
 
+// The shared gate/up+silu fusion puts two eight-lane groups in each warp:
+// one group computes gate and the other up for the same row. Two rows a warp,
+// sixteen rows a block, so the fused grid keeps the old pair's block count
+// instead of halving the parallelism. The two groups exchange their reduced
+// totals with a warp shuffle; no block barrier or shared staging is needed.
+static constexpr int gemv_pair_silu_rows_per_block = gemv_warps_per_block * 2;
+static_assert(gemv_pair_silu_rows_per_block * 2 * gemv_lanes_per_row ==
+              gemv_block_threads);
+
 // E4M3 is a byte-wide code, E2M1 a nibble-wide one.
 static constexpr int e4m3_table_entries = 256;
 static constexpr int e2m1_table_entries = 16;
@@ -4898,6 +4907,87 @@ gemv_q8_pair_f32x_f16(const int8_t *__restrict__ w_first,
                       int n, int k) {
     q8_pair_f32x_entry<__half>(w_first, s_first, y_first, w_second, s_second,
                                y_second, y_second_bf16, x, n, k);
+}
+
+// The shared expert's gate and up projections and `moe_silu_mul` in one
+// launch. Each row has two eight-lane groups in one warp: the first group is
+// gate and the second up. Each group runs `gemv_q8_row_acc_f32x`'s unit loop,
+// L2 prefetch, block-scale `fmaf` order and reduction butterfly unchanged;
+// `lane ^ 8` exchanges the two totals inside that warp. The epilogue is
+// `moe_silu_mul`'s `x / (1 + expf(-x))` expression. Only `act` is written;
+// the intermediate `[gate | up]` rows never reach global memory. Dead rows
+// still join the full-warp shuffle, so a partial row block has no divergent
+// shuffle or barrier.
+template <typename Scale>
+__device__ __forceinline__ void q8_pair_f32x_silu_entry(
+    const int8_t *__restrict__ w_first, const Scale *__restrict__ s_first,
+    const int8_t *__restrict__ w_second, const Scale *__restrict__ s_second,
+    float *__restrict__ act, const float *__restrict__ x, int n, int k) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int row_in_warp = lane >> 4;
+    const bool second = (lane & 8) != 0;
+    const int chunk_lane = lane & 7;
+    const int group_base = lane - chunk_lane;
+    const uint32_t group_mask = 0xffu << group_base;
+    const int row = static_cast<int>(blockIdx.x) *
+                        gemv_pair_silu_rows_per_block +
+                    warp * 2 + row_in_warp;
+
+    float acc = 0.0f;
+    if (row < n) {
+        const int8_t *w = second ? w_second : w_first;
+        const Scale *s = second ? s_second : s_first;
+        const int8_t *w_row =
+            w + static_cast<size_t>(row) * static_cast<size_t>(k);
+        const Scale *s_row =
+            s + static_cast<size_t>(row) *
+                    static_cast<size_t>(k / q8_block_elems);
+        const int units = k / 16;
+        for (int unit = chunk_lane; unit < units;
+             unit += gemv_lanes_per_row) {
+            const int ahead = unit + 2 * gemv_lanes_per_row;
+            if (ahead < units) {
+                const void *weight_line = w_row + ahead * 16;
+                const void *scale_line = s_row + ahead / q8_units_per_block;
+                asm volatile("prefetch.global.L2 [%0];\n" ::"l"(weight_line));
+                asm volatile("prefetch.global.L2 [%0];\n" ::"l"(scale_line));
+            }
+            const uint4 codes =
+                *reinterpret_cast<const uint4 *>(w_row + unit * 16);
+            const float partial = dot_q8_16_f32x(codes, x + unit * 16);
+            acc = fmaf(partial,
+                       q8_scale_value(s_row[unit / q8_units_per_block]), acc);
+        }
+    }
+
+    const float total = reduce_row_group(acc, group_mask);
+    const float other_total = __shfl_sync(0xffffffffu, total, lane ^ 8);
+    if (row < n && !second && chunk_lane == 0) {
+        act[row] = silu_gate_up(total) * other_total;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_pair_f32x_silu(const int8_t *__restrict__ w_first,
+                       const float *__restrict__ s_first,
+                       const int8_t *__restrict__ w_second,
+                       const float *__restrict__ s_second,
+                       float *__restrict__ act, const float *__restrict__ x,
+                       int n, int k) {
+    q8_pair_f32x_silu_entry<float>(w_first, s_first, w_second, s_second, act,
+                                   x, n, k);
+}
+
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_pair_f32x_silu_f16(const int8_t *__restrict__ w_first,
+                           const __half *__restrict__ s_first,
+                           const int8_t *__restrict__ w_second,
+                           const __half *__restrict__ s_second,
+                           float *__restrict__ act, const float *__restrict__ x,
+                           int n, int k) {
+    q8_pair_f32x_silu_entry<__half>(w_first, s_first, w_second, s_second, act,
+                                    x, n, k);
 }
 
 // The **row-batched** form of `gemv_q8_pair_f32x`: two equal-shape Q8
