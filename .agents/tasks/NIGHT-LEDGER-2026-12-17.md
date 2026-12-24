@@ -2877,3 +2877,11 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   server tests pass; fmt/build green. No core change -> no digest/KLD gate.
 - Next: early-position proposal quality is the limit (struct novel-value MTP misses; sampled fixed-compare draw);
   further speed needs a new early-position mechanism. Also pending: hc8-down acceptance diagnosis; concurrency option.
+
+## 04:40 (12-24) — W21-HC8ACCEPT merged (note only `69cc289`): hc8-down acceptance drop NOT the draft module; HC8 stays OFF
+
+- Served A: off 100.71/accept .882/depth 2.12; down 71.51/.643/1.00; down+draft-BF16 71.65/.643/1.00 -> draft=0
+  does not restore acceptance. Conv auto: off 53.13 (.7130); down 51.08 (.5087); down+draft-bf16 51.26 (.5129).
+  So the target/MTP stream under hc8 changes and the drafter/ladder responds; mechanism not further isolated.
+- No engine fix; `INFERNO_HYPER_HC8` stays OFF. Next: L1 W21-DRAFTER3 (early-position proposals + ladder robustness)
+  per `PLAN-night2-2026-12-24.md`.
