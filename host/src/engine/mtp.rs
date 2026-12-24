@@ -220,6 +220,27 @@ pub struct DraftDownload {
     pub logits: Vec<f32>,
 }
 
+/// One chained draft step's answer: the id the draft head proposed, the
+/// probability the head assigned it under its own distribution, and the step's
+/// two walls.
+///
+/// `prob` is the window policy's stated chance for this draft position
+/// (`SequenceDraftReport.next_prob`): the softmax mass on `id` over the whole
+/// vocabulary. Nothing in the accept path reads it — only the policy's window
+/// choice does.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DraftStep {
+    /// The id the head proposed.
+    pub id: u32,
+    /// The probability the head gave that id.
+    pub prob: f32,
+    /// The module pass's wall, in nanoseconds (zero on a rank without the
+    /// module).
+    pub draft_ns: u64,
+    /// The band rendezvous's wall, in nanoseconds.
+    pub band_ns: u64,
+}
+
 /// One speculative round driven by the MTP draft module: the draft chain, the
 /// `k + 1`-row verify, and the accept rule, in the order the module's own
 /// arithmetic allows.
@@ -255,14 +276,19 @@ pub struct MtpRound {
 }
 
 /// The draft chain's output: the `k` ids the module proposed from a seed,
-/// without the verify. [`run_mtp_drafts`] runs it; the portfolio asks for it
-/// before choosing between the module's drafts and a suffix proposal (the
-/// module's first draft is the corroboration a single-occurrence suffix match
-/// needs), and verifies whichever window it picked.
+/// without the verify. [`run_mtp_drafts`] runs it; the round runners drive the
+/// chain a step at a time through [`DraftStep`] so the policy can stop it on
+/// the stated chances, and this is the whole-chain form the measurement tests
+/// and the draft prefill use.
 #[derive(Debug, Clone, Default)]
 pub struct MtpDrafts {
     /// The `k` drafts the module proposed, in order.
     pub drafts: Vec<u32>,
+    /// The probability the draft head assigned each of `drafts`, in order: the
+    /// head's softmax mass on the id it proposed, which is the stated chance
+    /// the window policy prices that draft position by
+    /// (`SequenceDraftReport.next_prob`). Empty on a chain that recorded none.
+    pub probs: Vec<f32>,
     /// Wall of each draft step's module pass (tail rank's; zero on a peer) and
     /// of each band rendezvous, in nanoseconds: `k + 1` entries each.
     pub draft_ns: Vec<u64>,
@@ -337,6 +363,7 @@ pub fn run_mtp_drafts(
     let mut draft_ns = Vec::with_capacity(k + 1);
     let mut band_ns = Vec::with_capacity(k + 1);
     let mut drafts = Vec::with_capacity(k);
+    let mut probs = Vec::with_capacity(k);
     let mut token = last_token;
     for index in 0..=k {
         if index == 0 {
@@ -355,11 +382,13 @@ pub fn run_mtp_drafts(
             draft_ns.push(report.draft_ns);
             band_ns.push(report.band_ns);
             drafts.push(id);
+            probs.push(report.next_prob);
             token = id;
         }
     }
     Ok(MtpDrafts {
         drafts,
+        probs,
         draft_ns,
         band_ns,
         last_row,

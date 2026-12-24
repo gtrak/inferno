@@ -101,6 +101,9 @@ pub const CopySite = enum(u8) {
     argmax_index,
     /// The head's device argmax value, one 4-byte readback per forward.
     argmax_value,
+    /// A draft step's band exponential mass, one 4-byte readback per step that
+    /// asks for the drafter's per-position probability.
+    head_mass,
     /// `kv_export`: parked KV rows, one copy per table range and indexed layer.
     kv_export,
     /// `kv_import`: the same rows back, one copy per table range and layer.
@@ -453,6 +456,9 @@ pub const State = struct {
     /// u32 `[1]` and f32 `[1]`: the device-side argmax.
     argmax_index: cuda_context.DeviceBuffer,
     argmax_value: cuda_context.DeviceBuffer,
+    /// f32 `[1]`: one band's `sum exp(x - max)` (`ew_band_mass`), the drafter's
+    /// per-position probability readout.
+    head_mass: cuda_context.DeviceBuffer,
     /// The staged argmax's `(value, index)` pairs: `elementwise.argmaxPartialsBytes()`.
     argmax_partials: cuda_context.DeviceBuffer,
     /// i32 `[tokens]`: absolute positions of this forward.
@@ -802,6 +808,7 @@ pub const State = struct {
             .logits = undefined,
             .argmax_index = undefined,
             .argmax_value = undefined,
+            .head_mass = undefined,
             .argmax_partials = undefined,
             .positions = undefined,
             .violations = undefined,
@@ -1186,6 +1193,7 @@ pub const State = struct {
         self.logits = try self.claim(.logits);
         self.argmax_index = try self.claim(.argmax_index);
         self.argmax_value = try self.claim(.argmax_value);
+        self.head_mass = try self.claim(.head_mass);
         self.argmax_partials = try self.claim(.argmax_partials);
         self.positions = try self.claim(.positions);
         self.violations = try self.claim(.violations);

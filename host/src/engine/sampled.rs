@@ -63,11 +63,12 @@
 //! the policy here is device-free and gated by a synthetic target, and the
 //! engine's four-rank cluster is the remote one (`engine::local`).
 
+use std::time::Instant;
+
 use crate::engine::drafter::{
-    Chosen, Corroboration, DraftDiag, DraftedRound, DrafterKind, DrafterPortfolio, MAX_DRAFTS,
-    MtpSeed, SampledDiag,
+    DraftDiag, DraftedRound, DrafterKind, DrafterPortfolio, MAX_DRAFTS, MtpSeed, SampledDiag,
 };
-use crate::engine::mtp::{MtpDrafts, MtpRound, RoundError, RoundOutcome};
+use crate::engine::mtp::{MtpRound, RoundError, RoundOutcome};
 use crate::engine::speculate::Accepted;
 use crate::sampling::{Distribution, Sampler};
 
@@ -136,6 +137,10 @@ pub struct RoundRows {
 pub struct DraftStepRows {
     /// The reduced greedy id of the draft's sample row.
     pub greedy: u32,
+    /// The probability the draft head assigned `greedy` under its own
+    /// distribution: the stated chance the window policy prices the draft by
+    /// ([`crate::engine::loaded::DraftReport::next_prob`]).
+    pub prob: f32,
     /// The drafter's sample row (its logits), the same on every rank that
     /// sends one.
     pub logits: Vec<f32>,
@@ -156,15 +161,6 @@ pub trait SampledDevice {
     /// One verify round: `[pending, drafts..]` in one forward, answering the
     /// target's per-row ids **and** logits. No accept rule, no rollback.
     fn verify_rows(&mut self, pending: u32, drafts: &[u32]) -> Result<RoundRows, RoundError>;
-
-    /// The module's argmax chain without a verify, used to corroborate a fixed
-    /// suffix proposal on the seeded comparing path.
-    fn mtp_drafts(
-        &mut self,
-        pending: u32,
-        seed: MtpSeed,
-        k: usize,
-    ) -> Result<MtpDrafts, RoundError>;
 
     /// The reject-free rollback to the state after row `row` of the last
     /// verify. Answers the wall time it took, in nanoseconds.
@@ -294,14 +290,16 @@ pub fn accept_sampled(
     })
 }
 
-/// One round of the **sampled** drafted loop over `device`: chooses the drafter
-/// from `portfolio`, proposes through it, verifies the proposals in one
-/// forward, runs [`accept_sampled`], rolls the sequence back when a draft did
-/// not stand, and keeps the portfolio's history and the MTP seed in step.
+/// One round of the **sampled** drafted loop over `device`: asks the portfolio's
+/// [`crate::engine::window::WindowPolicy`] for the window, proposes through the
+/// drafter it picked, verifies the proposals in one forward, runs
+/// [`accept_sampled`], rolls the sequence back when a draft did not stand, and
+/// keeps the portfolio's history and the MTP seed in step.
 ///
 /// The greedy [`super::drafter::run_drafted_round`] is untouched beside this
 /// one: the greedy path's identity is a gate, and a sampled round differs in
-/// every step that touches a distribution.
+/// every step that touches a distribution. The decision layer is the same one —
+/// the draws differ, the window does not.
 ///
 /// `pending` is the id at the sequence's current position, as in the greedy
 /// loop; `drawn` picks [`SampledAccept::Drawn`] for the MTP drafter's proposals
@@ -317,75 +315,126 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
     max_drafts: usize,
 ) -> Result<DraftedRound, RoundError> {
     portfolio.push(pending);
-    let (chosen, suffix_lookup) = portfolio.choose_detailed();
+    let started = Instant::now();
+    /// What this round will verify.
+    enum Plan {
+        Suffix {
+            matched: usize,
+            drafts: Vec<u32>,
+        },
+        Mtp {
+            drafts: Vec<u32>,
+            proposals: Vec<Proposal>,
+        },
+        Plain,
+    }
     let mut diag = DraftDiag {
-        suffix: suffix_lookup,
+        suffix: crate::engine::suffix::SuffixLookup::default(),
         sampled: Some(SampledDiag {
-            drawn: false,
+            drawn,
             residual: false,
         }),
-        ..DraftDiag::default()
     };
-    let mut chosen = match chosen {
-        Chosen::Suffix(mut found) if max_drafts > 0 => {
-            found.drafts.truncate(max_drafts);
-            if found.drafts.is_empty() {
-                Chosen::Plain
-            } else {
-                Chosen::Suffix(found)
-            }
-        }
-        Chosen::Suffix(_) => Chosen::Plain,
-        Chosen::Mtp { k } => match k.min(max_drafts) {
-            0 => Chosen::Plain,
-            depth => Chosen::Mtp { k: depth },
-        },
-        Chosen::Plain => Chosen::Plain,
-    };
-    // The greedy portfolio gates a single-occurrence suffix match on the
-    // module's first draft. On the seeded sampled comparing path every fixed
-    // suffix proposal gets the same check: history corroboration alone does
-    // not make a false friend likely to be drawn from the target. Drawn mode
-    // is left alone because its proposals carry q and use a different rule.
-    let mut precomputed = None;
-    let mut probe_ns = 0u64;
-    if !drawn && max_drafts > 0 && portfolio.has_mtp() {
-        if let Chosen::Suffix(found) = &chosen {
-            if let Some(at) = *seed {
-                let k = portfolio.mtp_depth().min(max_drafts).max(1);
-                let probe = device.mtp_drafts(pending, at, k)?;
-                if probe.drafts.first() == found.drafts.first() {
-                    diag.gate = Corroboration::Passed;
-                    probe_ns = probe.elapsed_ns();
+    // The stated chances of every draft the chain made (the window may verify
+    // fewer) and the chain's own walls.
+    let mut chance: Vec<f32> = Vec::new();
+    let mut draft_ns: Vec<u64> = Vec::new();
+    let mut band_ns: Vec<u64> = Vec::new();
+    let mut plan = Plan::Plain;
+    if max_drafts > 0 {
+        let (found, lookup) = portfolio.suffix_proposal_detailed();
+        diag.suffix = lookup;
+        let mtp_available = portfolio.has_mtp() && seed.is_some();
+        let suffix = found.and_then(|found| {
+            let drafts = found.drafts.len().min(max_drafts);
+            portfolio
+                .lookup_window(drafts, found.matched, mtp_available)
+                .map(|take| (found, drafts.min(take)))
+        });
+        if let Some((found, take)) = suffix {
+            plan = Plan::Suffix {
+                matched: found.matched,
+                drafts: found.drafts[..take].to_vec(),
+            };
+        } else if portfolio.has_mtp() {
+            let Some(at) = *seed else {
+                return Err(RoundError::MtpSeedUnavailable);
+            };
+            device.seed_draft(at)?;
+            let most = max_drafts + 1;
+            let steps = max_drafts.min(portfolio.config().mtp_draft_k);
+            let (advance, advance_band) = device.draft_advance(at.last_token)?;
+            draft_ns.push(advance);
+            band_ns.push(advance_band);
+            let mut token = pending;
+            let mut drafts: Vec<u32> = Vec::with_capacity(steps);
+            let mut proposals: Vec<Proposal> = Vec::with_capacity(steps);
+            while drafts.len() < steps {
+                if drawn {
+                    let step = device.draft_step_rows(token, true)?;
+                    draft_ns.push(step.draft_ns);
+                    band_ns.push(step.band_ns);
+                    let q = sampler.distribution(&step.logits)?;
+                    let chosen = sampler.draft_draw(&q);
+                    // A drawn proposal's stated chance is the drafter's own
+                    // belief that the token it drew stands: under its own model
+                    // of the target (`p = q`) that is `min(1, q(d)/q(d)) = 1`.
+                    // The mass `q(d)` would understate it by the support's
+                    // width and, being the bins' own prior, would stop the
+                    // window at one row for ever before the bins ever saw a
+                    // round. The bins learn the realised rate from there, and a
+                    // request's proposal rule is fixed for its life, so a drawn
+                    // request's bins never mix with a comparing one's.
+                    chance.push(1.0);
+                    drafts.push(chosen);
+                    proposals.push(Proposal::Drawn { token: chosen, q });
+                    token = chosen;
                 } else {
-                    diag.gate = Corroboration::Refused;
-                    chosen = Chosen::Mtp {
-                        k: probe.drafts.len(),
-                    };
-                    precomputed = Some(probe);
+                    let step = device.draft_step_rows(token, false)?;
+                    draft_ns.push(step.draft_ns);
+                    band_ns.push(step.band_ns);
+                    chance.push(step.prob);
+                    drafts.push(step.greedy);
+                    proposals.push(Proposal::Fixed(step.greedy));
+                    token = step.greedy;
                 }
+                let mut product = 1.0f64;
+                for prob in &chance {
+                    product *= portfolio.policy().chance_rate(*prob);
+                }
+                if product < portfolio.policy().cum_threshold() {
+                    break;
+                }
+                if !portfolio.policy().may_verify(&chance, most) {
+                    break;
+                }
+            }
+            let t = portfolio.policy().window(&chance);
+            let take = t.saturating_sub(1);
+            drafts.truncate(take);
+            proposals.truncate(take);
+            if !drafts.is_empty() {
+                plan = Plan::Mtp { drafts, proposals };
             }
         }
     }
-    let draft = match chosen {
-        Chosen::Suffix(found) => {
-            let rows = device.verify_rows(pending, &found.drafts)?;
-            let proposals: Vec<Proposal> =
-                found.drafts.iter().map(|id| Proposal::Fixed(*id)).collect();
+    let chain_ns = draft_ns
+        .iter()
+        .chain(band_ns.iter())
+        .fold(0u64, |sum, nanos| sum.saturating_add(*nanos));
+    let draft = match plan {
+        Plan::Suffix { matched, drafts } => {
+            let rows = device.verify_rows(pending, &drafts)?;
+            let proposals: Vec<Proposal> = drafts.iter().map(|id| Proposal::Fixed(*id)).collect();
             let mut emitted = Vec::new();
             let accepted = accept_sampled(&proposals, &rows.rows, sampler, &mut emitted)?;
-            diag.sampled = Some(SampledDiag {
-                drawn: false,
-                residual: false,
-            });
-            let verify = settle_round(device, &rows, found.drafts.len(), accepted, emitted)?;
-            let stood = usize::try_from(accepted.drafted).expect("a drafted count");
-            if found.agreeing < 2 {
-                portfolio.observe_suffix(found.drafts.len(), stood);
-            }
-            let mut all_rows = Vec::with_capacity(found.drafts.len() + 1);
+            let verify = settle_round(device, &rows, drafts.len(), accepted, emitted)?;
+            let stood = usize::try_from(verify.drafted).expect("a drafted count");
+            let rows_ns = elapsed_ns(started) - chain_ns;
+            portfolio.observe_lookup(drafts.len() + 1, stood, matched, rows_ns);
+            let mut all_rows = Vec::with_capacity(drafts.len() + 1);
             all_rows.push(pending);
-            all_rows.extend_from_slice(&found.drafts);
+            all_rows.extend_from_slice(&drafts);
             *seed = Some(MtpSeed {
                 last_row: u32::try_from(stood).expect("a hidden row"),
                 last_token: all_rows[stood],
@@ -394,60 +443,16 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
             DraftedRound {
                 kind: DrafterKind::Suffix,
                 emitted: verify.emitted.clone(),
-                drafts: found.drafts,
-                matched: found.matched,
+                drafts,
+                matched,
                 all_finite: verify.all_finite,
                 verify: Some(verify),
                 mtp: None,
-                probe_ns,
                 step_ns: 0,
                 diag,
             }
         }
-        Chosen::Mtp { k } => {
-            let Some(at) = *seed else {
-                return Err(RoundError::MtpSeedUnavailable);
-            };
-            let (drafts, proposals, draft_ns, band_ns) = if let Some(chain) = precomputed {
-                let drafts = chain.drafts.clone();
-                let proposals = drafts.iter().map(|id| Proposal::Fixed(*id)).collect();
-                (drafts, proposals, chain.draft_ns, chain.band_ns)
-            } else {
-                device.seed_draft(at)?;
-                let mut draft_ns = Vec::with_capacity(k + 1);
-                let mut band_ns = Vec::with_capacity(k + 1);
-                let mut drafts: Vec<u32> = Vec::with_capacity(k);
-                let mut proposals: Vec<Proposal> = Vec::with_capacity(k);
-                let mut token = at.last_token;
-                for index in 0..=k {
-                    if index == 0 {
-                        let (draft, band) = device.draft_advance(token)?;
-                        draft_ns.push(draft);
-                        band_ns.push(band);
-                        token = pending;
-                    } else if drawn {
-                        let step = device.draft_step_rows(token, true)?;
-                        draft_ns.push(step.draft_ns);
-                        band_ns.push(step.band_ns);
-                        let q = sampler.distribution(&step.logits)?;
-                        let chosen_token = sampler.draft_draw(&q);
-                        drafts.push(chosen_token);
-                        proposals.push(Proposal::Drawn {
-                            token: chosen_token,
-                            q,
-                        });
-                        token = chosen_token;
-                    } else {
-                        let step = device.draft_step_rows(token, false)?;
-                        draft_ns.push(step.draft_ns);
-                        band_ns.push(step.band_ns);
-                        drafts.push(step.greedy);
-                        proposals.push(Proposal::Fixed(step.greedy));
-                        token = step.greedy;
-                    }
-                }
-                (drafts, proposals, draft_ns, band_ns)
-            };
+        Plan::Mtp { drafts, proposals } => {
             let rows = device.verify_rows(pending, &drafts)?;
             let mut emitted = Vec::new();
             let accepted = accept_sampled(&proposals, &rows.rows, sampler, &mut emitted)?;
@@ -456,9 +461,10 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
                 residual: drawn && accepted.drafted < u32::try_from(drafts.len()).expect("a count"),
             });
             let verify = settle_round(device, &rows, drafts.len(), accepted, emitted)?;
-            portfolio.observe(drafts.len(), verify.drafted);
             let stood = usize::try_from(verify.drafted).expect("a drafted count");
-            let mut all_rows = Vec::with_capacity(k + 1);
+            let rows_ns = elapsed_ns(started) - chain_ns;
+            portfolio.observe_mtp(&chance, drafts.len() + 1, stood, rows_ns, chain_ns);
+            let mut all_rows = Vec::with_capacity(drafts.len() + 1);
             all_rows.push(pending);
             all_rows.extend_from_slice(&drafts);
             let last_token = all_rows[stood];
@@ -484,12 +490,11 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
                 all_finite: verify.all_finite,
                 verify: Some(verify),
                 mtp: Some(round),
-                probe_ns: 0,
                 step_ns: 0,
                 diag,
             }
         }
-        Chosen::Plain => {
+        Plan::Plain => {
             let rows = device.verify_rows(pending, &[])?;
             assert_eq!(rows.rows.len(), 1, "a one-row verify answers one row");
             let p = sampler.distribution(&rows.rows[0])?;
@@ -509,6 +514,8 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
                 last_token: pending,
                 last_position: device.position() - 1,
             });
+            let rows_ns = elapsed_ns(started) - chain_ns;
+            portfolio.observe_plain(rows_ns);
             DraftedRound {
                 kind: DrafterKind::Plain,
                 emitted: verify.emitted.clone(),
@@ -517,7 +524,6 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
                 all_finite: verify.all_finite,
                 verify: None,
                 mtp: None,
-                probe_ns: 0,
                 step_ns: rows.verify_ns,
                 diag,
             }
@@ -532,6 +538,11 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
         "the portfolio's history tracks the sequence's rows plus the pending token"
     );
     Ok(draft)
+}
+
+/// Nanoseconds since `started`, saturating at `u64::MAX`.
+fn elapsed_ns(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Turns a sampled round's accept into the [`RoundOutcome`] the engine's
@@ -637,40 +648,6 @@ mod tests {
     }
 
     impl SampledDevice for FakeSampled {
-        fn mtp_drafts(
-            &mut self,
-            pending: u32,
-            seed: MtpSeed,
-            k: usize,
-        ) -> Result<MtpDrafts, RoundError> {
-            self.seed_draft(seed)?;
-            let mut draft_ns = Vec::with_capacity(k + 1);
-            let mut band_ns = Vec::with_capacity(k + 1);
-            let mut drafts = Vec::with_capacity(k);
-            let mut token = seed.last_token;
-            for index in 0..=k {
-                if index == 0 {
-                    let (draft, band) = self.draft_advance(token)?;
-                    draft_ns.push(draft);
-                    band_ns.push(band);
-                    token = pending;
-                } else {
-                    let step = self.draft_step_rows(token, false)?;
-                    draft_ns.push(step.draft_ns);
-                    band_ns.push(step.band_ns);
-                    drafts.push(step.greedy);
-                    token = step.greedy;
-                }
-            }
-            Ok(MtpDrafts {
-                drafts,
-                draft_ns,
-                band_ns,
-                last_row: seed.last_row,
-                last_token: seed.last_token,
-            })
-        }
-
         fn verify_rows(&mut self, pending: u32, drafts: &[u32]) -> Result<RoundRows, RoundError> {
             let mut rows_ids = vec![pending];
             rows_ids.extend_from_slice(drafts);
@@ -738,8 +715,12 @@ mod tests {
                     if v > best.1 { (at, v) } else { best }
                 })
                 .0;
+            // The stated chance: the argmax's own softmax mass over the row.
+            let top = row[argmax];
+            let mass: f32 = row.iter().map(|value| (value - top).exp()).sum();
             Ok(DraftStepRows {
                 greedy: u32::try_from(argmax).expect("an id"),
+                prob: 1.0 / mass,
                 logits: row,
                 draft_ns: 10,
                 band_ns: 5,
@@ -811,11 +792,11 @@ mod tests {
         }
     }
 
-    /// A repeated history must actually pass through the sampled corroboration
-    /// gate when the module is available; a plain or MTP-only round is not a
-    /// test of this path.
+    /// A repeated history takes the lookup window on the comparing path as a
+    /// whole window, with no module probe: the policy prices the match and the
+    /// module's chain runs only when the lookup loses.
     #[test]
-    fn a_compare_round_gates_a_suffix_proposal_on_the_module() {
+    fn a_compare_round_takes_a_suffix_window_without_probing_the_module() {
         let prompt = vec![100, 101, 102, 100, 101, 102];
         let mut portfolio = DrafterPortfolio::new(DrafterConfig {
             suffix_drafts: 2,
@@ -827,7 +808,8 @@ mod tests {
         let mut device = FakeSampled::new(&prompt);
         let mut sampler = Sampler::new(narrow_mode(), 0x5EED).expect("a valid mode");
         let mut seed = Some(MtpSeed::after_prefill(&prompt));
-        // `100` makes the trailing `101 102 100` occur at the earlier copy.
+        // `100` makes the trailing `101 102 100` occur at the earlier copy: a
+        // 3-token match, the first bucket, whose prior beats the prior MTP rate.
         let round = run_sampled_round(
             &mut device,
             &mut portfolio,
@@ -838,11 +820,9 @@ mod tests {
             MAX_DRAFTS,
         )
         .expect("the fake device runs the round");
-        assert_ne!(
-            round.diag.gate,
-            Corroboration::NotAttempted,
-            "the suffix proposal must be corroborated or refused"
-        );
+        assert_eq!(round.kind, DrafterKind::Suffix, "{round:?}");
+        assert!(round.mtp.is_none(), "the module's chain did not run");
+        assert!(round.matched >= 3, "the match was {}", round.matched);
         assert!(!round.diag.sampled.expect("a sampled round").drawn);
     }
 

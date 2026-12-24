@@ -111,6 +111,10 @@ pub const Buffer = enum(u8) {
     positions,
     argmax_index,
     argmax_value,
+    /// f32 `[1]`: the exponential mass of this rank's vocabulary band about the
+    /// band's own maximum (`ew_band_mass`), read back by a draft step that asks
+    /// for the drafter's per-position probability (`head_mass_request`).
+    head_mass,
     /// The staged argmax's `(value, index)` pairs: `argmax_staged_blocks` f32
     /// values then that many int32 indices, written by `ew_argmax_partials` and
     /// read by `ew_argmax_pairs` inside the head phase.
@@ -259,6 +263,7 @@ pub const claims: [buffer_count]Lifetime = .{
     .{ .first = .embed, .last = .head }, // positions
     .{ .first = .head, .last = .head }, // argmax_index
     .{ .first = .head, .last = .head }, // argmax_value
+    .{ .first = .head, .last = .head }, // head_mass
     .{ .first = .head, .last = .head }, // argmax_partials
     .{ .first = .qkv, .last = .out }, // violations
     .{ .first = .head, .last = .head }, // head_bf16
@@ -524,6 +529,7 @@ pub fn bytesOf(geo: Geometry, which: Buffer, tokens: u32, combine_rows: u32) u64
         .positions => t * f32_bytes,
         .argmax_index => f32_bytes,
         .argmax_value => f32_bytes,
+        .head_mass => f32_bytes,
         .argmax_partials => elementwise.argmaxPartialsBytes(),
         .violations => f32_bytes,
         .head_bf16 => geo.vocab * 2,

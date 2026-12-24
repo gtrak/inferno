@@ -18,6 +18,7 @@ pub mod probe;
 pub mod sampled;
 pub mod speculate;
 pub mod suffix;
+pub mod window;
 mod zig;
 
 pub use local::{LocalConfig, LocalEngine, Warmup};

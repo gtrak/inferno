@@ -2672,6 +2672,15 @@ var head_band_row_pairs: [placement.rank_count][mtp_k_max + 1]HeadBandPair =
         .{ .value = 0.0, .index = 0 },
     } ** (mtp_k_max + 1)} ** placement.rank_count;
 
+/// The bands' exponential masses for the row whose probability was asked for
+/// (`Model.head_mass_request`): each rank's `sum exp(x - max)` over its own
+/// band about that band's own maximum, published before the same head barrier
+/// `head_band_row_pairs` uses (the four rank threads live in one process), so
+/// the reduce that already has the four band maxima can normalise the whole
+/// row with no second sum of exponentials across ranks.
+var head_band_row_mass: [placement.rank_count]f32 =
+    [_]f32{0.0} ** placement.rank_count;
+
 /// The route-speculative step's per-rank miss flags, process-wide: each stage
 /// writes its own before the head's first barrier and every stage reads all
 /// four after it, so a miss on any stage reruns the token on all of them (the
@@ -3071,6 +3080,17 @@ pub const Model = struct {
     /// `loaded.zig`'s verify, the way `head_gather_request` is, and every stage
     /// sets it to the same value because the stages are called symmetrically.
     head_row_argmax: bool = false,
+    /// Whether this forward asks for the **probability of the argmax token**:
+    /// one `ew_band_mass` per band, the band masses combined across the four
+    /// bands into `head_mass`. Set per draft step by `loaded.draftStep` (the
+    /// drafter's per-position chance) and cleared after it; every other forward
+    /// leaves it false and pays nothing.
+    head_mass_request: bool = false,
+    /// The argmax token's probability under the head's own distribution, from
+    /// the last forward that asked for it (`head_mass_request`):
+    /// `1 / sum_b mass_b * exp(max_b - max)` over the bands. Zero when the
+    /// last forward did not ask.
+    head_mass: f32 = 0.0,
     /// The banded head's `head_row_count` reduced argmax pairs of the last
     /// forward, row 0 the window's first: a verify reads all of them, a
     /// generation forward reads the last through `head_pair`.
@@ -7248,6 +7268,12 @@ pub const Model = struct {
         const argmax_first: u32 = if (self.head_row_argmax) 0 else window - 1;
         const argmax_rows: u32 = if (self.head_row_argmax) window else 1;
         assert(argmax_rows >= 1 and argmax_rows <= mtp_k_max + 1);
+        // The drafter's probability readout is the generation row's alone
+        // (`loaded.draftStep` asks for its own one-row step); every other
+        // forward leaves the request false and pays neither the launch nor the
+        // readback, and the stale answer is cleared so no caller can read one.
+        self.head_mass = 0.0;
+        if (self.head_mass_request) assert(argmax_rows == 1);
         var row: u32 = 0;
         while (row < argmax_rows) : (row += 1) {
             const values = state_module.view(
@@ -7277,6 +7303,32 @@ pub const Model = struct {
                 std.mem.asBytes(&pair.value),
                 .argmax_value,
             );
+            if (self.head_mass_request) {
+                // This band's `sum exp(x - max)` about its own maximum, on the
+                // same stream after the argmax that answered it: the reduce
+                // below turns four band masses and the four band maxima into
+                // the whole row's normaliser. `argmax_partials` is the block
+                // reduction's scratch here - the staged argmax that owned it
+                // has finished on this stream and its answer is already on the
+                // host.
+                try elementwise.launchBandMass(
+                    &self.elementwise_kernels,
+                    self.ple.stream.handle,
+                    values.pointer,
+                    head.rows,
+                    pair.value,
+                    self.state.argmax_partials.pointer,
+                    self.state.head_mass.pointer,
+                );
+                var band_mass: f32 = 0.0;
+                try self.state.downloadRawAt(
+                    &self.state.head_mass,
+                    std.mem.asBytes(&band_mass),
+                    .head_mass,
+                );
+                assert(band_mass >= 1.0);
+                head_band_row_mass[stage.rank] = band_mass;
+            }
             assert(local < head.rows);
             pair.index = head.first + local;
             head_band_row_pairs[stage.rank][row] = pair;
@@ -7296,6 +7348,27 @@ pub const Model = struct {
             }
             self.head_rows[reduced] = reduceHeadBandPairs(column[0..]);
             assert(self.head_rows[reduced].index < vocab);
+        }
+        if (self.head_mass_request) {
+            // Every band's mass is on the host before this barrier, as its
+            // pair is; the four band maxima and the global one the reduce just
+            // found give the whole row's `sum exp(x - max)`, whose reciprocal
+            // is the argmax token's probability.
+            assert(argmax_rows == 1);
+            const top: f64 = @floatCast(self.head_rows[0].value);
+            var total: f64 = 0.0;
+            for (0..placement.rank_count) |rank| {
+                const band_mass: f64 = @floatCast(head_band_row_mass[rank]);
+                const offset: f64 = @as(f64, @floatCast(
+                    head_band_row_pairs[rank][0].value,
+                )) - top;
+                assert(band_mass >= 1.0 and offset <= 0.0);
+                total += band_mass * @exp(offset);
+            }
+            assert(total >= 1.0);
+            self.head_mass = @floatCast(1.0 / total);
+        } else {
+            assert(self.head_mass == 0.0);
         }
         // The generation case's own field, which `runForwardIds` reads: the
         // window's last row, whichever row count was asked for.

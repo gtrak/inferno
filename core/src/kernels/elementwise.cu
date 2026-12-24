@@ -6085,6 +6085,34 @@ ew_argmax_pairs(const float *__restrict__ values,
     }
 }
 
+// The exponential mass of one vocabulary band about its own maximum:
+// `sum_i exp(values[i] - maximum)`, written to `out_mass[0]`.
+//
+// **Why a band and not the whole row.** The banded head (`forwardHeadBandSplit`)
+// holds one quarter of the vocabulary per rank, and each rank's argmax already
+// gives that band's maximum. Four band masses combined as
+// `sum_b mass_b * exp(max_b - max)` are the whole row's `sum exp(x - max)`, so
+// the argmax token's probability is its reciprocal - exact across the bands with
+// no cross-rank sum of exponentials. It is the drafter's per-position chance
+// (`SequenceDraftReport.next_prob`) and feeds no id, no logit and no state.
+extern "C" __global__ void __launch_bounds__(ew_threads)
+ew_band_mass(const float *__restrict__ values, int count, float maximum,
+             float *__restrict__ scratch, float *__restrict__ out_mass) {
+    assert(count > 0);
+    assert(maximum > -INFINITY);
+
+    float total = 0.0f;
+    for (int index = static_cast<int>(threadIdx.x); index < count;
+         index += ew_threads) {
+        total += expf(values[index] - maximum);
+    }
+    const float mass = ew_block_sum(total, scratch);
+    if (threadIdx.x == 0) {
+        assert(mass >= 1.0f);
+        out_mass[0] = mass;
+    }
+}
+
 // Ordered f32 code: monotone in the value, which is what lets a bisection over
 // integers stand in for a bisection over floats.
 __device__ __forceinline__ unsigned int ew_ordered(float value) {

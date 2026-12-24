@@ -233,6 +233,10 @@ pub struct DraftReport {
     pub position: u32,
     /// `position + 1`: the next draft step's row.
     pub next_position: u32,
+    /// The probability of `next_token` under the draft head's own distribution:
+    /// the drafter's stated chance for this draft position, the signal the
+    /// window policy prices a draft by. Zero on a module-only advance step.
+    pub next_prob: f32,
 }
 
 unsafe extern "C" {

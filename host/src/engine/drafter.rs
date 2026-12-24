@@ -2,10 +2,9 @@
 //! the verify path (`super::mtp::run_round` over
 //! `[pending, drafts..]` + `super::speculate::Round::accept`) to verify.
 //!
-//! **The selection rule.** Three drafters, resolved from the token history,
-//! the configuration and (for one gate) the module's own first draft — the
-//! engine thread makes the choice and broadcasts the round, so every rank of a
-//! layer split verifies the same ids without a message between them:
+//! **The decision layer is [`super::window::WindowPolicy`].** This module is the
+//! plumbing around it: the token history, the two drafters' proposal sources,
+//! the round's bookkeeping, and the observation each round feeds back.
 //!
 //! 1. **Suffix** (`INFERNO_SUFFIX_DRAFT`, default `0`): when the trailing
 //!    history has an earlier occurrence of at least `suffix_min_match` tokens
@@ -16,20 +15,15 @@
 //!    ([`super::suffix::SuffixDrafter`]'s agreement bound: a gram the history
 //!    shows more than one continuation for is a gram the history says is
 //!    variable). No model pass: the drafter is a pure function of the stream.
-//!    Structured output (JSON, tool calls, code) is where it pays, and the
-//!    agreement bound is what keeps a round from spending `suffix_depth` verify
-//!    rows on the continuation of a *differing* field. A gram that more than
-//!    one occurrence agrees on is drafted to the agreed prefix (up to
-//!    `suffix_depth`); a single-occurrence match is first **corroborated by
-//!    the module's own first draft** (basalt's `sbuf[0] == drafts[0]` check in
-//!    `src/models/qwen4exp/serve/qfn_decode.cpp`): when the module's first
-//!    draft differs, the proposal is a new value that merely shares its prefix,
-//!    and the module's drafts are the round. A corroborated single-occurrence
-//!    match drafts the window its class's measured acceptance earns
-//!    ([`SuffixAcceptance`]).
+//!    It competes as a **whole window**: the policy prices its continuation by
+//!    the match length ([`super::window::WindowPolicy::choose_lookup`]) and
+//!    takes it only when its expected tokens per millisecond beat the MTP
+//!    window's by a margin.
 //! 2. **MTP** (`INFERNO_MTP_K`, default `0`, proposed at `INFERNO_MTP_DRAFT`,
-//!    default `INFERNO_MTP_K`): the draft module's `k` chained passes
-//!    ([`super::mtp::run_mtp_drafts`]).
+//!    default `INFERNO_MTP_K`): the draft module's chained passes, one at a time
+//!    so the chain stops where the calibrated cumulative chance drops and the
+//!    window is `argmax_t E(t)/cost(t)` over the drafts' stated chances
+//!    ([`super::window::WindowPolicy::window`]).
 //! 3. **Plain**: one single-token forward, no drafts (also what a round with a
 //!    single id of remaining token budget runs).
 //!
@@ -50,14 +44,10 @@
 //! drafting); that is a measurement-only cost, noted in
 //! `.agents/tasks/w9-suffix-drafter-2026-12-17.md`.
 //!
-//! **`INFERNO_MTP_DRAFT` is the portfolio's MTP depth, not the bound.** With
-//! `INFERNO_MTP_K = 8` the core admits nine rows, but the MTP chain's served
-//! optimum on prose was measured at k = 2 (MTP-3), which is what the chain
-//! product's base rule asks for; deeper windows are only tried when the
-//! realized-ids ladder has the shallower rounds coming up full
-//! ([`AdaptiveDepth::planned_depth`]). The suffix depth is
-//! `INFERNO_SUFFIX_DRAFT`; the MTP arm's cap is `INFERNO_MTP_DRAFT`, defaulting
-//! to `INFERNO_MTP_K` and refused above it.
+//! **`INFERNO_MTP_DRAFT` is the portfolio's MTP cap, not the bound.** With
+//! `INFERNO_MTP_K = 8` the core admits nine rows; the chain the policy runs is
+//! bounded by this cap (the deepest depth the deployment will draft), the
+//! suffix depth by `INFERNO_SUFFIX_DRAFT`.
 //!
 //! **The device half is a trait.** [`run_drafted_round`] owns the policy (which
 //! drafter, what depth, the history and the seed); the rows go through a
@@ -66,16 +56,14 @@
 //! loop runs the same bookkeeping as the measurement drivers and the device-free
 //! property test.
 //!
-//! **The depth is adaptive when the deployment asks for it.** [`DrafterPortfolio`]
-//! holds the request's own rolling acceptance ([`AdaptiveDepth`]) and
-//! `choose()` asks it for the MTP arm's depth, capped at `mtp_draft_k`; a fixed
-//! portfolio chains `mtp_draft_k` on every round. `observe` records only MTP
-//! rounds — a suffix round is no evidence about the module's head except in
-//! [`SuffixAcceptance`], its own class's table. Above the two drafts the served
-//! rule was calibrated on, the adaptive depth climbs a ladder of **measured**
-//! windows ([`AdaptiveDepth::planned_depth`]): one probe at a time, kept only
-//! when its own rounds emitted more per millisecond than the shallower window's
-//! best possible round.
+//! **What the decision layer replaced.** The rolling per-index acceptance
+//! ladder with its realized-ids table (`speculate::AdaptiveDepth`), the single
+//! decayed suffix acceptance scalar, the prompt-scoped `LadderMemory` and the
+//! corroboration gate that probed the module before taking a single-occurrence
+//! suffix match. Each was a heuristic substitute for the one quantity the round
+//! turns on — a draft's chance of standing against the measured cost of the
+//! window that carries it — and each is part of `WindowPolicy` now
+//! (`.agents/tasks/MTP-DESIGN-research-2026-12-24.md`).
 //!
 //! **Bookkeeping.** The portfolio's history is the ids the sequence holds plus
 //! the `pending` token a round is about to append: [`run_drafted_round`] pushes
@@ -85,16 +73,14 @@
 //! the round returns. A plain step appends only `pending`, so it pushes nothing
 //! back.
 
-use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 use crate::engine::loaded::Sequence;
-use crate::engine::mtp::{
-    MTP_K_MAX, MtpDrafts, MtpRound, RoundError, RoundOutcome, run_mtp_drafts, run_round,
-};
-use crate::engine::speculate::{AdaptiveDepth, LadderSeed, RoundCost};
+use crate::engine::mtp::{DraftStep, MTP_K_MAX, MtpRound, RoundError, RoundOutcome, run_round};
 use crate::engine::suffix::{SuffixConfig, SuffixDrafter, SuffixLookup, SuffixMatch};
+use crate::engine::window::WindowPolicy;
 
 /// The most drafts one round may verify: the decode form's rows
 /// (`mtp_k_max + 1` = 9 since W9-ROWBOUND, `core/src/model/exec.zig`), one
@@ -126,12 +112,14 @@ pub enum DrafterChoice {
 pub struct SpeculationConfig {
     /// Run drafted rounds in a greedy request's decode loop.
     pub enabled: bool,
-    /// The deepest MTP round: the drafts the module's chain proposes
-    /// (`1..=`[`MAX_DRAFTS`] when the module is a drafter) and, with `adaptive`,
-    /// the cap the depth rule picks from.
+    /// The deepest MTP round: the drafts the module's chain may propose
+    /// (`1..=`[`MAX_DRAFTS`] when the module is a drafter). The chain the policy
+    /// runs is capped here; the window it verifies is
+    /// [`super::window::WindowPolicy::window`]'s pick, at most this deep.
     pub k: u32,
-    /// Pick each round's depth from the request's rolling acceptance
-    /// ([`AdaptiveDepth`]) instead of holding `k`.
+    /// Reserved for the depth policy: the window is always the policy's argmax
+    /// of expected tokens per measured millisecond now, so this is accepted
+    /// (a stored `[speculation]` section still parses) and has no effect.
     pub adaptive: bool,
     /// Which drafter proposes the round's ids.
     pub drafter: DrafterChoice,
@@ -483,82 +471,21 @@ impl MtpSeed {
 }
 
 /// The drafter portfolio of one sequence: the suffix drafter over its history,
-/// the depths the configuration asked for, and — when the deployment asked for
-/// an adaptive depth — the request's own rolling acceptance.
+/// the depths the configuration asked for, and the request's own
+/// [`WindowPolicy`] — the stated-chance bins, the measured per-window cost and
+/// the lookup buckets every round's choice is made from.
 pub struct DrafterPortfolio {
     config: DrafterConfig,
     suffix: SuffixDrafter,
-    /// The single-occurrence suffix class's measured acceptance and window.
-    suffix_acceptance: SuffixAcceptance,
-    /// The rolling acceptance the MTP arm's depth is picked from
-    /// ([`AdaptiveDepth`]); `None` holds `config.mtp_draft_k` on every round.
-    adaptive: Option<AdaptiveDepth>,
-    /// The engine's prompt-scoped ladder memory and the prompt hash this
-    /// portfolio was built for: what the windows emitted on this prompt carries
-    /// over to its next request; a different prompt starts afresh.
-    ladder: Option<(Arc<LadderMemory>, u64)>,
-}
-
-/// The engine's prompt-scoped ladder memory: the token hash of the prompt last
-/// served and the realized-ids table its requests measured.
-///
-/// The rolling per-index acceptance stays per request (a fresh request starts
-/// from the served prior, which is what keeps a cold start at k=1); what
-/// carries over is only what windows at depth 3+ **actually emitted** on the
-/// same prompt: a probe that failed on this text is not paid again by the next
-/// request of the same prompt, and a depth that worked is not re-probed. A
-/// different prompt resets the table, because a window's acceptance is a
-/// property of the text ("probe, measure, remember for this prompt").
-pub struct LadderMemory {
-    state: Mutex<Option<(u64, LadderSeed)>>,
-}
-
-impl LadderMemory {
-    /// An empty memory: no prompt measured yet.
-    pub fn new() -> Self {
-        Self {
-            state: Mutex::new(None),
-        }
-    }
-
-    /// The realized table for `prompt_hash`: the stored one when the last
-    /// prompt hashes the same, an empty one otherwise (the memory is reset to
-    /// this prompt).
-    pub fn seed_for(&self, prompt_hash: u64) -> LadderSeed {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match *state {
-            Some((hash, seed)) if hash == prompt_hash => seed,
-            _ => {
-                *state = Some((prompt_hash, LadderSeed::default()));
-                LadderSeed::default()
-            }
-        }
-    }
-
-    /// Records `seed` for `prompt_hash` when the memory still names that
-    /// prompt.
-    fn store(&self, prompt_hash: u64, seed: LadderSeed) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if matches!(*state, Some((hash, _)) if hash == prompt_hash) {
-            *state = Some((prompt_hash, seed));
-        }
-    }
-}
-
-impl Default for LadderMemory {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// The decision layer: what a window of `t` rows has cost this request, what
+    /// a draft stated at `p` has stood, and what a match of `m` tokens has
+    /// earned ([`super::window`]).
+    policy: WindowPolicy,
 }
 
 impl DrafterPortfolio {
-    /// A portfolio over an empty history.
+    /// A portfolio over an empty history, with nothing measured yet: every rate
+    /// from its prior and every cost from the prior shape.
     pub fn new(config: DrafterConfig) -> Self {
         assert!(
             config.suffix_drafts <= MAX_DRAFTS,
@@ -579,76 +506,13 @@ impl DrafterPortfolio {
         Self {
             config,
             suffix: SuffixDrafter::new(config.suffix_config()),
-            suffix_acceptance: SuffixAcceptance::new(),
-            adaptive: None,
-            ladder: None,
+            policy: WindowPolicy::new(),
         }
     }
 
-    /// The same portfolio with an adaptive depth: `config.mtp_draft_k` is the
-    /// deepest round and each MTP round's `k` is picked from the request's own
-    /// rolling acceptance ([`AdaptiveDepth`], starting from the prior). The
-    /// portfolio is otherwise the one [`Self::new`] built.
-    pub fn with_adaptive(config: DrafterConfig) -> Self {
-        let mut portfolio = Self::new(config);
-        if config.mtp_draft_k > 0 {
-            portfolio.adaptive = Some(AdaptiveDepth::new(
-                u32::try_from(config.mtp_draft_k).expect("a draft depth"),
-            ));
-        }
-        portfolio
-    }
-
-    /// [`Self::with_adaptive`] with the engine's prompt-scoped ladder memory:
-    /// the realized-ids table of the last request for the same prompt seeds
-    /// this request's ladder, and every MTP round records its outcome back.
-    pub fn with_adaptive_memory(
-        config: DrafterConfig,
-        memory: Arc<LadderMemory>,
-        prompt_hash: u64,
-    ) -> Self {
-        let mut portfolio = Self::new(config);
-        if config.mtp_draft_k > 0 {
-            let seed = memory.seed_for(prompt_hash);
-            portfolio.adaptive = Some(
-                AdaptiveDepth::new(u32::try_from(config.mtp_draft_k).expect("a draft depth"))
-                    .with_ladder_seed(seed),
-            );
-            portfolio.ladder = Some((memory, prompt_hash));
-        }
-        portfolio
-    }
-
-    /// Records one MTP round's outcome into the rolling acceptance: `drafts`
-    /// were proposed and `drafted` of them stood. A suffix round says nothing
-    /// about the module's head and is not recorded.
-    pub fn observe(&mut self, drafts: usize, drafted: u32) {
-        if drafts == 0 {
-            return;
-        }
-        if let Some(adaptive) = self.adaptive.as_mut() {
-            let proposed = drafts.min(MAX_DRAFTS);
-            let stood = drafted.min(u32::try_from(proposed).expect("a drafted count"));
-            adaptive.observe(proposed, stood);
-            if let Some((memory, prompt_hash)) = &self.ladder {
-                memory.store(*prompt_hash, adaptive.ladder_seed());
-            }
-        }
-    }
-
-    /// The depth this round's MTP chain runs at: `mtp_draft_k`, or the policy's
-    /// pick capped at it when the deployment asked for an adaptive one.
-    pub fn mtp_depth(&self) -> usize {
-        match self.adaptive.as_ref() {
-            Some(adaptive) => (adaptive.planned_depth(
-                &RoundCost::SERVED,
-                &RoundCost::CURRENT,
-                u32::try_from(self.config.mtp_draft_k).expect("a draft depth"),
-            ) as usize)
-                .min(self.config.mtp_draft_k)
-                .max(1),
-            None => self.config.mtp_draft_k,
-        }
+    /// The policy this portfolio decides with.
+    pub fn policy(&self) -> &WindowPolicy {
+        &self.policy
     }
 
     /// Whether a draft module is available for the MTP arm.
@@ -656,35 +520,10 @@ impl DrafterPortfolio {
         self.config.mtp_draft_k > 0
     }
 
-    /// The suffix drafter's proposal and lookup class, before the portfolio's
-    /// window policy and the module's corroboration gate.
+    /// The suffix drafter's proposal and lookup class, before the policy's
+    /// window competition.
     pub fn suffix_proposal_detailed(&self) -> (Option<SuffixMatch>, SuffixLookup) {
         self.suffix.propose_detailed()
-    }
-
-    /// How many of `found`'s drafted ids this round should carry.
-    ///
-    /// A gram that more than one occurrence agrees on (`agreeing >= 2`) is
-    /// drafted to the agreed prefix — the pass already bounded it by
-    /// `suffix_drafts`. A single-occurrence match is drafted to the window its
-    /// class's measured acceptance earns ([`SuffixAcceptance::window`]): a
-    /// quoted stretch grows toward the full depth, a match whose continuations
-    /// have not stood stays short.
-    pub fn suffix_window(&self, found: &SuffixMatch) -> usize {
-        if found.agreeing >= 2 {
-            found.drafts.len()
-        } else {
-            self.suffix_acceptance
-                .window(found.drafts.len())
-                .min(found.drafts.len())
-        }
-    }
-
-    /// Records one suffix round's outcome for the single-occurrence window:
-    /// `proposed` drafts verified, `stood` of them accepted. Corroborated
-    /// rounds do not move it.
-    pub fn observe_suffix(&mut self, proposed: usize, stood: usize) {
-        self.suffix_acceptance.observe(proposed, stood);
     }
 
     /// The configuration this portfolio runs.
@@ -708,126 +547,91 @@ impl DrafterPortfolio {
         self.suffix.push_all(ids);
     }
 
-    /// Chooses this round's drafter and the suffix lookup class behind it.
-    pub fn choose_detailed(&self) -> (Chosen, SuffixLookup) {
-        let (found, lookup) = self.suffix.propose_detailed();
-        if let Some(mut found) = found {
-            let window = self.suffix_window(&found);
-            found.drafts.truncate(window);
-            if !found.drafts.is_empty() {
-                return (Chosen::Suffix(found), lookup);
-            }
+    /// The lookup window the policy takes for a `drafts`-draft proposal behind a
+    /// `matched`-token match: `Some(drafts to carry)` when the lookup outbids the
+    /// MTP window the policy would otherwise run (`mtp_available` says whether
+    /// the module can run this round at all), `None` when the module's window is
+    /// the round's.
+    pub fn lookup_window(
+        &self,
+        drafts: usize,
+        matched: usize,
+        mtp_available: bool,
+    ) -> Option<usize> {
+        assert!(drafts >= 1, "a lookup proposal carries a draft");
+        let baseline = if mtp_available {
+            self.policy.mtp_baseline()
+        } else {
+            (1, 1.0 / self.policy.mtp_cost_ms(0))
+        };
+        let pick = self.policy.choose_lookup(baseline, drafts, matched);
+        let take = pick.t.saturating_sub(1).min(drafts);
+        if pick.lookup && take > 0 {
+            Some(take)
+        } else {
+            None
         }
-        if self.config.mtp_draft_k > 0 {
-            return (
-                Chosen::Mtp {
-                    k: self.mtp_depth(),
-                },
-                lookup,
-            );
-        }
-        (Chosen::Plain, lookup)
     }
 
-    /// Chooses this round's drafter: suffix when a match exists, else MTP when
-    /// a depth was configured, else a plain step. A pure function of the
-    /// history and the configuration. (The round runner additionally gates a
-    /// single-occurrence suffix match on the module's first draft; this is the
-    /// ungated choice.)
+    /// Records one MTP round: the stated chances of the drafts its chain made,
+    /// the window it verified, the drafts the target accepted, and the two walls
+    /// (`rows_ns` the round without its chain, `chain_ns` the chain's own).
+    pub fn observe_mtp(
+        &mut self,
+        chance: &[f32],
+        t: usize,
+        accepted: usize,
+        rows_ns: u64,
+        chain_ns: u64,
+    ) {
+        self.policy.observe_window(
+            chance,
+            t,
+            accepted,
+            rows_ns as f64 / 1_000_000.0,
+            chain_ns as f64 / 1_000_000.0,
+        );
+    }
+
+    /// Records one lookup (suffix) round: its window, the drafts the target
+    /// accepted, the match it came from, and the round's wall.
+    pub fn observe_lookup(&mut self, t: usize, accepted: usize, matched: usize, rows_ns: u64) {
+        self.policy
+            .observe_lookup(t, accepted, matched, rows_ns as f64 / 1_000_000.0);
+    }
+
+    /// Records one plain round (one verified row, no drafts): the anchor of the
+    /// cost model's smallest size.
+    pub fn observe_plain(&mut self, rows_ns: u64) {
+        self.policy.observe_plain(rows_ns as f64 / 1_000_000.0);
+    }
+
+    /// The drafter this round runs when no stated chance is known yet: the
+    /// suffix window when it outbids the MTP window the policy would otherwise
+    /// run, else the module at that window's depth, else a plain step. A pure
+    /// function of the history, the configuration and what the policy has
+    /// measured; the round runner drives the chain itself and picks the window
+    /// from the chances it states.
     pub fn choose(&self) -> Chosen {
-        self.choose_detailed().0
-    }
-}
-
-/// The single-occurrence suffix class's measured acceptance, and the window it
-/// earns.
-///
-/// A trailing gram that occurs once in the history can be a quoted stretch
-/// (whose whole continuation stands) or a new value that happens to share its
-/// first two tokens (whose continuation is wrong from the first token on); the
-/// module's first draft is what tells those apart, and the drafts that follow
-/// it are what this table measures. It mirrors basalt's `DraftPolicy` lookup
-/// buckets (`draft_policy.cpp`): an exponentially decayed count of accepted
-/// drafts and of windows cut short, with a stated prior (`q = 0.75`, weight 4
-/// — the prior's pick is a 3-draft window on today's costs), and a window that
-/// maximises expected ids per millisecond,
-///
-/// ```text
-/// E(k) = 1 + q + q^2 + ... + q^k      cost(k) = fixed + row * k
-/// ```
-///
-/// over the suffix round's own cost shape (a verify of `k + 1` rows, no draft
-/// step).
-struct SuffixAcceptance {
-    /// Decayed accepted drafts.
-    ok: f64,
-    /// Decayed rounds whose window was cut short (a draft did not stand).
-    bad: f64,
-}
-
-impl SuffixAcceptance {
-    /// Basalt's decay for its lookup counts and the stated prior.
-    const DECAY: f64 = 0.97;
-    const PRIOR_Q: f64 = 0.75;
-    const PRIOR_N: f64 = 4.0;
-
-    fn new() -> Self {
-        Self {
-            ok: Self::PRIOR_Q * Self::PRIOR_N,
-            bad: (1.0 - Self::PRIOR_Q) * Self::PRIOR_N,
-        }
-    }
-
-    /// The acceptance rate the window is priced at.
-    fn q(&self) -> f64 {
-        let total = self.ok + self.bad;
-        assert!(total > 0.0, "a prior is positive");
-        (self.ok / total).clamp(0.0, 1.0)
-    }
-
-    fn observe(&mut self, proposed: usize, stood: usize) {
-        if proposed == 0 {
-            return;
-        }
-        self.ok = Self::DECAY * self.ok + stood as f64;
-        self.bad = Self::DECAY * self.bad + f64::from(u8::from(stood < proposed));
-    }
-
-    /// The draft count `1..=max` with the least expected wall per token.
-    fn window(&self, max: usize) -> usize {
-        assert!(max >= 1, "a suffix proposal carries a draft");
-        let q = self.q();
-        let cost = RoundCost::CURRENT;
-        let mut best = 1usize;
-        let mut best_ns = f64::INFINITY;
-        let mut expected = 1.0f64;
-        let mut power = 1.0f64;
-        for drafts in 1..=max {
-            power *= q;
-            expected += power;
-            // A suffix round verifies `drafts + 1` rows and runs no draft
-            // step: the round's fixed cost plus the added row cost.
-            let round_ns = cost.fixed_ns + cost.added_rows_ns(drafts as u32 + 1);
-            let per_token = round_ns / expected;
-            if per_token < best_ns {
-                best = drafts;
-                best_ns = per_token;
+        let (found, _) = self.suffix.propose_detailed();
+        let mtp_available = self.has_mtp();
+        if let Some(mut found) = found {
+            let drafts = found.drafts.len().min(self.config.suffix_drafts);
+            if drafts >= 1
+                && let Some(take) = self.lookup_window(drafts, found.matched, mtp_available)
+            {
+                found.drafts.truncate(take);
+                return Chosen::Suffix(found);
             }
         }
-        best
+        if mtp_available {
+            let (t, _) = self.policy.mtp_baseline();
+            return Chosen::Mtp {
+                k: t.saturating_sub(1).clamp(1, self.config.mtp_draft_k),
+            };
+        }
+        Chosen::Plain
     }
-}
-
-/// The greedy corroboration gate's outcome for one suffix lookup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Corroboration {
-    /// No single-occurrence greedy gate was attempted.
-    #[default]
-    NotAttempted,
-    /// The module's first draft agreed with the suffix proposal.
-    Passed,
-    /// The module's first draft disagreed and its chain became the round.
-    Refused,
 }
 
 /// The sampled proposal rule used by one round. `residual` marks that the
@@ -842,8 +646,9 @@ pub struct SampledDiag {
 /// counters. They do not participate in draft selection or acceptance.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DraftDiag {
+    /// Why the suffix lookup proposed nothing, or what it matched.
     pub suffix: SuffixLookup,
-    pub gate: Corroboration,
+    /// The sampled proposal rule the round ran, when it sampled.
     pub sampled: Option<SampledDiag>,
 }
 
@@ -864,9 +669,6 @@ pub struct DraftedRound {
     pub verify: Option<RoundOutcome>,
     /// The draft module's record, when the MTP drafter proposed.
     pub mtp: Option<MtpRound>,
-    /// Wall of a draft chain that ran only to corroborate a suffix proposal
-    /// and was then discarded, in nanoseconds (`0` otherwise).
-    pub probe_ns: u64,
     /// Wall of the single-token forward, when the round was plain.
     pub step_ns: u64,
     /// True when every layer stayed finite through the round's forward(s).
@@ -883,23 +685,29 @@ pub struct DraftedRound {
 /// ([`impl RoundDevice for Sequence`]), and the engine thread's four-rank
 /// cluster is the remote one (`engine::local::ClusterRounds`), which broadcasts
 /// each call to all four ranks — a layer split's forwards are collectives.
+///
+/// **The chain is the driver's, one step at a time**, because the window policy
+/// decides after every step whether the chain goes on: a whole-chain call could
+/// only stop on a depth chosen before the head had stated a single chance.
 pub trait RoundDevice {
     /// One verify round: `[pending, drafts..]` through
     /// [`run_round`](super::mtp::run_round) — the accept rule and the reject-free
     /// rollback included. `drafts` may be empty (the plain arm: one row).
     fn verify_round(&mut self, pending: u32, drafts: &[u32]) -> Result<RoundOutcome, RoundError>;
 
-    /// The MTP module's `k` drafts from `seed`, without the verify
-    /// ([`run_mtp_drafts`](super::mtp::run_mtp_drafts)). The portfolio asks for
-    /// it before verifying: its first draft corroborates a single-occurrence
-    /// suffix proposal, and if the proposal is rejected the same drafts are
-    /// the round's window.
-    fn mtp_drafts(
-        &mut self,
-        pending: u32,
-        seed: MtpSeed,
-        k: usize,
-    ) -> Result<MtpDrafts, RoundError>;
+    /// Points the draft module at the round's seed position
+    /// ([`Sequence::seed_draft`]).
+    fn seed_draft(&mut self, seed: MtpSeed) -> Result<(), RoundError>;
+
+    /// The chain's first step: the module pass alone, which predicts the
+    /// `pending` the round already holds and writes no sample row. Answers the
+    /// module pass's wall and the skipped band's (`0`), in nanoseconds
+    /// ([`Sequence::draft_advance`]).
+    fn draft_advance(&mut self, token: u32) -> Result<(u64, u64), RoundError>;
+
+    /// One chained draft step: the id the head proposed, the probability the
+    /// head assigned it, and the step's two walls ([`Sequence::draft_step`]).
+    fn draft_step(&mut self, token: u32) -> Result<DraftStep, RoundError>;
 
     /// The sequence's position after the last round: the next free row, which
     /// is the row the round's last emitted id occupies.
@@ -911,20 +719,24 @@ impl RoundDevice for Sequence<'_> {
         run_round(self, pending, drafts)
     }
 
-    fn mtp_drafts(
-        &mut self,
-        pending: u32,
-        seed: MtpSeed,
-        k: usize,
-    ) -> Result<MtpDrafts, RoundError> {
-        run_mtp_drafts(
-            self,
-            pending,
-            seed.last_row,
-            seed.last_token,
-            seed.last_position,
-            k,
-        )
+    fn seed_draft(&mut self, seed: MtpSeed) -> Result<(), RoundError> {
+        Sequence::seed_draft(self, seed.last_row, seed.last_position)?;
+        Ok(())
+    }
+
+    fn draft_advance(&mut self, token: u32) -> Result<(u64, u64), RoundError> {
+        let report = Sequence::draft_advance(self, token)?;
+        Ok((report.draft_ns, report.band_ns))
+    }
+
+    fn draft_step(&mut self, token: u32) -> Result<DraftStep, RoundError> {
+        let (id, report) = Sequence::draft_step(self, token)?;
+        Ok(DraftStep {
+            id,
+            prob: report.next_prob,
+            draft_ns: report.draft_ns,
+            band_ns: report.band_ns,
+        })
     }
 
     fn position(&self) -> u32 {
@@ -955,7 +767,6 @@ fn plain_round<D: RoundDevice + ?Sized>(
         all_finite: outcome.all_finite,
         verify: None,
         mtp: None,
-        probe_ns: 0,
         step_ns: outcome.verify_ns,
         diag: DraftDiag::default(),
     })
@@ -998,6 +809,16 @@ pub fn run_drafted_round<D: RoundDevice + ?Sized>(
 /// [`run_drafted_round`] with the request's remaining token budget: the round's
 /// drafts are capped at `budget − 1`, so the round that crosses the end of the
 /// stream verifies only the ids it emits.
+///
+/// **The choice, in order.** A lookup proposal that outbids the MTP window the
+/// policy would otherwise run takes the round as a whole window
+/// ([`DrafterPortfolio::lookup_window`]); otherwise the module's chain runs one
+/// step at a time, stopping where the calibrated cumulative chance drops or a
+/// draft no window can afford (`WindowPolicy::cum_threshold`,
+/// `WindowPolicy::may_verify`), and the window is `argmax_t E(t)/cost(t)` over
+/// the stated chances it produced ([`WindowPolicy::window`]); a window of one
+/// row is a plain step. Every round tells the policy what it cost and what
+/// stood.
 pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
     device: &mut D,
     portfolio: &mut DrafterPortfolio,
@@ -1009,93 +830,87 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
     // The history must end at `pending`: the round drafts the token that
     // follows it, so the suffix match is against the history including it.
     portfolio.push(pending);
+    let started = Instant::now();
     let cap = max_drafts.min(budget.saturating_sub(1));
     /// What this round will verify.
     enum Plan {
-        Suffix {
-            matched: usize,
-            agreeing: usize,
-            drafts: Vec<u32>,
-        },
-        Mtp {
-            drafts: Vec<u32>,
-        },
+        Suffix { matched: usize, drafts: Vec<u32> },
+        Mtp { drafts: Vec<u32> },
         Plain,
     }
-    let mut probe_ns = 0u64;
     let mut diag = DraftDiag::default();
-    let mut chain: Option<MtpDrafts> = None;
-    let plan = if cap == 0 {
-        Plan::Plain
-    } else {
-        match portfolio.suffix_proposal_detailed() {
-            (Some(found), lookup) => {
-                diag.suffix = lookup;
-                // A gram that more than one occurrence agrees on needs no
-                // corroboration; a single occurrence is checked against the
-                // module's own first draft before its window is taken.
-                let gated = found.agreeing < 2 && portfolio.has_mtp();
-                let mut refused: Option<Vec<u32>> = None;
-                if gated && let Some(at) = *seed {
-                    let k = portfolio.mtp_depth().min(cap).max(1);
-                    let drafted = device.mtp_drafts(pending, at, k)?;
-                    if drafted.drafts.first() == found.drafts.first() {
-                        // The module's own first draft agrees: the single
-                        // occurrence is corroborated by the head.
-                        probe_ns = drafted.elapsed_ns();
-                        diag.gate = Corroboration::Passed;
-                    } else {
-                        refused = Some(drafted.drafts.clone());
-                        chain = Some(drafted);
-                        diag.gate = Corroboration::Refused;
-                    }
+    // The stated chances of every draft the chain made this round (the window
+    // may verify fewer) and the chain's own walls.
+    let mut chance: Vec<f32> = Vec::new();
+    let mut draft_ns: Vec<u64> = Vec::new();
+    let mut band_ns: Vec<u64> = Vec::new();
+    let mut plan = Plan::Plain;
+    if cap > 0 {
+        let (found, lookup) = portfolio.suffix_proposal_detailed();
+        diag.suffix = lookup;
+        let mtp_available = portfolio.has_mtp() && seed.is_some();
+        // 1. The lookup as a whole window: priced by its match length against
+        // the MTP window's own rate, and taken only when it beats it.
+        let suffix = found.and_then(|found| {
+            let drafts = found.drafts.len().min(cap);
+            portfolio
+                .lookup_window(drafts, found.matched, mtp_available)
+                .map(|take| (found, drafts.min(take)))
+        });
+        if let Some((found, take)) = suffix {
+            plan = Plan::Suffix {
+                matched: found.matched,
+                drafts: found.drafts[..take].to_vec(),
+            };
+        } else if portfolio.has_mtp() {
+            // 2. The module's chain, one step at a time: each step's stated
+            // chance either carries the chain on or ends it.
+            let Some(at) = *seed else {
+                return Err(RoundError::MtpSeedUnavailable);
+            };
+            device.seed_draft(at)?;
+            let most = cap + 1;
+            let steps = cap.min(portfolio.config().mtp_draft_k);
+            let (advance, advance_band) = device.draft_advance(at.last_token)?;
+            draft_ns.push(advance);
+            band_ns.push(advance_band);
+            let mut token = pending;
+            let mut drafts: Vec<u32> = Vec::with_capacity(steps);
+            while drafts.len() < steps {
+                let step = device.draft_step(token)?;
+                draft_ns.push(step.draft_ns);
+                band_ns.push(step.band_ns);
+                drafts.push(step.id);
+                chance.push(step.prob);
+                token = step.id;
+                let mut product = 1.0f64;
+                for prob in &chance {
+                    product *= portfolio.policy().chance_rate(*prob);
                 }
-                if let Some(drafts) = refused {
-                    // The gate refused the suffix proposal: the module's drafts
-                    // are the round's window (the probe was its draft chain).
-                    Plan::Mtp { drafts }
-                } else {
-                    let window = portfolio.suffix_window(&found).min(cap);
-                    let drafts = found.drafts[..window].to_vec();
-                    if drafts.is_empty() {
-                        Plan::Plain
-                    } else {
-                        Plan::Suffix {
-                            matched: found.matched,
-                            agreeing: found.agreeing,
-                            drafts,
-                        }
-                    }
+                if product < portfolio.policy().cum_threshold() {
+                    break;
+                }
+                if !portfolio.policy().may_verify(&chance, most) {
+                    break;
                 }
             }
-            (None, lookup) => {
-                diag.suffix = lookup;
-                if portfolio.has_mtp() {
-                    let Some(at) = *seed else {
-                        return Err(RoundError::MtpSeedUnavailable);
-                    };
-                    let k = portfolio.mtp_depth().min(cap).max(1);
-                    let drafted = device.mtp_drafts(pending, at, k)?;
-                    let drafts = drafted.drafts.clone();
-                    chain = Some(drafted);
-                    Plan::Mtp { drafts }
-                } else {
-                    Plan::Plain
-                }
+            let t = portfolio.policy().window(&chance);
+            drafts.truncate(t.saturating_sub(1));
+            if !drafts.is_empty() {
+                plan = Plan::Mtp { drafts };
             }
         }
-    };
+    }
+    let chain_ns = draft_ns
+        .iter()
+        .chain(band_ns.iter())
+        .fold(0u64, |sum, nanos| sum.saturating_add(*nanos));
     let mut draft = match plan {
-        Plan::Suffix {
-            matched,
-            agreeing,
-            drafts,
-        } => {
+        Plan::Suffix { matched, drafts } => {
             let verify = device.verify_round(pending, &drafts)?;
             let stood = usize::try_from(verify.drafted).expect("a drafted count");
-            if agreeing < 2 {
-                portfolio.observe_suffix(drafts.len(), stood);
-            }
+            let rows_ns = elapsed_ns(started) - chain_ns;
+            portfolio.observe_lookup(drafts.len() + 1, stood, matched, rows_ns);
             let mut rows = Vec::with_capacity(drafts.len() + 1);
             rows.push(pending);
             rows.extend_from_slice(&drafts);
@@ -1112,7 +927,6 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
                 all_finite: verify.all_finite,
                 verify: Some(verify),
                 mtp: None,
-                probe_ns,
                 step_ns: 0,
                 diag,
             }
@@ -1120,7 +934,8 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
         Plan::Mtp { drafts } => {
             let verify = device.verify_round(pending, &drafts)?;
             let stood = usize::try_from(verify.drafted).expect("a drafted count");
-            portfolio.observe(drafts.len(), verify.drafted);
+            let rows_ns = elapsed_ns(started) - chain_ns;
+            portfolio.observe_mtp(&chance, drafts.len() + 1, stood, rows_ns, chain_ns);
             let mut rows = Vec::with_capacity(drafts.len() + 1);
             rows.push(pending);
             rows.extend_from_slice(&drafts);
@@ -1129,13 +944,12 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
                 last_token: rows[stood],
                 last_position: device.position() - 1,
             });
-            let chain = chain.expect("the MTP plan carries its draft chain");
             let round = MtpRound {
                 emitted: verify.emitted.clone(),
                 drafts: drafts.clone(),
                 verify: verify.clone(),
-                draft_ns: chain.draft_ns,
-                band_ns: chain.band_ns,
+                draft_ns,
+                band_ns,
                 last_row: u32::try_from(stood).expect("a hidden row"),
                 last_token: rows[stood],
             };
@@ -1147,12 +961,16 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
                 all_finite: verify.all_finite,
                 verify: Some(verify),
                 mtp: Some(round),
-                probe_ns,
                 step_ns: 0,
                 diag,
             }
         }
-        Plan::Plain => plain_round(device, pending, seed)?,
+        Plan::Plain => {
+            let round = plain_round(device, pending, seed)?;
+            let rows_ns = elapsed_ns(started) - chain_ns;
+            portfolio.observe_plain(rows_ns);
+            round
+        }
     };
     if draft.kind == DrafterKind::Plain {
         draft.diag = diag;
@@ -1169,6 +987,11 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
         "the portfolio's history tracks the sequence's rows plus the pending token"
     );
     Ok(draft)
+}
+
+/// Nanoseconds since `started`, saturating at `u64::MAX`.
+fn elapsed_ns(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -1328,7 +1151,9 @@ mod tests {
         let mut portfolio = DrafterPortfolio::new(DrafterConfig::default());
         portfolio.push_all(&history);
         assert_eq!(portfolio.choose(), Chosen::Plain);
-        // Suffix on, MTP off: suffix when a match exists, plain when it does not.
+        // Suffix on, MTP off: the lookup takes the round as a whole window,
+        // which is a prefix of its proposal (the window is the policy's, not
+        // the agreement bound's), and a history without a repeat is plain.
         let mut suffix_only = DrafterPortfolio::new(DrafterConfig {
             suffix_drafts: 3,
             suffix_min_match: 3,
@@ -1340,11 +1165,17 @@ mod tests {
         let Chosen::Suffix(found) = chosen else {
             panic!("the repeated blocks must match: {chosen:?}");
         };
-        assert_eq!(found.drafts, vec![7, 8, 9]);
+        assert!(
+            !found.drafts.is_empty(),
+            "a window carries at least one draft"
+        );
+        assert_eq!(found.drafts, vec![7, 8, 9][..found.drafts.len()].to_vec());
+        assert_eq!(found.matched, 3);
         let mut unique = DrafterPortfolio::new(suffix_only.config());
         unique.push_all(&[1, 2, 3, 4, 5]);
         assert_eq!(unique.choose(), Chosen::Plain);
-        // Both on: suffix when a match exists, MTP when it does not.
+        // Both on: the suffix where it outbids the module, the module where the
+        // history does not repeat.
         let mut portfolio = DrafterPortfolio::new(DrafterConfig {
             suffix_drafts: 3,
             suffix_min_match: 3,
@@ -1355,7 +1186,13 @@ mod tests {
         assert!(matches!(portfolio.choose(), Chosen::Suffix(_)));
         let mut unique = DrafterPortfolio::new(portfolio.config());
         unique.push_all(&[1, 2, 3, 4, 5]);
-        assert_eq!(unique.choose(), Chosen::Mtp { k: 2 });
+        let Chosen::Mtp { k } = unique.choose() else {
+            panic!("no repeat: the module is the round's drafter");
+        };
+        assert!(
+            (1..=2).contains(&k),
+            "a depth inside the configured cap: {k}"
+        );
         // Two portfolios with the same history and config choose the same
         // drafter and the same drafts: nothing rank-local is read.
         let mut first = DrafterPortfolio::new(portfolio.config());
@@ -1442,6 +1279,9 @@ mod tests {
         /// The rows the last forward ran, so the seed's `last_row` can be
         /// checked against it.
         last_forward_rows: u32,
+        /// The prefix the chain's next step predicts from: `stream` plus the
+        /// drafts it has proposed so far (`draft_advance` starts it).
+        chain: Vec<u32>,
     }
 
     impl FakeTarget {
@@ -1452,6 +1292,7 @@ mod tests {
                 position: u32::try_from(prompt.len()).expect("a prompt length"),
                 guess,
                 last_forward_rows: u32::try_from(prompt.len()).expect("a prompt length"),
+                chain: prompt.to_vec(),
             }
         }
 
@@ -1503,15 +1344,9 @@ mod tests {
             })
         }
 
-        /// The chain: `k` guesses from the seed. The seed must name the last
-        /// accepted row of the sequence, which is the sequence's own position
-        /// minus one. The verify is the round runner's next call.
-        fn mtp_drafts(
-            &mut self,
-            pending: u32,
-            seed: MtpSeed,
-            k: usize,
-        ) -> Result<MtpDrafts, RoundError> {
+        /// The seed must name the last accepted row of the sequence, which is
+        /// the sequence's own position minus one.
+        fn seed_draft(&mut self, seed: MtpSeed) -> Result<(), RoundError> {
             assert_eq!(
                 seed.last_position,
                 self.position - 1,
@@ -1525,31 +1360,41 @@ mod tests {
                 seed.last_row < self.last_forward_rows,
                 "the seed's hidden row is one the last forward wrote"
             );
-            let mut drafts = Vec::with_capacity(k);
-            let mut prefix = self.stream.clone();
-            prefix.push(pending);
-            for index in 0..k {
-                let truth = self.next(&prefix);
-                let guess = match self.guess {
-                    Guess::Right => truth,
-                    Guess::Wrong => truth.wrapping_add(1),
-                    Guess::Alternating => {
-                        if index % 2 == 0 {
-                            truth
-                        } else {
-                            truth.wrapping_add(1)
-                        }
-                    }
-                };
-                drafts.push(guess);
-                prefix.push(guess);
+            Ok(())
+        }
+
+        /// The module pass alone: the chain's prefix restarts at the rows the
+        /// sequence holds.
+        fn draft_advance(&mut self, _token: u32) -> Result<(u64, u64), RoundError> {
+            self.chain = self.stream.clone();
+            Ok((100_000, 100_000))
+        }
+
+        /// One chained step: the head's guess at the truth after the prefix the
+        /// round's rows make, and the probability a head that knows would state.
+        fn draft_step(&mut self, token: u32) -> Result<DraftStep, RoundError> {
+            if self.chain.len() == self.stream.len() {
+                self.chain.push(token);
             }
-            Ok(MtpDrafts {
-                drafts,
-                draft_ns: vec![100_000; k + 1],
-                band_ns: vec![100_000; k + 1],
-                last_row: seed.last_row,
-                last_token: seed.last_token,
+            let index = self.chain.len() - self.stream.len() - 1;
+            let truth = self.next(&self.chain);
+            let (guess, prob) = match self.guess {
+                Guess::Right => (truth, 0.95f32),
+                Guess::Wrong => (truth.wrapping_add(1), 0.05f32),
+                Guess::Alternating => {
+                    if index.is_multiple_of(2) {
+                        (truth, 0.9)
+                    } else {
+                        (truth.wrapping_add(1), 0.1)
+                    }
+                }
+            };
+            self.chain.push(guess);
+            Ok(DraftStep {
+                id: guess,
+                prob,
+                draft_ns: 100_000,
+                band_ns: 100_000,
             })
         }
 
@@ -1565,15 +1410,10 @@ mod tests {
         prompt: &[u32],
         config: DrafterConfig,
         guess: Guess,
-        adaptive: bool,
         max_drafts: usize,
         wanted: usize,
     ) -> (Vec<u32>, Vec<DrafterKind>, Vec<usize>) {
-        let mut portfolio = if adaptive {
-            DrafterPortfolio::with_adaptive(config)
-        } else {
-            DrafterPortfolio::new(config)
-        };
+        let mut portfolio = DrafterPortfolio::new(config);
         portfolio.push_all(prompt);
         let mut device = FakeTarget::new(greedy, prompt, guess);
         let mut seed = MtpSeed::after_prefill_chunks(prompt, 1);
@@ -1624,7 +1464,7 @@ mod tests {
         for (name, greedy) in targets {
             let plain = unassisted(&prompt, WANTED + 1, greedy);
             assert_eq!(plain.len(), WANTED + 1);
-            let configs: [(&str, DrafterConfig, bool); 6] = [
+            let configs: [(&str, DrafterConfig); 6] = [
                 (
                     "suffix k=1",
                     DrafterConfig {
@@ -1633,7 +1473,6 @@ mod tests {
                         mtp_k: 0,
                         mtp_draft_k: 0,
                     },
-                    false,
                 ),
                 (
                     "suffix k=4",
@@ -1643,7 +1482,6 @@ mod tests {
                         mtp_k: 4,
                         mtp_draft_k: 0,
                     },
-                    false,
                 ),
                 (
                     "mtp k=2",
@@ -1653,7 +1491,6 @@ mod tests {
                         mtp_k: 2,
                         mtp_draft_k: 2,
                     },
-                    false,
                 ),
                 (
                     "mtp adaptive max 4",
@@ -1663,7 +1500,6 @@ mod tests {
                         mtp_k: 4,
                         mtp_draft_k: 4,
                     },
-                    true,
                 ),
                 (
                     "auto",
@@ -1673,7 +1509,6 @@ mod tests {
                         mtp_k: 4,
                         mtp_draft_k: 2,
                     },
-                    false,
                 ),
                 (
                     "auto adaptive max 3",
@@ -1683,13 +1518,12 @@ mod tests {
                         mtp_k: 3,
                         mtp_draft_k: 3,
                     },
-                    true,
                 ),
             ];
-            for (label, config, adaptive) in configs {
+            for (label, config) in configs {
                 for guess in [Guess::Right, Guess::Wrong, Guess::Alternating] {
                     let (emitted, kinds, _) =
-                        drafted_loop(greedy, &prompt, config, guess, adaptive, MAX_DRAFTS, WANTED);
+                        drafted_loop(greedy, &prompt, config, guess, MAX_DRAFTS, WANTED);
                     assert_eq!(
                         &emitted[..WANTED],
                         &plain[1..],
@@ -1709,7 +1543,6 @@ mod tests {
                     mtp_draft_k: 0,
                 },
                 Guess::Right,
-                false,
                 MAX_DRAFTS,
                 WANTED,
             );
@@ -1727,7 +1560,6 @@ mod tests {
                     mtp_draft_k: 2,
                 },
                 Guess::Right,
-                false,
                 MAX_DRAFTS,
                 WANTED,
             );
@@ -1749,7 +1581,6 @@ mod tests {
                         mtp_draft_k: 0,
                     },
                     Guess::Wrong,
-                    false,
                     MAX_DRAFTS,
                     WANTED,
                 );
@@ -1815,7 +1646,6 @@ mod tests {
                     mtp_draft_k: 4,
                 },
                 Guess::Right,
-                false,
                 max_drafts,
                 32,
             );
@@ -1881,81 +1711,6 @@ mod tests {
             pending = *round.emitted.last().expect("an id");
             emitted += round.emitted.len();
         }
-    }
-
-    /// **The adaptive depth is the portfolio's**: it asks the request's own
-    /// tracker ([`AdaptiveDepth`]) for each MTP round's depth, capped at
-    /// `mtp_draft_k`, and a fixed portfolio holds `mtp_draft_k` whatever it is
-    /// told. The rule itself is `speculate::AdaptiveDepth`'s tested code; this
-    /// pins the wiring.
-    #[test]
-    fn the_adaptive_depth_is_the_requests_tracker_and_a_fixed_one_holds_its_depth() {
-        let config = DrafterConfig {
-            suffix_drafts: 0,
-            suffix_min_match: 3,
-            mtp_k: 4,
-            mtp_draft_k: 4,
-        };
-        // A head that stands every draft reaches the ceiling: the ladder climbs
-        // through depths 3 and 4 as their own rounds stand.
-        let mut standing = DrafterPortfolio::with_adaptive(config);
-        standing.observe(3, 3);
-        for _ in 0..12 {
-            standing.observe(4, 4);
-        }
-        assert_eq!(standing.choose(), Chosen::Mtp { k: 4 });
-        // The portfolio asks the policy: the same observations give the rule's
-        // own pick, round by round.
-        let mut rule = AdaptiveDepth::new(4);
-        let mut portfolio = DrafterPortfolio::with_adaptive(config);
-        for (drafts, drafted) in [(4usize, 1u32), (3, 0), (2, 2), (4, 2), (4, 4), (2, 0)] {
-            rule.observe(drafts, drafted);
-            portfolio.observe(drafts, drafted);
-            assert_eq!(
-                portfolio.choose(),
-                Chosen::Mtp {
-                    k: rule.planned_depth(
-                        &RoundCost::SERVED,
-                        &RoundCost::CURRENT,
-                        config.mtp_draft_k as u32,
-                    ) as usize
-                }
-            );
-        }
-        // The configured depth is the ceiling, whatever the acceptance.
-        let mut capped = DrafterPortfolio::with_adaptive(DrafterConfig {
-            mtp_draft_k: 2,
-            ..config
-        });
-        for _ in 0..40 {
-            capped.observe(2, 2);
-        }
-        assert_eq!(capped.choose(), Chosen::Mtp { k: 2 });
-        // A fixed portfolio holds the configured depth whatever it is told.
-        let mut fixed = DrafterPortfolio::new(config);
-        for _ in 0..12 {
-            fixed.observe(4, 0);
-        }
-        assert_eq!(fixed.choose(), Chosen::Mtp { k: 4 });
-        // The prior is not a verdict: a fresh tracker still drafts, inside the
-        // bound.
-        let fresh = DrafterPortfolio::with_adaptive(config);
-        let Chosen::Mtp { k } = fresh.choose() else {
-            panic!("an MTP portfolio chooses the module");
-        };
-        assert!((1..=4).contains(&k));
-        // `mtp_draft_k` is the depth and `mtp_k` the row bound: a portfolio with
-        // a bound but no fallback depth never chooses the module.
-        let bounded_only = DrafterPortfolio::with_adaptive(DrafterConfig {
-            suffix_drafts: 4,
-            mtp_k: 4,
-            mtp_draft_k: 0,
-            ..config
-        });
-        assert!(matches!(
-            bounded_only.choose(),
-            Chosen::Plain | Chosen::Suffix(_)
-        ));
     }
 
     /// The `[speculation]` section maps to the portfolio's depths and to the
@@ -2082,106 +1837,6 @@ mod tests {
         }
     }
 
-    /// The single-occurrence window prices the stated prior at a three-draft
-    /// window, grows toward the configured depth as the class's rounds stand,
-    /// and shrinks when they come up short.
-    #[test]
-    fn the_unique_suffix_window_follows_the_class_acceptance() {
-        let test = |ok: f64, bad: f64| {
-            let mut acceptance = SuffixAcceptance::new();
-            acceptance.ok = ok;
-            acceptance.bad = bad;
-            acceptance.window(8)
-        };
-        assert_eq!(
-            test(3.0, 1.0),
-            3,
-            "the stated prior q=0.75 earns three drafts"
-        );
-        assert!(
-            test(12.0, 0.5) >= 6,
-            "a class that keeps standing earns a deeper window"
-        );
-        assert_eq!(
-            test(0.2, 4.0),
-            1,
-            "a class that keeps failing shrinks to one draft"
-        );
-        // The observation decays: accepted drafts add, a window cut short adds
-        // a miss, and a fully accepted round adds no miss.
-        let mut acceptance = SuffixAcceptance::new();
-        let before = acceptance.q();
-        acceptance.observe(3, 3);
-        assert!(acceptance.q() > before);
-        acceptance.observe(3, 1);
-        assert!(acceptance.bad > 1.0);
-    }
-
-    /// The corroboration gate: a suffix proposal from a **single** occurrence
-    /// is taken only when the module's own first draft agrees with it; when it
-    /// does not, the module's drafts are the round.
-    #[test]
-    fn a_unique_suffix_match_is_gated_on_the_modules_first_draft() {
-        // The history has one earlier occurrence of `10 11 12`, continued
-        // `40 41 42 10`, and the tail repeats it: a single-occurrence match.
-        let prompt: Vec<u32> = vec![10, 11, 12, 40, 41, 42, 10, 11];
-        let pending = 12u32;
-        let config = DrafterConfig {
-            suffix_drafts: 4,
-            suffix_min_match: 3,
-            mtp_k: 4,
-            mtp_draft_k: 4,
-        };
-        /// A greedy target that answers 40 everywhere: the suffix proposal's
-        /// first draft is 40, so `Guess::Right`'s module agrees and
-        /// `Guess::Wrong`'s differs.
-        fn greedy(_prefix: &[u32]) -> u32 {
-            40
-        }
-        for (guessing, expected) in [
-            (Guess::Right, DrafterKind::Suffix),
-            (Guess::Wrong, DrafterKind::Mtp),
-            (Guess::Alternating, DrafterKind::Suffix),
-        ] {
-            let mut portfolio = DrafterPortfolio::new(config);
-            portfolio.push_all(&prompt);
-            let mut device = FakeTarget::new(greedy, &prompt, guessing);
-            let mut seed = MtpSeed::after_prefill_chunks(&prompt, 1);
-            let mut probe = SuffixDrafter::new(config.suffix_config());
-            probe.push_all(&prompt);
-            probe.push(pending);
-            let proposal = probe.propose().expect("the trailing trigram repeats once");
-            assert_eq!(proposal.agreeing, 1, "a single earlier occurrence");
-            assert_eq!(proposal.drafts, vec![40, 41, 42, 10]);
-            let window = SuffixAcceptance::new().window(proposal.drafts.len());
-            assert_eq!(window, 3, "the stated prior's three-draft window");
-            let round =
-                run_drafted_round(&mut device, &mut portfolio, pending, &mut seed, MAX_DRAFTS)
-                    .expect("the round runs");
-            assert_eq!(round.kind, expected, "{guessing:?}");
-            match expected {
-                DrafterKind::Suffix => {
-                    assert_eq!(
-                        round.drafts,
-                        proposal.drafts[..window].to_vec(),
-                        "the policy window's drafts"
-                    );
-                    assert!(round.probe_ns > 0, "the module probe is counted");
-                    assert!(round.mtp.is_none(), "the module's chain is discarded");
-                }
-                DrafterKind::Mtp => {
-                    assert!(
-                        round.mtp.is_some(),
-                        "the module's probed drafts are the round's"
-                    );
-                    assert_eq!(round.drafts.len(), 4);
-                    assert_eq!(round.probe_ns, 0, "the chain is the round's draft cost");
-                }
-                DrafterKind::Plain => unreachable!(),
-            }
-        }
-    }
-
     /// The remaining token budget caps a round's drafts: a round with one id
     /// left is a plain step, and one with `b` ids left drafts at most `b - 1`.
     #[test]
@@ -2226,42 +1881,5 @@ mod tests {
             round.emitted.len()
         );
         assert!(round.drafts.len() <= 2);
-    }
-
-    /// The engine's prompt-scoped ladder memory: a second request of the same
-    /// prompt starts with the first request's realized table (its alphas stay
-    /// the fresh request's own), and a different prompt starts from nothing.
-    #[test]
-    fn the_ladder_memory_carries_measurements_for_one_prompt_only() {
-        let config = DrafterConfig {
-            suffix_drafts: 0,
-            suffix_min_match: 3,
-            mtp_k: 8,
-            mtp_draft_k: 8,
-        };
-        let memory = Arc::new(LadderMemory::new());
-        let mut first = DrafterPortfolio::with_adaptive_memory(config, Arc::clone(&memory), 42);
-        first.observe(3, 3);
-        let realized = |portfolio: &DrafterPortfolio, depth: u32| {
-            portfolio
-                .adaptive
-                .as_ref()
-                .expect("an adaptive portfolio")
-                .realized_ids(depth)
-        };
-        let second = DrafterPortfolio::with_adaptive_memory(config, Arc::clone(&memory), 42);
-        assert_eq!(realized(&second, 3), Some(4.0));
-        assert_eq!(realized(&second, 2), None);
-        assert_eq!(
-            second.adaptive.as_ref().expect("adaptive").alpha(0),
-            0.5,
-            "the next request's alphas still start from the prior"
-        );
-        let other = DrafterPortfolio::with_adaptive_memory(config, Arc::clone(&memory), 43);
-        assert_eq!(
-            realized(&other, 3),
-            None,
-            "a different prompt starts from no measurements"
-        );
     }
 }

@@ -491,6 +491,7 @@ abi_record!(crate::engine::loaded::DraftReport, 40, 8, {
     next_token: u32 = 24,
     position: u32 = 28,
     next_position: u32 = 32,
+    next_prob: f32 = 36,
 });
 
 // loaded.Sequence is not mirrored in Rust: the caller-visible handle; Rust holds it as an opaque pointer and never looks inside.

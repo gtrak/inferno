@@ -468,6 +468,7 @@ pub fn verify() void {
     assert(fieldAt(loaded.SequenceDraftReport, "next_token", 24, "u32"));
     assert(fieldAt(loaded.SequenceDraftReport, "position", 28, "u32"));
     assert(fieldAt(loaded.SequenceDraftReport, "next_position", 32, "u32"));
+    assert(fieldAt(loaded.SequenceDraftReport, "next_prob", 36, "f32"));
 
     // loaded.Sequence: 8 bytes, align 4.
     assert(@sizeOf(loaded.Sequence) == 8);

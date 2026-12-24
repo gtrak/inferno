@@ -91,11 +91,12 @@
 //! **The drafted decode loop (SRV-6).** Behind `[speculation]` (default off)
 //! a greedy request's decode runs speculative rounds: [`run_drafted_round`]
 //! over the four ranks as its device ([`ClusterRounds`]) — one `Round` command
-//! a suffix or plain round, one `MtpDrafts` command the module's draft chain and
-//! its verify — and the round's `1..=k + 1` accepted ids are streamed one
-//! [`EngineToken`] each, so the transport emits one SSE delta a token and never
-//! one a round. The portfolio (`DrafterPortfolio`) holds the history, the
-//! drafter choice and the request's rolling acceptance for an adaptive depth;
+//! a suffix or plain round, one `DraftRows` command a step of the module's draft
+//! chain and one `Round` its verify — and the round's `1..=k + 1` accepted ids
+//! are streamed one [`EngineToken`] each, so the transport emits one SSE delta a
+//! token and never one a round. The portfolio (`DrafterPortfolio`) holds the
+//! history and the request's `WindowPolicy` — the stated-chance bins, the
+//! measured per-window cost and the lookup buckets its rounds are chosen from;
 //! the seed is the prompt's last row.
 //!
 //! **Sampled requests** (W20-SAMP) run the same loop with the target's per-row
@@ -136,11 +137,11 @@ use crate::cache::{
     BlockPayload, CacheBudget, CacheConfig, CacheShape, HitPlan, PrefixCache, RowBytes,
 };
 use crate::engine::drafter::{
-    Corroboration, DraftedRound, DrafterKind, DrafterPortfolio, LadderMemory, MtpSeed, RoundDevice,
-    SpeculationConfig, run_drafted_round_budget,
+    DraftedRound, DrafterKind, DrafterPortfolio, MtpSeed, RoundDevice, SpeculationConfig,
+    run_drafted_round_budget,
 };
 use crate::engine::loaded::{BlockBytes, Checkpoint, OpenReport, Sequence, StepReport};
-use crate::engine::mtp::{MTP_K_MAX, MtpDrafts, RoundError, RoundOutcome};
+use crate::engine::mtp::{DraftStep, MTP_K_MAX, RoundError, RoundOutcome};
 use crate::engine::sampled::{DraftStepRows, RoundRows, SampledDevice, run_sampled_round};
 use crate::engine::suffix::SuffixLookup;
 use crate::engine::{
@@ -428,8 +429,6 @@ impl Engine for LocalEngine {
                     "lookup_agreement",
                     spec.lookup_agreement.load(Ordering::Relaxed),
                 ),
-                ("gate_passed", spec.gate_passed.load(Ordering::Relaxed)),
-                ("gate_refused", spec.gate_refused.load(Ordering::Relaxed)),
                 (
                     "sampled_compare_rounds",
                     spec.sampled_compare_rounds.load(Ordering::Relaxed),
@@ -488,10 +487,10 @@ impl Engine for LocalEngine {
                     );
                 }
             }
-            for index in 0..MTP_K_MAX {
+            for (index, residual) in spec.position_residual.iter().enumerate() {
                 fields.insert(
                     format!("inferno_gpu_local_spec_pos{}_residual", index + 1),
-                    serde_json::json!(spec.position_residual[index].load(Ordering::Relaxed)),
+                    serde_json::json!(residual.load(Ordering::Relaxed)),
                 );
             }
             for (depth, counter) in spec.rounds_at_depth.iter().enumerate() {
@@ -660,9 +659,6 @@ struct SpecCounters {
     lookup_short: AtomicU64,
     lookup_miss: AtomicU64,
     lookup_agreement: AtomicU64,
-    /// Greedy single-occurrence corroboration outcomes.
-    gate_passed: AtomicU64,
-    gate_refused: AtomicU64,
     /// Sampled rounds by proposal rule; residuals are first rejections in a
     /// drawn round, where the target residual supplied the emitted id.
     sampled_compare_rounds: AtomicU64,
@@ -690,16 +686,12 @@ impl SpecCounters {
             .as_ref()
             .map_or(round.step_ns, |verify| verify.verify_ns);
         let refill_ns = round.verify.as_ref().map_or(0, |verify| verify.refill_ns);
-        let draft_ns = round
-            .mtp
-            .as_ref()
-            .map_or(0, |mtp| {
-                mtp.draft_ns
-                    .iter()
-                    .chain(mtp.band_ns.iter())
-                    .fold(0u64, |sum, nanos| sum.saturating_add(*nanos))
-            })
-            .saturating_add(round.probe_ns);
+        let draft_ns = round.mtp.as_ref().map_or(0, |mtp| {
+            mtp.draft_ns
+                .iter()
+                .chain(mtp.band_ns.iter())
+                .fold(0u64, |sum, nanos| sum.saturating_add(*nanos))
+        });
         let depth = u64::try_from(round.drafts.len()).unwrap_or(0);
         let count = |value: usize| u64::try_from(value).unwrap_or(0);
         let stood = count(usize::try_from(drafted).unwrap_or(usize::MAX));
@@ -759,15 +751,6 @@ impl SpecCounters {
                 self.lookup_agreement.fetch_add(1, Ordering::Relaxed);
             }
             SuffixLookup::NotAttempted => {}
-        }
-        match round.diag.gate {
-            Corroboration::Passed => {
-                self.gate_passed.fetch_add(1, Ordering::Relaxed);
-            }
-            Corroboration::Refused => {
-                self.gate_refused.fetch_add(1, Ordering::Relaxed);
-            }
-            Corroboration::NotAttempted => {}
         }
         match round.diag.sampled {
             Some(sampled) if sampled.drawn => {
@@ -892,9 +875,6 @@ struct Inner {
     /// them: the transport asks [`Engine::admit_request`] before it takes a
     /// permit, and that question needs the core's block bytes.
     cache_budget: Mutex<Option<CacheBudget>>,
-    /// The prompt-scoped realized-ids table the depth ladder carries from one
-    /// request of a prompt to its next (`LadderMemory`).
-    ladder: Arc<LadderMemory>,
 }
 
 impl Inner {
@@ -912,7 +892,6 @@ impl Inner {
             stats: Stats::new(),
             thread: Mutex::new(None),
             cache_budget: Mutex::new(None),
-            ladder: Arc::new(LadderMemory::new()),
         }
     }
 
@@ -1518,16 +1497,6 @@ enum RankCommand {
         advance: bool,
         gather: bool,
     },
-    /// The MTP module's `k` drafts from a seed, without the verify
-    /// ([`crate::engine::mtp::run_mtp_drafts`]): the portfolio chooses between
-    /// these drafts and a suffix proposal before verifying.
-    MtpDrafts {
-        pending: u32,
-        last_row: u32,
-        last_token: u32,
-        last_position: u32,
-        k: u32,
-    },
     /// Fill the draft module's KV over the prompt, teacher-forced, one draft
     /// step a prompt row ([`crate::engine::mtp::draft_prefill`]).
     DraftPrefill { prompt: Arc<[u32]> },
@@ -1591,8 +1560,6 @@ enum RankReply {
         outcome: RoundOutcome,
         position: u32,
     },
-    /// The MTP module's draft chain alone: its `k` drafts from the seed.
-    MtpDrafted { rank: u32, drafts: MtpDrafts },
     /// A sampled round's verify: every verified row's greedy id, the target
     /// rows (the tail's alone), and the forward's wall.
     RoundedRows {
@@ -1612,11 +1579,13 @@ enum RankReply {
     },
     /// The draft module was seeded for a sampled chain.
     DraftSeeded { rank: u32 },
-    /// One sampled draft step: the reduced greedy id, the drafter's sample row
-    /// (the tail's alone) and the step's two walls.
+    /// One draft step: the reduced greedy id, the probability the head gave it
+    /// (the same on every rank: the band masses are a four-rank reduce), the
+    /// drafter's sample row (the tail's alone) and the step's two walls.
     DraftRowed {
         rank: u32,
         greedy: u32,
+        prob: f32,
         rows: Vec<Vec<f32>>,
         draft_ns: u64,
         band_ns: u64,
@@ -2077,6 +2046,7 @@ fn answer_command(
                     Ok(report) => RankReply::DraftRowed {
                         rank,
                         greedy: 0,
+                        prob: 0.0,
                         rows: Vec::new(),
                         draft_ns: report.draft_ns,
                         band_ns: report.band_ns,
@@ -2102,6 +2072,7 @@ fn answer_command(
                     Ok((greedy, rows, report)) => RankReply::DraftRowed {
                         rank,
                         greedy,
+                        prob: report.next_prob,
                         rows: if tail { rows } else { Vec::new() },
                         draft_ns: report.draft_ns,
                         band_ns: report.band_ns,
@@ -2111,40 +2082,6 @@ fn answer_command(
                         message: format!("the draft row step was refused: {error}"),
                     },
                 }
-            }
-        }
-        RankCommand::MtpDrafts {
-            pending,
-            last_row,
-            last_token,
-            last_position,
-            k,
-        } => {
-            let Some(state) = open.as_mut() else {
-                return RankReply::Failed {
-                    rank,
-                    message: "an MTP draft chain arrived with no sequence open".to_owned(),
-                };
-            };
-            let Ok(depth) = usize::try_from(k) else {
-                return RankReply::Failed {
-                    rank,
-                    message: format!("an MTP chain of {k} drafts does not fit this machine"),
-                };
-            };
-            match crate::engine::mtp::run_mtp_drafts(
-                &mut state.sequence,
-                pending,
-                last_row,
-                last_token,
-                last_position,
-                depth,
-            ) {
-                Ok(drafts) => RankReply::MtpDrafted { rank, drafts },
-                Err(error) => RankReply::Failed {
-                    rank,
-                    message: format!("the MTP draft chain was refused: {error}"),
-                },
             }
         }
         RankCommand::DraftPrefill { prompt } => {
@@ -2514,7 +2451,6 @@ fn run_open_sequence(
                     emitted = ?round.emitted,
                     drafted = round.verify.as_ref().map(|verify| verify.drafted),
                     matched = round.matched,
-                    probe_ns = round.probe_ns,
                     "spec round"
                 );
                 inner.stats.speculation.record(&round);
@@ -2614,14 +2550,36 @@ impl RoundDevice for ClusterRounds<'_> {
         }
     }
 
-    fn mtp_drafts(
-        &mut self,
-        pending: u32,
-        seed: MtpSeed,
-        k: usize,
-    ) -> Result<MtpDrafts, RoundError> {
-        match mtp_drafts_on_ranks(self.cluster, pending, seed, k) {
-            Ok(drafts) => Ok(drafts),
+    fn seed_draft(&mut self, seed: MtpSeed) -> Result<(), RoundError> {
+        match draft_seed_on_ranks(self.cluster, seed) {
+            Ok(()) => Ok(()),
+            Err(failure) => {
+                let message = failure.message.clone();
+                self.failure = Some(failure);
+                Err(RoundError::Cluster(message))
+            }
+        }
+    }
+
+    fn draft_advance(&mut self, token: u32) -> Result<(u64, u64), RoundError> {
+        match draft_rows_on_ranks(self.cluster, token, true, false) {
+            Ok(step) => Ok((step.draft_ns, step.band_ns)),
+            Err(failure) => {
+                let message = failure.message.clone();
+                self.failure = Some(failure);
+                Err(RoundError::Cluster(message))
+            }
+        }
+    }
+
+    fn draft_step(&mut self, token: u32) -> Result<DraftStep, RoundError> {
+        match draft_rows_on_ranks(self.cluster, token, false, false) {
+            Ok(step) => Ok(DraftStep {
+                id: step.greedy,
+                prob: step.prob,
+                draft_ns: step.draft_ns,
+                band_ns: step.band_ns,
+            }),
             Err(failure) => {
                 let message = failure.message.clone();
                 self.failure = Some(failure);
@@ -2636,15 +2594,6 @@ impl RoundDevice for ClusterRounds<'_> {
 }
 
 impl SampledDevice for ClusterRounds<'_> {
-    fn mtp_drafts(
-        &mut self,
-        pending: u32,
-        seed: MtpSeed,
-        k: usize,
-    ) -> Result<MtpDrafts, RoundError> {
-        RoundDevice::mtp_drafts(self, pending, seed, k)
-    }
-
     fn verify_rows(&mut self, pending: u32, drafts: &[u32]) -> Result<RoundRows, RoundError> {
         match round_rows_on_ranks(self.cluster, pending, drafts) {
             Ok((rows, position)) => {
@@ -2802,15 +2751,7 @@ fn start_drafted<'a>(
             .fetch_add(nanos, Ordering::Relaxed);
     }
     let config = settings.portfolio();
-    let mut portfolio = if settings.adaptive {
-        DrafterPortfolio::with_adaptive_memory(
-            config,
-            Arc::clone(&inner.ladder),
-            prompt_hash(prompt),
-        )
-    } else {
-        DrafterPortfolio::new(config)
-    };
+    let mut portfolio = DrafterPortfolio::new(config);
     // The history starts as the prompt: a round's suffix match is against the
     // ids the sequence holds, and the sequence's position is the prompt's.
     portfolio.push_all(prompt);
@@ -2828,17 +2769,6 @@ fn start_drafted<'a>(
         sampled: !mode.is_greedy(),
         drawn: !mode.is_greedy() && !seed_given,
     }))
-}
-
-/// The token hash that scopes the engine's ladder memory to one prompt: a
-/// FNV-1a over the prompt's ids seeded with its length. Two requests of the
-/// same prompt hash the same; a different prompt does not.
-fn prompt_hash(prompt: &[u32]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (prompt.len() as u64);
-    for id in prompt {
-        hash = (hash ^ u64::from(*id)).wrapping_mul(0x100_0000_01b3);
-    }
-    hash.max(1)
 }
 
 /// The next token: the device argmax on the greedy path, the host sampler on
@@ -3810,6 +3740,7 @@ struct SampledVerifyReply {
 /// One rank's answer to [`RankCommand::DraftRows`].
 struct SampledDraftReply {
     greedy: u32,
+    prob: f32,
     rows: Vec<Vec<f32>>,
     draft_ns: u64,
     band_ns: u64,
@@ -3931,6 +3862,7 @@ fn draft_rows_on_ranks(
             RankReply::DraftRowed {
                 rank: from,
                 greedy,
+                prob,
                 rows,
                 draft_ns,
                 band_ns,
@@ -3942,6 +3874,7 @@ fn draft_rows_on_ranks(
                 }
                 *slot = Some(SampledDraftReply {
                     greedy,
+                    prob,
                     rows,
                     draft_ns,
                     band_ns,
@@ -3985,6 +3918,13 @@ fn draft_rows_on_ranks(
                 peer.greedy, tail_reply.greedy
             )));
         }
+        if peer.prob != tail_reply.prob {
+            return Err(ServeFailure::lost(format!(
+                "rank {rank} read the draft's probability {}, the tail {}: the ranks' sequences \
+                 disagree",
+                peer.prob, tail_reply.prob
+            )));
+        }
     }
     // The advance samples nothing and a comparing round asks for no row; a
     // drawn round's step carries exactly one.
@@ -3993,78 +3933,11 @@ fn draft_rows_on_ranks(
     assert!(gather || tail_reply.rows.is_empty());
     Ok(DraftStepRows {
         greedy: tail_reply.greedy,
+        prob: tail_reply.prob,
         logits: tail_reply.rows.into_iter().next().unwrap_or_default(),
         draft_ns: tail_reply.draft_ns,
         band_ns: tail_reply.band_ns,
     })
-}
-
-/// One MTP draft chain on all four ranks (a four-rank band rendezvous a step),
-/// with no verify. The tail's drafts are the chain's; the peers' must have
-/// proposed the same ids.
-fn mtp_drafts_on_ranks(
-    cluster: &RankCluster,
-    pending: u32,
-    seed: MtpSeed,
-    k: usize,
-) -> Result<MtpDrafts, ServeFailure> {
-    let depth = u32::try_from(k).map_err(|_| ServeFailure::request("an MTP depth".to_owned()))?;
-    cluster.broadcast(RankCommand::MtpDrafts {
-        pending,
-        last_row: seed.last_row,
-        last_token: seed.last_token,
-        last_position: seed.last_position,
-        k: depth,
-    });
-    let tail = cluster.tail();
-    let mut answers: Vec<Option<MtpDrafts>> = vec![None; cluster.parties()];
-    let mut refused: Option<String> = None;
-    for (rank, slot) in answers.iter_mut().enumerate() {
-        match receive_reply(cluster, rank)? {
-            RankReply::MtpDrafted { rank: from, drafts } => {
-                if from as usize != rank {
-                    return Err(ServeFailure::lost(format!(
-                        "rank {rank} answered as rank {from}"
-                    )));
-                }
-                *slot = Some(drafts);
-            }
-            RankReply::Failed {
-                rank: from,
-                message,
-            } => {
-                refused.get_or_insert(format!("rank {from}: {message}"));
-            }
-            other => {
-                return Err(ServeFailure::lost(format!(
-                    "rank {rank} answered an MTP draft chain with {other:?}"
-                )));
-            }
-        }
-    }
-    if let Some(message) = refused {
-        return Err(ServeFailure::request(message));
-    }
-    let Some(Some(drafts)) = answers.get(tail).cloned() else {
-        return Err(ServeFailure::lost(
-            "the tail rank answered no MTP draft chain".to_owned(),
-        ));
-    };
-    for (rank, answer) in answers.iter().enumerate() {
-        let Some(peer) = answer else {
-            return Err(ServeFailure::lost(format!(
-                "rank {rank} answered no MTP draft chain"
-            )));
-        };
-        if peer.drafts != drafts.drafts {
-            return Err(ServeFailure::lost(format!(
-                "rank {rank} proposed {} drafts, the tail {}: the ranks' sequences disagree",
-                peer.drafts.len(),
-                drafts.drafts.len()
-            )));
-        }
-    }
-    Ok(drafts)
 }
 
 /// Fills the draft module's KV over the prompt on all four ranks and answers
@@ -4557,7 +4430,6 @@ mod tests {
                 all_finite: true,
             }),
             mtp: None,
-            probe_ns: 0,
             step_ns: 0,
             all_finite: true,
             diag: Default::default(),
@@ -4570,7 +4442,6 @@ mod tests {
             matched: 0,
             verify: None,
             mtp: None,
-            probe_ns: 0,
             step_ns: 500_000,
             all_finite: true,
             diag: Default::default(),
@@ -4650,7 +4521,6 @@ mod tests {
                 all_finite: true,
             }),
             mtp: None,
-            probe_ns: 0,
             step_ns: 0,
             all_finite: true,
             diag: Default::default(),

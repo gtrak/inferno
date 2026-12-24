@@ -711,6 +711,14 @@ pub const SequenceDraftReport = extern struct {
     position: u32,
     /// `position + 1`: the next draft step's row.
     next_position: u32,
+    /// The probability of `next_token` under the draft head's own distribution
+    /// (`exp(max) / sum exp` over the whole vocabulary row, reduced from the
+    /// four bands): the drafter's stated chance for this draft position, which
+    /// is what the window policy prices a draft by. Zero on a module-only step
+    /// (`inferno_model_sequence_draft_advance_loaded`), which runs no head, and
+    /// the same value on every rank (the band masses are a four-rank reduce,
+    /// like the id).
+    next_prob: f32,
 };
 
 /// One bf16 device matrix in `nn.Linear` layout: `[rows, cols]`, row-major, a
@@ -9258,6 +9266,7 @@ pub const Model = struct {
             .next_token = 0,
             .position = 0,
             .next_position = 0,
+            .next_prob = 0.0,
         };
         // The module lives on the tail alone (`placement.rankHoldsDraft`); the
         // other three ranks hold no draft state and go straight to the band.
@@ -9303,6 +9312,15 @@ pub const Model = struct {
         // generation case the decode step runs, `window = 1`, and it gathers
         // the four bands into `state.logits` only when the caller asked for
         // the row itself.
+        //
+        // **The probability of the id the band answers** is asked for whenever
+        // an id is (`out_token != null`): the band head already reduces the
+        // global argmax, and one `ew_band_mass` per band gives the row's
+        // normaliser, so the drafter's per-position chance costs one small
+        // kernel and one 4-byte readback a step instead of a 1 MB row copy and
+        // a host softmax.
+        self.exec_model.head_mass_request = out_token != null;
+        defer self.exec_model.head_mass_request = false;
         self.exec_model.forwardHeadBandSplit(loaded, 1, 1, logits_out != null) catch |err| {
             self.invalidateSequence(slot);
             return err;
@@ -9318,6 +9336,12 @@ pub const Model = struct {
         if (pair.index >= self.vocab) return BindError.OutOfRange;
         if (out_token) |target| target.* = pair.index;
         report.next_token = pair.index;
+        if (out_token != null) {
+            report.next_prob = self.exec_model.head_mass;
+            assert(report.next_prob > 0.0 and report.next_prob <= 1.0);
+        } else {
+            assert(report.next_prob == 0.0);
+        }
         if (logits_out) |logits| {
             if (rankOwnsTail(self.planMode(), self.rank)) {
                 const view = rowView(self.exec_model.state.logits, 0, self.vocab);

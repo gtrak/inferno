@@ -91,6 +91,7 @@ const name_softmax = "ew_softmax_rows";
 const name_argmax = "ew_argmax";
 const name_argmax_partials = "ew_argmax_partials";
 const name_argmax_pairs = "ew_argmax_pairs";
+const name_band_mass = "ew_band_mass";
 const name_sampler = "ew_sampler";
 
 /// Threads per block, mirrored from `elementwise.cu`.
@@ -494,6 +495,7 @@ pub const Kernels = struct {
     argmax: kernel.Function,
     argmax_partials: kernel.Function,
     argmax_pairs: kernel.Function,
+    band_mass: kernel.Function,
     sampler: kernel.Function,
 
     /// Loads the cubin `core/build.zig` embedded for `elementwise.cu`.
@@ -554,6 +556,7 @@ pub const Kernels = struct {
             .argmax = entry.argmax,
             .argmax_partials = entry.argmax_partials,
             .argmax_pairs = entry.argmax_pairs,
+            .band_mass = entry.band_mass,
             .sampler = entry.sampler,
         };
         try kernels.hyper_mix.setDynamicSharedBytes(maxHyperSharedBytes());
@@ -647,6 +650,7 @@ const EntryPoints = struct {
     argmax: kernel.Function,
     argmax_partials: kernel.Function,
     argmax_pairs: kernel.Function,
+    band_mass: kernel.Function,
     sampler: kernel.Function,
 };
 
@@ -735,6 +739,7 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         .argmax = try module.function(name_argmax),
         .argmax_partials = try module.function(name_argmax_partials),
         .argmax_pairs = try module.function(name_argmax_pairs),
+        .band_mass = try module.function(name_band_mass),
         .sampler = try module.function(name_sampler),
     };
 }
@@ -3052,6 +3057,55 @@ pub fn launchArgmax(
     assert(parameters.len == 4);
 
     try kernels.argmax.launch(
+        .{ 1, 1, 1 },
+        .{ norm_threads, 1, 1 },
+        0,
+        stream,
+        parameters[0..],
+    );
+}
+
+/// Launches `ew_band_mass`: the sum of `exp(values[i] - maximum)` over `count`
+/// values, written to `mass` (one f32).
+///
+/// One block of `norm_threads`: a band is 62,080 values at the production
+/// vocabulary (a quarter of 248,320), 243 a thread. It is the whole of the
+/// drafter's per-position probability readout and it feeds nothing but the
+/// policy, so it is off every path that does not ask for it
+/// (`Model.head_mass_request`).
+///
+/// `scratch` is `ew_scratch` (= `ew_warps + 1`) f32 values the block reduction
+/// stages through.
+pub fn launchBandMass(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    values: cuda_driver.DevicePtr,
+    count: u32,
+    maximum: f32,
+    scratch: cuda_driver.DevicePtr,
+    mass: cuda_driver.DevicePtr,
+) kernel.KernelError!void {
+    assert(values != 0);
+    assert(count > 0);
+    assert(maximum > -std.math.inf(f32));
+    assert(scratch != 0);
+    assert(mass != 0);
+
+    var input = values;
+    var elements: i32 = @intCast(count);
+    var top = maximum;
+    var stage = scratch;
+    var out = mass;
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&input),
+        @ptrCast(&elements),
+        @ptrCast(&top),
+        @ptrCast(&stage),
+        @ptrCast(&out),
+    };
+    assert(parameters.len == 5);
+
+    try kernels.band_mass.launch(
         .{ 1, 1, 1 },
         .{ norm_threads, 1, 1 },
         0,
