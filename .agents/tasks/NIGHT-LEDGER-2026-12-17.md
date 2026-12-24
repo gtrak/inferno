@@ -2966,3 +2966,16 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
 - Closed: A2 re-arm 40x negative (7 % all-hit vs +17 ms retry); even split for rank-0 residency = recorded +242 %
   prefill cliff; eviction already mass (480 static hot 7.1 % vs 6.7 % random, <=0.2 ms); route-prediction prefetch dead.
 - Every named candidate measured shut -> NOT REACHED for a >=0.3 ms arm; audit is the deliverable.
+
+## 20:15 (12-24) — W21-KERN3 merged (note only): kernel efficiency exhausted — every remaining family <=0.313 ms net, top two already refuted
+
+- Hyper mega-kernel NOT BUILT on a pre-registered gate: warm seams norm->down 0.99-1.34 us, down->up 1.07-1.28 us;
+  ceiling 97 mixes x 2.4 us = 0.23 ms < 0.30 (before 2 grid barriers/mix and an occupancy loss: up 54 regs/0 smem
+  at 73 % occ; merged 256-thread block >=96 regs + 32 KB smem). Bit-identity was available.
+- GDN qkv+z pair (gemv_q8_pair_rows_f16) measured at 94.8 % of the 94.0 us read roof (102.3 recorded / 99.1 net) —
+  the audit's 115.2 us was cross-audit inflation; row is closed, not a gap.
+- Re-ranked residual (966 launches, net-of-bracket): 2.3 ms summed over 16 families, none > 0.313 ms; top two
+  router 0.313 and gdn_decode_reg_state 0.198 = R2/R5 refutations. lm_head at 95.5 % of roof (wall = one band).
+  Every q8 f32x pairing that shares an activation is already taken.
+- Conclusion: kernel-efficiency micro/fusion work is at the wall (0.3 ms bar, rule 44). Remaining levers: assisted
+  T (drafter window), rank-0 residency (~0.89 ms), hc8-down acceptance (blocked), context QSA (+0.25).
