@@ -1070,14 +1070,25 @@ pub const Attention = struct {
                     // completed. One bounded group per launch keeps the score
                     // buffer context-independent.
                     try self.scoreBlocks(&stage_args, first, count, capacity);
-                    try self.groupTopk(&stage_args, first, count, capacity);
+                    // The last group of this row chunk also expands: the token
+                    // list `expandSelected` would write from the keys this
+                    // launch merges, in the same block.
+                    const last = first + count == blocks;
+                    try self.groupTopk(
+                        &stage_args,
+                        first,
+                        count,
+                        capacity,
+                        if (last) stage_args.selected else 0,
+                        if (last) shapes.slots() else 0,
+                    );
                     first += count;
                 }
             } else {
                 // An empty cache has no block to score; the expansion still
                 // writes the trailing tokens.
+                try self.expandSelected(&stage_args);
             }
-            try self.expandSelected(&stage_args);
             row_first += rows_local;
         }
         assert(args.rows > 0);
@@ -1387,16 +1398,27 @@ pub const Attention = struct {
     }
 
     /// Stage five and a half: merge one score group into the running top-k.
+    ///
+    /// `selected`/`slots` are the expansion this launch also writes when they
+    /// are given: the last group of a row chunk expands the keys it just
+    /// merged, so the stream ends in one launch instead of two
+    /// (`indexer_group_topk`'s tail is `indexer_expand`'s body). A zero
+    /// `selected` is a merge and nothing else, which is every group but the
+    /// last.
     fn groupTopk(
         self: *const Attention,
         args: *const IndexerArgs,
         first: u32,
         count: u32,
         capacity: u32,
+        selected: cuda_driver.DevicePtr,
+        slots: u32,
     ) !void {
         assert(count > 0);
         assert(capacity >= count);
         assert(args.shapes.blockTopk() > 0);
+        assert((selected == 0) == (slots == 0));
+        if (selected != 0) assert(slots == args.shapes.slots());
 
         const shapes = args.shapes;
         var scores = args.scores;
@@ -1408,11 +1430,15 @@ pub const Attention = struct {
         var group_blocks: u32 = count;
         var ratio: u32 = shapes.compress_ratio;
         var block_topk: u32 = shapes.blockTopk();
+        var selected_arg = selected;
+        var slots_arg = slots;
         const arguments = [_]?*anyopaque{
             @ptrCast(&scores),       @ptrCast(&positions),      @ptrCast(&partial),
             @ptrCast(&rows),         @ptrCast(&group_capacity), @ptrCast(&first_block),
             @ptrCast(&group_blocks), @ptrCast(&ratio),          @ptrCast(&block_topk),
+            @ptrCast(&selected_arg), @ptrCast(&slots_arg),
         };
+        assert(arguments.len == 11);
         try self.kernels.indexer_group_topk.launch(
             .{ args.rows, 1, 1 },
             .{ select_threads, 1, 1 },
@@ -5339,6 +5365,8 @@ const GroupTopkDriver = struct {
             self.first,
             self.count,
             self.capacity,
+            0,
+            0,
         );
     }
 };
@@ -5816,6 +5844,140 @@ test "the paired bf16 rope is two launches word for word" {
     // exercised.
     try checkRopePair(&harness, Shapes.real, 5, 24, 2);
     try checkRopePair(&harness, Shapes.real, 1, 24, 2);
+}
+
+test "the last group's merge and expansion are one launch word for word" {
+    var harness = try Harness.open(std.testing.allocator);
+    defer harness.deinit();
+
+    // The decode row (one row) and a verify's three rows, one group and a
+    // later group merging into a partial the previous groups wrote.
+    try checkGroupTopkExpansion(&harness, Shapes.real, 1, 0, 512, 0x51ce_0900);
+    try checkGroupTopkExpansion(&harness, Shapes.real, 3, 0, 512, 0x51ce_0901);
+    try checkGroupTopkExpansion(&harness, Shapes.real, 1, 1000, 128, 0x51ce_0902);
+}
+
+/// One score group's merge and its expansion, as the two launches the stream
+/// used to issue and as the one launch that folds them: the partial top-k and
+/// the token list must be the same words either way.
+fn checkGroupTopkExpansion(
+    harness: *Harness,
+    shapes: Shapes,
+    rows: u32,
+    first_block: u32,
+    group_blocks: u32,
+    seed: u64,
+) !void {
+    assert(rows > 0);
+    assert(group_blocks > 0);
+    shapes.validate();
+
+    const allocator = harness.allocator;
+    const ratio = shapes.compress_ratio;
+    const capacity = group_blocks;
+    const slots = shapes.slots();
+    const block_topk = shapes.blockTopk();
+    var random = std.Random.DefaultPrng.init(seed);
+    const scores = try allocator.alloc(f32, @as(usize, rows) * capacity);
+    defer allocator.free(scores);
+    for (scores) |*score| {
+        score.* = random.random().float(f32) * 4.0;
+    }
+    // Every block of the group is visible, so the group's whole top-k is real
+    // keys and the expansion writes its block slots and the incomplete tail.
+    const visible = (first_block + group_blocks) * ratio;
+    const positions = try allocator.alloc(i32, rows);
+    defer allocator.free(positions);
+    for (positions) |*position| {
+        position.* = @intCast(visible - 1);
+    }
+    // The running partial a later group merges against; the first group's
+    // merge ignores it, so it is only filled for the later-group case.
+    const prior = try allocator.alloc(u64, @as(usize, rows) * block_topk);
+    defer allocator.free(prior);
+    for (prior, 0..) |*word, index| {
+        word.* = if (first_block == 0)
+            0
+        else
+            0x4000_0000_0000_0000 | @as(u64, index & 0xffff);
+    }
+    // Poison the token lists, so a slot neither path writes is a difference
+    // and not two zeros.
+    const poison = try allocator.alloc(i32, @as(usize, rows) * slots);
+    defer allocator.free(poison);
+    for (poison) |*value| {
+        value.* = 0x5a5a;
+    }
+
+    const scores_dev = try harness.uploadF32(scores);
+    const positions_dev = try harness.uploadI32(positions);
+    const partial_two = try harness.upload(std.mem.sliceAsBytes(prior));
+    const partial_one = try harness.upload(std.mem.sliceAsBytes(prior));
+    const selected_two = try harness.upload(std.mem.sliceAsBytes(poison));
+    const selected_one = try harness.upload(std.mem.sliceAsBytes(poison));
+
+    var two = IndexerArgs{
+        .hidden = 0,
+        .weight = 0,
+        .projected = 0,
+        .q_layernorm = 0,
+        .k_layernorm = 0,
+        .queries = 0,
+        .index_keys = 0,
+        .pooled = 0,
+        .scores = scores_dev,
+        .partial = partial_two,
+        .selected = selected_two,
+        .positions = positions_dev,
+        .cos = 0,
+        .sin = 0,
+        .rows = rows,
+        .in_features = 0,
+        .arena_length = visible,
+        .first_block = first_block,
+        .shapes = shapes,
+    };
+    try harness.attention.groupTopk(&two, first_block, group_blocks, capacity, 0, 0);
+    try harness.attention.expandSelected(&two);
+
+    var one = two;
+    one.partial = partial_one;
+    one.selected = selected_one;
+    try harness.attention.groupTopk(
+        &one,
+        first_block,
+        group_blocks,
+        capacity,
+        one.selected,
+        slots,
+    );
+    try harness.attention.stream.synchronize();
+
+    const partial_words_two = try allocator.alloc(u64, @as(usize, rows) * block_topk);
+    defer allocator.free(partial_words_two);
+    try harness.download(two.partial, std.mem.sliceAsBytes(partial_words_two));
+    const partial_words_one = try allocator.alloc(u64, @as(usize, rows) * block_topk);
+    defer allocator.free(partial_words_one);
+    try harness.download(one.partial, std.mem.sliceAsBytes(partial_words_one));
+    const selected_two_words = try allocator.alloc(i32, @as(usize, rows) * slots);
+    defer allocator.free(selected_two_words);
+    try harness.download(two.selected, std.mem.sliceAsBytes(selected_two_words));
+    const selected_one_words = try allocator.alloc(i32, @as(usize, rows) * slots);
+    defer allocator.free(selected_one_words);
+    try harness.download(one.selected, std.mem.sliceAsBytes(selected_one_words));
+
+    var live: usize = 0;
+    for (selected_two_words) |slot| {
+        if (slot >= 0) live += 1;
+    }
+    std.debug.print(
+        "    group topk rows={d} first={d} blocks={d}: {d} selected slots live, " ++
+            "partial and list compared word for word\n",
+        .{ rows, first_block, group_blocks, live },
+    );
+    try std.testing.expect(live > 0);
+    try std.testing.expectEqualSlices(u64, partial_words_two, partial_words_one);
+    try std.testing.expectEqualSlices(i32, selected_two_words, selected_one_words);
 }
 
 test "the indexer selection matches the brute-force reference top-k" {

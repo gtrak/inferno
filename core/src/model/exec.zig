@@ -16529,12 +16529,21 @@ pub const Model = struct {
         }
         // `in_proj_qkv` and `in_proj_z` read the same `stream_bf16` rows over the
         // same `k`, so the staged int8 tile's plane is quantised once for the two
-        // (`projectGdnQkvZ`); the gates `b` and `a` are the same shape and the
-        // load leaves their slots adjacent, so they are one launch
-        // (`combineBf16Rows`).
+        // (`projectGdnQkvZ`), and the decode step's one token runs them as one
+        // paired rows launch (`projectGdnQkvZDecodePair`); the gates `b` and `a`
+        // are the same shape and the load leaves their slots adjacent, so they
+        // are one launch (`combineBf16Rows`).
         if (!try self.projectGdnQkvZ(qkv, z, tokens, conv_dim, value_dim)) {
-            try self.projectBf16Rows(qkv, tokens, &self.state.gdn_conv_in, conv_dim);
-            try self.projectBf16Rows(z, tokens, &self.state.gdn_gate, value_dim);
+            if (!try self.projectGdnQkvZDecodePair(
+                qkv,
+                z,
+                tokens,
+                conv_dim,
+                value_dim,
+            )) {
+                try self.projectBf16Rows(qkv, tokens, &self.state.gdn_conv_in, conv_dim);
+                try self.projectBf16Rows(z, tokens, &self.state.gdn_gate, value_dim);
+            }
         }
         const combined = combineBf16Rows(a, b);
         if (combined) |gates| {
@@ -17204,6 +17213,61 @@ pub const Model = struct {
             tokens,
             &self.state.gdn_gate,
             value_dim,
+        );
+        return true;
+    }
+
+    /// `in_proj_qkv` and `in_proj_z` as **one paired decode launch**: the two
+    /// Q8 matrices read the same `stream_bf16` row over the same `k` and
+    /// nothing orders one against the other, so the decode step (`tokens ==
+    /// 1`) runs them in one `gemv_q8_pair_rows` launch instead of two
+    /// `gemv_q8_rows` launches (grids 320 and 192 blocks at the model's
+    /// 10,240 and 6,144 rows).
+    ///
+    /// The paired launch is those two grids side by side and runs the single
+    /// launch's row body on each block of its own matrix
+    /// (`gemv.zig`'s `launchGemvQ8PairRows`), so every word is the word the two
+    /// launches wrote. A shape that is not the q8 pair - a BF16 weight, a
+    /// differing `k`, more than one token - answers false and the caller runs
+    /// the two projections it shipped.
+    fn projectGdnQkvZDecodePair(
+        self: *Model,
+        qkv: Weight,
+        z: Weight,
+        tokens: u32,
+        conv_dim: u32,
+        value_dim: u32,
+    ) !bool {
+        assert(tokens > 0);
+        assert(conv_dim > 0 and value_dim > 0);
+        assert(self.config.hidden_size > 0);
+
+        if (tokens != 1) return false;
+        const qkv_matrix = switch (qkv) {
+            .q8 => |matrix| matrix,
+            .bf16, .fp8, .hc8 => return false,
+        };
+        const z_matrix = switch (z) {
+            .q8 => |matrix| matrix,
+            .bf16, .fp8, .hc8 => return false,
+        };
+        // One activation row serves both, so the contractions are one `k`.
+        if (qkv_matrix.cols != z_matrix.cols) return false;
+        if (qkv_matrix.rows > conv_dim or z_matrix.rows > value_dim) return false;
+        assert(qkv_matrix.cols == z_matrix.cols);
+        assert(qkv_matrix.cols == self.config.hidden_size);
+        try gemv.launchGemvQ8PairRows(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &qkv_matrix.codes,
+            &qkv_matrix.scales,
+            &self.state.gdn_conv_in,
+            &z_matrix.codes,
+            &z_matrix.scales,
+            &self.state.gdn_gate,
+            &self.state.stream_bf16.raw,
+            .{ .n = qkv_matrix.rows, .k = qkv_matrix.cols },
+            .{ .n = z_matrix.rows, .k = z_matrix.cols },
         );
         return true;
     }

@@ -2306,6 +2306,11 @@ __device__ __forceinline__ void sort_survivors(unsigned long long* keys) {
 /// The merge is exact: the global top-k of a union of groups is contained in
 /// the union of each group's top-k, so merging one group at a time loses
 /// nothing and the score buffer never grows with the context.
+///
+/// **The last group also expands** when `selected` is not null: the token list
+/// `indexer_expand` writes from the same merged keys, in this block, out of the
+/// shared tile the merge just wrote to `partial`. One launch for the last
+/// group's merge and the expansion, and the same words either way.
 extern "C" __global__ void indexer_group_topk(
     const float* scores,
     const int* positions,
@@ -2315,7 +2320,9 @@ extern "C" __global__ void indexer_group_topk(
     int first_block,
     int group_blocks,
     int ratio,
-    int block_topk) {
+    int block_topk,
+    int* selected,
+    int slots) {
     __shared__ int histogram[radix_bins];
     __shared__ unsigned long long group_keys[select_topk_max];
     __shared__ unsigned long long merged[merge_keys_max];
@@ -2373,6 +2380,30 @@ extern "C" __global__ void indexer_group_topk(
 
     for (int slot = tid; slot < block_topk; slot += blockDim.x) {
         partial[static_cast<long long>(row) * block_topk + slot] = merged[slot];
+    }
+    if (selected == nullptr) {
+        return;
+    }
+    // `indexer_expand`'s body over the keys this launch merged: the same
+    // `merged[item] - key_offset` word it reads back out of `partial`, the
+    // same `-1` fill, the same block slots and the same incomplete tail.
+    __syncthreads();
+    const int tail = visible - complete * ratio;
+    const int keep = complete < block_topk ? complete : block_topk;
+    int* out = selected + static_cast<long long>(row) * slots;
+    for (int slot = tid; slot < slots; slot += blockDim.x) {
+        out[slot] = -1;
+    }
+    __syncthreads();
+    const int block_slots = keep * ratio;
+    for (int slot = tid; slot < block_slots; slot += blockDim.x) {
+        const int item = slot / ratio;
+        const unsigned long long key = merged[item] - key_offset;
+        const int block = static_cast<int>(key & 0xffffffffull);
+        out[slot] = block * ratio + (slot % ratio);
+    }
+    for (int item = tid; item < tail; item += blockDim.x) {
+        out[block_slots + item] = complete * ratio + item;
     }
 }
 
