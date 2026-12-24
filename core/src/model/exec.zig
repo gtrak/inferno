@@ -8339,6 +8339,55 @@ pub const Model = struct {
         }
     }
 
+    /// The one-row Q8 shared gate/up pair and its `moe_silu_mul` in one launch.
+    /// Returns false for every other shape so the existing pair plus silu path
+    /// remains the fallback; the fused launch writes `moe_shared_act` directly.
+    /// `INFERNO_SHARED_GATE_UP_SILU=0` is the isolated A/B control for this arm.
+    fn sharedGateUpSilu(
+        self: *Model,
+        gate: Weight,
+        up: Weight,
+        first: u32,
+        tokens: u32,
+    ) !bool {
+        if (tokens != 1 or !self.decodeForm(tokens)) return false;
+        if (std.posix.getenv("INFERNO_SHARED_GATE_UP_SILU")) |fuse_value| {
+            // The default is the fused path; an empty value is treated as
+            // disabled, matching the existing expert-fusion A/B switches.
+            if (fuse_value.len == 0 or std.mem.eql(u8, fuse_value, "0")) return false;
+        }
+        if (std.meta.activeTag(gate) != .q8 or std.meta.activeTag(up) != .q8) {
+            return false;
+        }
+        const left = gate.q8;
+        const right = up.q8;
+        if (left.rows != right.rows or left.cols != right.cols) return false;
+
+        const row_bytes: u64 = @as(u64, left.cols) * f32_bytes;
+        const activation = state_module.view(
+            &self.state.stream_in.raw,
+            @as(u64, first) * row_bytes,
+            row_bytes,
+        );
+        const act = state_module.view(
+            &self.state.moe_shared_act,
+            0,
+            @as(u64, tokens) * left.rows * f32_bytes,
+        );
+        try gemv.launchGemvQ8PairF32xSilu(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &left.codes,
+            &left.scales,
+            &right.codes,
+            &right.scales,
+            &activation,
+            &act,
+            .{ .n = left.rows, .k = left.cols },
+        );
+        return true;
+    }
+
     /// The shared expert's gate, up, `silu`, down and sigmoid gate weight, with
     /// no combine: the routed half adds its sum through the same
     /// `model_moe_combine` launch.
@@ -8391,15 +8440,18 @@ pub const Model = struct {
         while (start < tokens) {
             const rows: u32 = @min(tile, tokens - start);
             assert(rows > 0);
-            try self.sharedGateUp(gate, up, start, rows);
-            try moe.launchSiluMul(
-                &self.moe_kernels,
-                &self.ple.stream,
-                &self.state.moe_shared_gate_up,
-                rows,
-                shared,
-                &self.state.moe_shared_act,
-            );
+            const fused_silu = try self.sharedGateUpSilu(gate, up, start, rows);
+            if (!fused_silu) {
+                try self.sharedGateUp(gate, up, start, rows);
+                try moe.launchSiluMul(
+                    &self.moe_kernels,
+                    &self.ple.stream,
+                    &self.state.moe_shared_gate_up,
+                    rows,
+                    shared,
+                    &self.state.moe_shared_act,
+                );
+            }
             const hidden_bytes: u64 = @as(u64, hidden) * @sizeOf(f32);
             if (self.decodeForm(rows)) {
                 // The tile's own destination rows: `denseF32RowRows` addresses
