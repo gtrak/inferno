@@ -2885,3 +2885,12 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   So the target/MTP stream under hc8 changes and the drafter/ladder responds; mechanism not further isolated.
 - No engine fix; `INFERNO_HYPER_HC8` stays OFF. Next: L1 W21-DRAFTER3 (early-position proposals + ladder robustness)
   per `PLAN-night2-2026-12-24.md`.
+
+## 08:35 (12-24) — W21-DRAFTER3 merged (`1e1eaf5`): position-aware deep ladder (requires fully observed p5+), MTP-gated hybrid reverted
+
+- Final fixture auto: conv **53.60** (accept .7120), prose **54.11** (.6359), struct **83.02** (accept .8458,
+  T 3.786; one earlier draw 86.25 not claimed). Stretch targets (60 / struct 120) not reached.
+- Served auto: **A 100.83 / B 109.15 / structured 99.24** (paired baseline noise).
+- Ladder change: `host/src/engine/speculate.rs` (+183/-50): shallow windows keep trunk ladder; position-aware
+  override only with fully observed p5+ evidence. MTP-gated hybrid reverted (hurts struct: 82 vs 86, draft 3.8 ms).
+- Gates: mtp_server_sampled PASS, served throughput PASS, fixture cells, lib tests, fmt. Next: L2 W21-FUSE.
