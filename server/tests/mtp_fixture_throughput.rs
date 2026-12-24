@@ -210,6 +210,22 @@ fn adaptive() -> SpeculationConfig {
     }
 }
 
+/// The MTP window at basalt's `--spec 8` with **no suffix drafter** and a
+/// fixed depth (W21-MTPWINDOW): the measurement arm for the draft head's own
+/// per-position acceptance `p1..p8` and for the cost of a `k = 8` chain. The
+/// suffix is off (`suffix_depth 0`), so every round runs the module and every
+/// position is reached without a drafter selection between them.
+fn mtp_window() -> SpeculationConfig {
+    SpeculationConfig {
+        enabled: true,
+        k: 8,
+        adaptive: false,
+        drafter: DrafterChoice::Mtp,
+        suffix_depth: 0,
+        suffix_min_match: 3,
+    }
+}
+
 /// One arm of the sweep: a label, the drafter config, whether the sampled
 /// drafted loop is switched on for it, and whether every fixture is forced
 /// greedy (the raw number), and whether the long fixture runs on it.
@@ -253,6 +269,13 @@ fn arms() -> Vec<Arm> {
         Arm {
             label: "adaptive",
             speculation: adaptive(),
+            sampled_spec: true,
+            raw: false,
+            long: true,
+        },
+        Arm {
+            label: "mtp8",
+            speculation: mtp_window(),
             sampled_spec: true,
             raw: false,
             long: true,
