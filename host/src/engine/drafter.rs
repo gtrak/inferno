@@ -3,9 +3,9 @@
 //! `[pending, drafts..]` + `super::speculate::Round::accept`) to verify.
 //!
 //! **The selection rule.** Three drafters, resolved from the token history,
-//! the configuration and a corroboration gate on the module's own first draft —
-//! the engine thread makes the choice and broadcasts the round, so every rank of
-//! a layer split verifies the same ids without a message between them:
+//! the configuration and (for one gate) the module's own first draft — the
+//! engine thread makes the choice and broadcasts the round, so every rank of a
+//! layer split verifies the same ids without a message between them:
 //!
 //! 1. **Suffix** (`INFERNO_SUFFIX_DRAFT`, default `0`): when the trailing
 //!    history has an earlier occurrence of at least `suffix_min_match` tokens
@@ -26,10 +26,7 @@
 //!    draft differs, the proposal is a new value that merely shares its prefix,
 //!    and the module's drafts are the round. A corroborated single-occurrence
 //!    match drafts the window its class's measured acceptance earns
-//!    ([`SuffixAcceptance`]). Every greedy suffix proposal is checked against
-//!    the module's first draft when an MTP arm is available: a disagreement
-//!    makes the already-computed MTP chain the hybrid round, while an agreement
-//!    retains the suffix continuation.
+//!    ([`SuffixAcceptance`]).
 //! 2. **MTP** (`INFERNO_MTP_K`, default `0`, proposed at `INFERNO_MTP_DRAFT`,
 //!    default `INFERNO_MTP_K`): the draft module's `k` chained passes
 //!    ([`super::mtp::run_mtp_drafts`]).
@@ -735,7 +732,8 @@ impl DrafterPortfolio {
     /// Chooses this round's drafter: suffix when a match exists, else MTP when
     /// a depth was configured, else a plain step. A pure function of the
     /// history and the configuration. (The round runner additionally gates a
-    /// suffix match on the module's first draft; this is the ungated choice.)
+    /// single-occurrence suffix match on the module's first draft; this is the
+    /// ungated choice.)
     pub fn choose(&self) -> Chosen {
         self.choose_detailed().0
     }
@@ -823,7 +821,7 @@ impl SuffixAcceptance {
 /// The greedy corroboration gate's outcome for one suffix lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Corroboration {
-    /// No greedy corroboration gate was attempted.
+    /// No single-occurrence greedy gate was attempted.
     #[default]
     NotAttempted,
     /// The module's first draft agreed with the suffix proposal.
@@ -1033,18 +1031,17 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
         match portfolio.suffix_proposal_detailed() {
             (Some(found), lookup) => {
                 diag.suffix = lookup;
-                // The hybrid gate checks every suffix proposal when the MTP
-                // arm is available. Agreement keeps the suffix continuation;
-                // a disagreement turns the already-computed MTP chain into
-                // the round instead of spending verify rows on a weak suffix.
-                let gated = portfolio.has_mtp();
+                // A gram that more than one occurrence agrees on needs no
+                // corroboration; a single occurrence is checked against the
+                // module's own first draft before its window is taken.
+                let gated = found.agreeing < 2 && portfolio.has_mtp();
                 let mut refused: Option<Vec<u32>> = None;
                 if gated && let Some(at) = *seed {
                     let k = portfolio.mtp_depth().min(cap).max(1);
                     let drafted = device.mtp_drafts(pending, at, k)?;
                     if drafted.drafts.first() == found.drafts.first() {
-                        // The module's own first draft agrees: the suffix
-                        // continuation is corroborated by the head.
+                        // The module's own first draft agrees: the single
+                        // occurrence is corroborated by the head.
                         probe_ns = drafted.elapsed_ns();
                         diag.gate = Corroboration::Passed;
                     } else {
@@ -2118,34 +2115,6 @@ mod tests {
         assert!(acceptance.q() > before);
         acceptance.observe(3, 1);
         assert!(acceptance.bad > 1.0);
-    }
-
-    /// A repeated, agreeing suffix is still a hybrid proposal when the head
-    /// disagrees: history corroboration does not bypass the module gate.
-    #[test]
-    fn a_repeated_suffix_match_is_gated_on_the_modules_first_draft() {
-        let prompt = vec![1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2];
-        let pending = 3u32;
-        let config = DrafterConfig {
-            suffix_drafts: 4,
-            suffix_min_match: 3,
-            mtp_k: 2,
-            mtp_draft_k: 2,
-        };
-        let mut portfolio = DrafterPortfolio::new(config);
-        portfolio.push_all(&prompt);
-        let mut probe = SuffixDrafter::new(config.suffix_config());
-        probe.push_all(&prompt);
-        probe.push(pending);
-        let found = probe.propose().expect("two occurrences agree");
-        assert!(found.agreeing >= 2);
-        let mut device = FakeTarget::new(target, &prompt, Guess::Wrong);
-        let mut seed = Some(MtpSeed::after_prefill(&prompt));
-        let round = run_drafted_round(&mut device, &mut portfolio, pending, &mut seed, 4)
-            .expect("the fake device runs the hybrid round");
-        assert_eq!(round.kind, DrafterKind::Mtp);
-        assert_eq!(round.diag.gate, Corroboration::Refused);
-        assert_eq!(round.drafts.len(), 2, "the MTP chain is the round");
     }
 
     /// The corroboration gate: a suffix proposal from a **single** occurrence
