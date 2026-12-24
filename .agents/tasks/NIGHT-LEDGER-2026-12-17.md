@@ -2979,3 +2979,13 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   Every q8 f32x pairing that shares an activation is already taken.
 - Conclusion: kernel-efficiency micro/fusion work is at the wall (0.3 ms bar, rule 44). Remaining levers: assisted
   T (drafter window), rank-0 residency (~0.89 ms), hc8-down acceptance (blocked), context QSA (+0.25).
+
+## 21:10 (12-24) — W21-MTPWINDOW merged (`e08c9a0`): MTP-only k=8 window REFUTED; trunk auto is already an MTP+suffix window
+
+- Measurement-only `mtp8` arm (MTP-only, fixed k=8, suffix off): conv 32.99 t/s (accept .245, T 2.959), prose 29.63
+  (.185, 2.472), struct 41.57 (.318, 3.542) vs paired auto 53.20 / 54.04 / 88.08; draft 9.7 ms/round. Per-position
+  MTP acceptance ~0.6 flat after p1 (conv .739/.629/...; struct .872/.756/.746/.435/...); break-even products say the
+  MTP window's optimum is k=1..2 and its best rate is +1.0/-1.4/-15.3 % of trunk auto. No drafter policy wired.
+- Note: the trunk auto is NOT suffix-only — MTP already carries 3,312/3,588 conv, 4,020/4,260 prose, 1,836/3,962
+  struct rounds; basalt's "suffix fills a window" is a window-level rule (draft_policy.cpp), same shape as ours.
+- Kernel work continues: W21-KERNBENCH running on the lock (basalt-vs-ours standalone kernel benchmark, then port).
