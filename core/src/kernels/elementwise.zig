@@ -78,6 +78,7 @@ const name_hyper_up_bf16_rows3_streams4 = "ew_hyper_up_bf16_rows3_streams4";
 const name_hyper_up_bf16_rows5_streams4 = "ew_hyper_up_bf16_rows5_streams4";
 const name_hyper_down_hc8 = "ew_hyper_down_hc8";
 const name_hyper_up_hc8 = "ew_hyper_up_hc8";
+const name_hyper_up_hc8_streams4 = "ew_hyper_up_hc8_streams4";
 const name_hyper_down_hc8_rows = "ew_hyper_down_hc8_rows";
 const name_hyper_down_hc8_rows2 = "ew_hyper_down_hc8_rows2";
 const name_hyper_down_hc8_rows3 = "ew_hyper_down_hc8_rows3";
@@ -447,6 +448,8 @@ pub const Kernels = struct {
     /// The same one-token `up` launch bound to the four-stream shape, which is
     /// the checkpoint's `hc_count` (`hyper_up_streams`).
     hyper_up_bf16_streams4: kernel.Function,
+    /// The hc8 form of that entry (`ew_hyper_up_hc8_streams4`).
+    hyper_up_hc8_streams4: kernel.Function,
     /// The row-batched forms of those three: the decode form's `k + 1` rows in
     /// one launch each, the weight stream shared across a tile of rows.
     hyper_norm_bf16_rows: kernel.Function,
@@ -526,6 +529,7 @@ pub const Kernels = struct {
             .hyper_down_bf16 = entry.hyper_down_bf16,
             .hyper_up_bf16 = entry.hyper_up_bf16,
             .hyper_up_bf16_streams4 = entry.hyper_up_bf16_streams4,
+            .hyper_up_hc8_streams4 = entry.hyper_up_hc8_streams4,
             .hyper_norm_bf16_rows = entry.hyper_norm_bf16_rows,
             .hyper_down_bf16_rows = entry.hyper_down_bf16_rows,
             .hyper_down_bf16_rows2 = entry.hyper_down_bf16_rows2,
@@ -618,6 +622,7 @@ const EntryPoints = struct {
     hyper_down_bf16: kernel.Function,
     hyper_up_bf16: kernel.Function,
     hyper_up_bf16_streams4: kernel.Function,
+    hyper_up_hc8_streams4: kernel.Function,
     hyper_norm_bf16_rows: kernel.Function,
     hyper_down_bf16_rows: kernel.Function,
     hyper_down_bf16_rows2: kernel.Function,
@@ -680,6 +685,9 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         .hyper_up_bf16 = try module.function(name_hyper_up_bf16),
         .hyper_up_bf16_streams4 = try module.function(
             name_hyper_up_bf16_streams4,
+        ),
+        .hyper_up_hc8_streams4 = try module.function(
+            name_hyper_up_hc8_streams4,
         ),
         .hyper_norm_bf16_rows = try module.function(name_hyper_norm_bf16_rows),
         .hyper_down_bf16_rows = try module.function(name_hyper_down_bf16_rows),
@@ -2633,13 +2641,23 @@ fn launchHyperUpPhase(
                     @ptrCast(&streams),
                 };
                 assert(parameters.len == 9);
-                try kernels.hyper_up_hc8.launch(
-                    .{ up_blocks, 1, 1 },
-                    .{ hyper_up_warps * hyper_warp, 1, 1 },
-                    0,
-                    stream,
-                    parameters[0..],
-                );
+                if (shape.streams == hyper_up_streams) {
+                    try kernels.hyper_up_hc8_streams4.launch(
+                        .{ up_blocks, 1, 1 },
+                        .{ hyper_up_warps * hyper_warp, 1, 1 },
+                        0,
+                        stream,
+                        parameters[0..],
+                    );
+                } else {
+                    try kernels.hyper_up_hc8.launch(
+                        .{ up_blocks, 1, 1 },
+                        .{ hyper_up_warps * hyper_warp, 1, 1 },
+                        0,
+                        stream,
+                        parameters[0..],
+                    );
+                }
             } else {
                 var tokens: i32 = @intCast(shape.tokens);
                 var parameters = [_]?*anyopaque{

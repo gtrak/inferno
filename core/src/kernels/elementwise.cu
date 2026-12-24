@@ -4031,6 +4031,17 @@ ew_hyper_down_hc8(const float *__restrict__ normed,
 // every stream's dot in that warp. The row's fp16 scale is uniform across the
 // warp at each step because a step is one 32-element block (`base` is a
 // multiple of the warp width), so it is one load a stream a step.
+//
+// **Four blocks a step, not one.** The whole kernel is ten dependent steps a
+// warp: one 1-byte code and one fp16 scale a stream, then the fused multiply.
+// Unrolled four blocks at a time the four loads of a stream issue together and
+// the warp's ten steps become three batches, which is what its occupancy was
+// waiting on: ncu on the one-block body reads 6 blocks/SM (registers) at
+// 47.1 % achieved occupancy and 42.3 % DRAM throughput, the batched body 10
+// blocks/SM at 72.2 % and 52.3 % (17.41 -> 13.89 us). The lane->index mapping
+// and the ascending accumulation order are the one-block body's own, so the
+// words are identical (0 of 2,560 `mixed` words different); standalone cold-L2
+// (W21-KERNBENCH): 23.47 -> 20.82 us a launch, 150.1 -> 169.2 GB/s.
 template <int Streams>
 __device__ __forceinline__ void ew_hyper_up_column_hc8(
     const float *__restrict__ lowrank_values,
@@ -4062,6 +4073,32 @@ __device__ __forceinline__ void ew_hyper_up_column_hc8(
         sums[s] = 0.0f;
     }
     int base = 0;
+    for (; base + 4 * ew_warp <= lowrank; base += 4 * ew_warp) {
+        const int block = base / hyper_hc8_block;
+        float values[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            values[k] = lowrank_values[base + k * ew_warp + lane];
+        }
+        int8_t code[Streams][4];
+        float scale[Streams][4];
+#pragma unroll
+        for (int s = 0; s < Streams; ++s) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                code[s][k] = code_rows[s][base + k * ew_warp + lane];
+                scale[s][k] = __half2float(scale_rows[s][block + k]);
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+#pragma unroll
+            for (int s = 0; s < Streams; ++s) {
+                sums[s] += values[k] *
+                           (static_cast<float>(code[s][k]) * scale[s][k]);
+            }
+        }
+    }
     for (; base + ew_warp <= lowrank; base += ew_warp) {
         const int index = base + lane;
         const float value = lowrank_values[index];
@@ -4105,6 +4142,27 @@ __device__ __forceinline__ void ew_hyper_up_column_hc8(
             mixed_bf16[column] = __float2bfloat16_rn(value);
         }
     }
+}
+
+// The four-stream shape - the checkpoint's `hc_count` - bound to its own entry,
+// as `ew_hyper_up_bf16_streams4` is for the bf16 decode split: the general entry
+// carries every stream count in one function and pays the eight-stream
+// instantiation's register count for it, which is the occupancy the batched
+// hc8 body above needs (ncu: 6 blocks/SM at 47 % against 10 at 72 %).
+extern "C" __global__ void __launch_bounds__(ew_hyper_up_threads, 10)
+ew_hyper_up_hc8_streams4(const float *__restrict__ lowrank_values,
+                         const int8_t *__restrict__ mix_up,
+                         const __half *__restrict__ mix_up_scales,
+                         const float *__restrict__ normed,
+                         float *__restrict__ mixed,
+                         __nv_bfloat16 *__restrict__ mixed_bf16, int lowrank,
+                         int hidden, int streams) {
+    assert(lowrank > 0);
+    assert(hidden > 0);
+    assert(streams == ew_hyper_up_streams);
+    ew_hyper_up_column_hc8<ew_hyper_up_streams>(
+        lowrank_values, mix_up, mix_up_scales, normed, mixed, lowrank, hidden,
+        mixed_bf16);
 }
 
 extern "C" __global__ void __launch_bounds__(ew_threads)
