@@ -243,8 +243,45 @@ struct Arm {
     long: bool,
 }
 
+/// A fixed-depth MTP-only arm: `k` drafts, no suffix drafter, no adaptive
+/// depth rule — the depth audit's direct measurement of what one window size
+/// earns on a fixture (W21-DRAFTERROOT).
+fn mtp_fixed(k: u32) -> SpeculationConfig {
+    SpeculationConfig {
+        enabled: true,
+        k,
+        adaptive: false,
+        drafter: DrafterChoice::Mtp,
+        suffix_depth: 0,
+        suffix_min_match: 3,
+    }
+}
+
+/// The fixed-depth arms `mtp1`..`mtp4`, appended to the table only when
+/// `INFERNO_FIXTURE_DEPTH_SWEEP=1`: an ordinary window's arm list is unchanged.
+fn depth_sweep_arms() -> Vec<Arm> {
+    if !std::env::var("INFERNO_FIXTURE_DEPTH_SWEEP").is_ok_and(|value| value == "1") {
+        return Vec::new();
+    }
+    [1u32, 2, 3, 4]
+        .into_iter()
+        .map(|k| Arm {
+            label: match k {
+                1 => "mtp1",
+                2 => "mtp2",
+                3 => "mtp3",
+                _ => "mtp4",
+            },
+            speculation: mtp_fixed(k),
+            sampled_spec: true,
+            raw: false,
+            long: false,
+        })
+        .collect()
+}
+
 fn arms() -> Vec<Arm> {
-    vec![
+    let mut table = vec![
         Arm {
             label: "off/raw",
             speculation: SpeculationConfig::default(),
@@ -280,7 +317,9 @@ fn arms() -> Vec<Arm> {
             raw: false,
             long: true,
         },
-    ]
+    ];
+    table.extend(depth_sweep_arms());
+    table
 }
 
 /// The arms this window runs: `INFERNO_FIXTURE_ARMS` is a comma-separated list
