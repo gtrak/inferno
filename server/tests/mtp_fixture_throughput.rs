@@ -185,8 +185,9 @@ fn read_ids(directory: &Path, file: &str) -> Vec<u32> {
     ids
 }
 
-/// The production drafter config: the suffix drafter with its corroboration
-/// gate, else the module at its adaptive depth (up to `k`).
+/// The production drafter config: the suffix drafter priced as a whole window
+/// against the module, else the module's chain at the window the policy picks
+/// from its stated chances (up to `k` drafts).
 fn auto() -> SpeculationConfig {
     SpeculationConfig {
         enabled: true,
@@ -198,7 +199,8 @@ fn auto() -> SpeculationConfig {
     }
 }
 
-/// The depth-2 reference: the module at `k = 2` adaptive.
+/// The depth-2 reference: the module alone, its chain capped at two drafts and
+/// the window the policy picks under that cap.
 fn adaptive() -> SpeculationConfig {
     SpeculationConfig {
         enabled: true,
@@ -210,11 +212,11 @@ fn adaptive() -> SpeculationConfig {
     }
 }
 
-/// The MTP window at basalt's `--spec 8` with **no suffix drafter** and a
-/// fixed depth (W21-MTPWINDOW): the measurement arm for the draft head's own
-/// per-position acceptance `p1..p8` and for the cost of a `k = 8` chain. The
-/// suffix is off (`suffix_depth 0`), so every round runs the module and every
-/// position is reached without a drafter selection between them.
+/// The module alone with **no suffix drafter**, its chain capped at eight drafts
+/// (W21-MTPWINDOW's arm; since W21-DRAFTV2 the window inside that cap is the
+/// policy's argmax, not a fixed depth). The suffix is off (`suffix_depth 0`), so
+/// every round runs the module and the head's own per-position acceptance is
+/// read without a drafter selection between them.
 fn mtp_window() -> SpeculationConfig {
     SpeculationConfig {
         enabled: true,
