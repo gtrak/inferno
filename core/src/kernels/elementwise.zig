@@ -64,6 +64,10 @@ const name_hyper_mma_single_fused_pf_bf16 =
     "ew_hyper_mma_single_fused_pf_bf16";
 const name_hyper_norm_bf16 = "ew_hyper_norm_bf16";
 const name_hyper_down_bf16 = "ew_hyper_down_bf16";
+/// The one-token decode split's `norm` and `down` phases in one launch
+/// (`ew_hyper_down_norm_bf16`, `ew_hyper_down_norm_hc8`).
+const name_hyper_down_norm_bf16 = "ew_hyper_down_norm_bf16";
+const name_hyper_down_norm_hc8 = "ew_hyper_down_norm_hc8";
 const name_hyper_up_bf16 = "ew_hyper_up_bf16";
 const name_hyper_up_bf16_streams4 = "ew_hyper_up_bf16_streams4";
 const name_hyper_norm_bf16_rows = "ew_hyper_norm_bf16_rows";
@@ -444,6 +448,10 @@ pub const Kernels = struct {
     hyper_mma_single_fused_pf_bf16: kernel.Function,
     hyper_norm_bf16: kernel.Function,
     hyper_down_bf16: kernel.Function,
+    /// The fused `norm` + `down` launch of the one-token decode split, one
+    /// entry per matrix format (`hyperDownNormOwns`).
+    hyper_down_norm_bf16: kernel.Function,
+    hyper_down_norm_hc8: kernel.Function,
     hyper_up_bf16: kernel.Function,
     /// The same one-token `up` launch bound to the four-stream shape, which is
     /// the checkpoint's `hc_count` (`hyper_up_streams`).
@@ -527,6 +535,8 @@ pub const Kernels = struct {
             .hyper_mma_single_fused_pf_bf16 = entry.hyper_mma_single_fused_pf_bf16,
             .hyper_norm_bf16 = entry.hyper_norm_bf16,
             .hyper_down_bf16 = entry.hyper_down_bf16,
+            .hyper_down_norm_bf16 = entry.hyper_down_norm_bf16,
+            .hyper_down_norm_hc8 = entry.hyper_down_norm_hc8,
             .hyper_up_bf16 = entry.hyper_up_bf16,
             .hyper_up_bf16_streams4 = entry.hyper_up_bf16_streams4,
             .hyper_up_hc8_streams4 = entry.hyper_up_hc8_streams4,
@@ -556,6 +566,15 @@ pub const Kernels = struct {
             .argmax_pairs = entry.argmax_pairs,
             .sampler = entry.sampler,
         };
+        // The fused `norm` + `down` launch keeps the block's own copy of the
+        // normalised stream and one staging tile a warp in shared (77,984 B at
+        // the production shape), so both its entries are opted in at load.
+        try kernels.hyper_down_norm_bf16.setDynamicSharedBytes(
+            maxHyperDownNormSharedBytes(),
+        );
+        try kernels.hyper_down_norm_hc8.setDynamicSharedBytes(
+            maxHyperDownNormSharedBytes(),
+        );
         try kernels.hyper_mix.setDynamicSharedBytes(maxHyperSharedBytes());
         try kernels.hyper_mix_bf16.setDynamicSharedBytes(maxHyperSharedBytes());
         try kernels.hyper_mix_bf16_tiled.setDynamicSharedBytes(
@@ -620,6 +639,8 @@ const EntryPoints = struct {
     hyper_mma_single_fused_pf_bf16: kernel.Function,
     hyper_norm_bf16: kernel.Function,
     hyper_down_bf16: kernel.Function,
+    hyper_down_norm_bf16: kernel.Function,
+    hyper_down_norm_hc8: kernel.Function,
     hyper_up_bf16: kernel.Function,
     hyper_up_bf16_streams4: kernel.Function,
     hyper_up_hc8_streams4: kernel.Function,
@@ -682,6 +703,12 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         ),
         .hyper_norm_bf16 = try module.function(name_hyper_norm_bf16),
         .hyper_down_bf16 = try module.function(name_hyper_down_bf16),
+        .hyper_down_norm_bf16 = try module.function(
+            name_hyper_down_norm_bf16,
+        ),
+        .hyper_down_norm_hc8 = try module.function(
+            name_hyper_down_norm_hc8,
+        ),
         .hyper_up_bf16 = try module.function(name_hyper_up_bf16),
         .hyper_up_bf16_streams4 = try module.function(
             name_hyper_up_bf16_streams4,
@@ -770,6 +797,73 @@ const hyper_chain_tile_floats: u32 = 1024;
 /// multi-branch entry carrying every depth measured 2.8 us a launch slower at
 /// three rows than the same body as its own entry.
 const hyper_down_rows_per_warp: u32 = 3;
+
+/// Warps one fused `norm` + `down` block carries: `ew_hyper_down_norm_warps`
+/// in `elementwise.cu`. Nine at the production shape is the 324 output rows
+/// (`lowrank + streams`) over the 36 SMs, one row a warp — the grid the split's
+/// `down` launch lands.
+const hyper_down_norm_warps: u32 = 9;
+
+/// Threads of one fused `norm` + `down` block.
+const hyper_down_norm_threads: u32 = hyper_down_norm_warps * hyper_warp;
+
+/// Streams the fused entry is bound to (`ew_hyper_down_norm_streams`), the
+/// checkpoint's `hc_count`: its per-stream scale array is unrolled for this.
+const hyper_down_norm_streams: u32 = 4;
+
+/// Floats one stream's reduction scratch takes in the fused block
+/// (`ew_hyper_down_norm_scratch`): the eight warp sums, the total and the
+/// scale.
+const hyper_down_norm_scratch: u32 = 10;
+
+/// Bytes of dynamic shared memory one fused `norm` + `down` block needs at
+/// `hyper` contracted elements: the block's own copy of the normalised stream
+/// (`hyper` f32), one `hyper_chain_tile_floats` staging tile per warp, and the
+/// per-stream reduction scratch. 77,984 B at the production shape (10,240
+/// streams elements, nine warps), which is opted in at load.
+fn hyperDownNormSharedBytes(hyper: u32) u32 {
+    assert(hyper > 0);
+    assert(hyper_down_norm_warps > 0);
+
+    const floats = hyper +
+        hyper_down_norm_warps * hyper_chain_tile_floats +
+        hyper_down_norm_streams * hyper_down_norm_scratch;
+    const bytes = floats * @sizeOf(f32);
+    assert(bytes <= dynamic_shared_bytes_max);
+    return bytes;
+}
+
+/// Widest stream the fused entry is opted in for: the production shape's
+/// `hc_count * hidden_size` = 4 x 2560. A wider one keeps the three-launch
+/// split rather than asking for shared memory the load never raised.
+const hyper_down_norm_hyper_max: u32 = hyper_down_norm_streams * 2560;
+
+/// The fused entry's shared memory at the widest shape it owns.
+fn maxHyperDownNormSharedBytes() u32 {
+    assert(hyper_down_norm_streams > 0);
+
+    const bytes = hyperDownNormSharedBytes(hyper_down_norm_hyper_max);
+    assert(bytes <= dynamic_shared_bytes_max);
+    return bytes;
+}
+
+/// Whether the fused `norm` + `down` launch owns `shape` and `tensors`.
+///
+/// The entry is bound to the checkpoint's four streams (its scale array is
+/// unrolled for them) and to the one-token decode form; every other shape and
+/// the f32 fixture keep the three-launch split. The shared memory the block
+/// asks for is bounded by the opt-in the load already raised.
+fn hyperDownNormOwns(shape: HyperShape, tensors: HyperTensors) bool {
+    shape.check();
+    tensors.check();
+
+    if (shape.tokens != 1) return false;
+    if (shape.streams != hyper_down_norm_streams) return false;
+    if (shape.hyper() > hyper_down_norm_hyper_max) return false;
+    if (tensors.mix_down_weights == .f32) return false;
+    return hyperDownNormSharedBytes(shape.hyper()) <=
+        dynamic_shared_bytes_max;
+}
 
 /// Bytes of dynamic shared memory one `ew_hyper_down_bf16` block needs: the
 /// block is one warp, so it stages one tile — a 10240-wide row is all tiles.
@@ -2256,8 +2350,20 @@ pub fn launchHyperMixDecode(
     assert(tensors.mix_down_weights != .f32);
     assert(tensors.mix_up_weights != .f32);
 
-    try launchHyperNormPhase(kernels, stream, tensors, shape, epsilon, scratch);
-    try launchHyperDownPhase(kernels, stream, tensors, shape, scratch);
+    if (hyperDownNormOwns(shape, tensors)) {
+        try launchHyperDownNormPhase(
+            kernels,
+            stream,
+            tensors,
+            shape,
+            epsilon,
+            scratch,
+        );
+    } else {
+        assert(shape.tokens == 1);
+        try launchHyperNormPhase(kernels, stream, tensors, shape, epsilon, scratch);
+        try launchHyperDownPhase(kernels, stream, tensors, shape, scratch);
+    }
     try launchHyperUpPhase(kernels, stream, tensors, shape, scratch);
 }
 
@@ -2351,6 +2457,107 @@ fn launchHyperNormPhase(
         stream,
         parameters[0..],
     );
+}
+
+/// The fused `norm` + `down` launch of the one-token decode split
+/// (`ew_hyper_down_norm_bf16` / `ew_hyper_down_norm_hc8`).
+///
+/// It is the same arithmetic as `launchHyperNormPhase` followed by
+/// `launchHyperDownPhase` — the four stream scales come from the norm block's
+/// own 256-thread partial loop and tree, and every `down` row is the same
+/// `ew_chain_dot_*` over the same offsets — with the block's copy of the
+/// normalised stream in shared instead of a second launch's global write and
+/// 324 warps' worth of L2 re-reads. The caller's `scratch.normed` is still
+/// filled (block 0 writes it), because `launchHyperUpPhase` reads it.
+fn launchHyperDownNormPhase(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    tensors: HyperTensors,
+    shape: HyperShape,
+    epsilon: f32,
+    scratch: HyperScratch,
+) kernel.KernelError!void {
+    tensors.check();
+    shape.check();
+    scratch.check();
+    assert(hyperDownNormOwns(shape, tensors));
+
+    const inject_rows: u32 = if (tensors.inject_weight != 0) shape.streams else 0;
+    const rows = shape.lowrank + inject_rows;
+    assert(rows > 0);
+    const blocks = (rows + hyper_down_norm_warps - 1) / hyper_down_norm_warps;
+    assert(blocks > 0);
+
+    const shared = hyperDownNormSharedBytes(shape.hyper());
+    assert(shared <= maxHyperDownNormSharedBytes());
+    var input = tensors.input;
+    var norm_weight = tensors.norm_weight;
+    var inject_weight = tensors.inject_weight;
+    var normed = scratch.normed;
+    var lowrank_values = scratch.lowrank;
+    var injection = tensors.injection;
+    var hidden: i32 = @intCast(shape.hidden);
+    var streams: i32 = @intCast(shape.streams);
+    var lowrank: i32 = @intCast(shape.lowrank);
+    var variance_epsilon = epsilon;
+
+    switch (tensors.mix_down_weights) {
+        .bf16 => {
+            assert(tensors.mix_down_scales == 0);
+            var mix_down = tensors.mix_down;
+            var parameters = [_]?*anyopaque{
+                @ptrCast(&input),
+                @ptrCast(&norm_weight),
+                @ptrCast(&mix_down),
+                @ptrCast(&inject_weight),
+                @ptrCast(&normed),
+                @ptrCast(&lowrank_values),
+                @ptrCast(&injection),
+                @ptrCast(&hidden),
+                @ptrCast(&streams),
+                @ptrCast(&lowrank),
+                @ptrCast(&variance_epsilon),
+            };
+            assert(parameters.len == 11);
+            try kernels.hyper_down_norm_bf16.launch(
+                .{ blocks, 1, 1 },
+                .{ hyper_down_norm_threads, 1, 1 },
+                shared,
+                stream,
+                parameters[0..],
+            );
+        },
+        .hc8 => {
+            assert(tensors.mix_down_scales != 0);
+            assert(shape.hyper() % hyper_hc8_block == 0);
+            var mix_down = tensors.mix_down;
+            var mix_down_scales = tensors.mix_down_scales;
+            var parameters = [_]?*anyopaque{
+                @ptrCast(&input),
+                @ptrCast(&norm_weight),
+                @ptrCast(&mix_down),
+                @ptrCast(&mix_down_scales),
+                @ptrCast(&inject_weight),
+                @ptrCast(&normed),
+                @ptrCast(&lowrank_values),
+                @ptrCast(&injection),
+                @ptrCast(&hidden),
+                @ptrCast(&streams),
+                @ptrCast(&lowrank),
+                @ptrCast(&variance_epsilon),
+            };
+            assert(parameters.len == 12);
+            try kernels.hyper_down_norm_hc8.launch(
+                .{ blocks, 1, 1 },
+                .{ hyper_down_norm_threads, 1, 1 },
+                shared,
+                stream,
+                parameters[0..],
+            );
+        },
+        // `hyperDownNormOwns` refuses the f32 fixture form.
+        .f32 => unreachable,
+    }
 }
 
 /// The norm phase of a verify's `rows` token rows: `ew_hyper_norm_bf16_rows`,

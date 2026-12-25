@@ -4194,6 +4194,212 @@ ew_hyper_up_hc8(const float *__restrict__ lowrank_values,
 }
 
 // ---------------------------------------------------------------------------
+// The `norm` and `down` phases of the one-token decode split in **one launch**
+// (W21-RAWHYPER).
+//
+// What the three-phase split costs at the production shape, measured cold
+// (W21-KERNBENCH, `tools/bench/kernbench/ours_hyper.cu`): `norm` 5.42 us for a
+// 40 KB read — a launch's own cost, since the work is one 256-thread reduction
+// a stream — and `down` 24.14 us over 6.68 MB, where each of the 324 warps
+// re-reads the 40 KB `normed` vector through L2 (13 MB of L2 traffic beside the
+// 6.6 MB weight stream). The norm's output is consumed only by `down` (and by
+// `up`'s combine), so the two phases are one launch here:
+//
+// * the grid is `ceil((lowrank + streams) / 9)` blocks of nine warps — 36
+//   blocks of 288 threads at the production shape, the same 324 warps and the
+//   same nine warps a SM `ew_hyper_down_bf16` lands;
+// * each block runs the four stream reductions itself, over the first 256
+//   threads and through `ew_block_sum`'s tree (`ew_hyper_norm_sum_256`), so
+//   the scale is the separate `norm` launch's scale word for word;
+// * it then writes the normalised stream into its **own shared copy** (40 KB)
+//   — and block 0 writes the caller's `normed` buffer, which is the copy `up`
+//   reads — so the `down` rows of this block read the activation from shared
+//   instead of through L2;
+// * each warp computes one `down` output row with `ew_chain_dot_bf16` /
+//   `ew_chain_dot_hc8` over that shared copy: the same lane mapping, the same
+//   tile order and the same tail, so every word is the split's own.
+//
+// Nine blocks a SM is what `down` was tuned to and the per-block norm is 60 KB
+// of L2 reads a block (2.2 MB over the grid against the 13 MB the split reads).
+static constexpr int ew_hyper_down_norm_warps = 9;
+static constexpr int ew_hyper_down_norm_threads =
+    ew_hyper_down_norm_warps * ew_warp;
+/// Floats a stream's reduction scratch occupies: `ew_block_sum`'s eight warp
+/// sums and its total, plus the scale the block derives from it.
+static constexpr int ew_hyper_down_norm_scratch = 10;
+/// Streams the fused entry is bound to: the checkpoint's `hc_count`, which is
+/// the shape its per-stream scale register array is unrolled for.
+static constexpr int ew_hyper_down_norm_streams = 4;
+
+// `ew_block_sum`'s tree over the fused block's first `ew_threads` threads: the
+// same warp sums, the same eight slots and the same second-level tree, so a
+// stream's total is `ew_hyper_norm_bf16`'s total for that stream exactly. Warps
+// past the eighth hold no partial and still reach both barriers (every thread
+// of the block must).
+__device__ __forceinline__ float ew_hyper_norm_sum_256(float value,
+                                                       float *scratch) {
+    const int lanes_reducing = ew_threads / ew_warp;
+    const int lane = static_cast<int>(threadIdx.x) % ew_warp;
+    const int warp = static_cast<int>(threadIdx.x) / ew_warp;
+    if (warp < lanes_reducing) {
+        value = ew_warp_sum(value);
+        if (lane == 0) {
+            scratch[warp] = value;
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        value = (lane < lanes_reducing) ? scratch[lane] : 0.0f;
+        value = ew_warp_sum(value);
+        if (lane == 0) {
+            scratch[lanes_reducing] = value;
+        }
+    }
+    __syncthreads();
+    return scratch[lanes_reducing];
+}
+
+// One block's work of the fused norm+down launch: the shared layout is
+// `normed` (`hyper` f32), one `ew_chain_tile_floats` staging tile a warp, then
+// `ew_hyper_down_norm_streams` reduction scratch slots.
+template <bool Hc8>
+__device__ __forceinline__ void ew_hyper_down_norm_body(
+    const float *__restrict__ hyper_input,
+    const __nv_bfloat16 *__restrict__ norm_weight,
+    const void *__restrict__ mix_down,
+    const __half *__restrict__ mix_down_scales,
+    const __nv_bfloat16 *__restrict__ inject_weight,
+    float *__restrict__ normed_out, float *__restrict__ lowrank_values,
+    float *__restrict__ injection, int hidden, int streams, int lowrank,
+    float eps, float *shared) {
+    assert(hidden > 0);
+    assert(lowrank > 0);
+    assert(streams == ew_hyper_down_norm_streams);
+    assert(eps > 0.0f);
+    const int hyper = streams * hidden;
+    const int lane = static_cast<int>(threadIdx.x) % ew_warp;
+    const int warp = static_cast<int>(threadIdx.x) / ew_warp;
+    const int warps = static_cast<int>(blockDim.x) / ew_warp;
+    assert(warps == ew_hyper_down_norm_warps);
+    float *normed = shared;
+    float *tiles = shared + hyper;
+    float *scratch = tiles + warps * ew_chain_tile_floats;
+    // The four stream scales, each through the norm launch's own partial loop
+    // (`i = tid` stride `ew_threads`) and its own tree.
+    float scale[ew_hyper_down_norm_streams];
+#pragma unroll
+    for (int s = 0; s < ew_hyper_down_norm_streams; ++s) {
+        const long start = static_cast<long>(s) * hidden;
+        float sum_squares = 0.0f;
+        if (static_cast<int>(threadIdx.x) < ew_threads) {
+            for (int i = static_cast<int>(threadIdx.x); i < hidden;
+                 i += ew_threads) {
+                const float value = hyper_input[start + i];
+                sum_squares += value * value;
+            }
+        }
+        const float total = ew_hyper_norm_sum_256(
+            sum_squares, scratch + s * ew_hyper_down_norm_scratch);
+        const float mean = total / static_cast<float>(hidden);
+        scale[s] = 1.0f / sqrtf(mean + eps);
+    }
+    // The normalised stream: every block builds its own shared copy, and block
+    // 0 also fills the caller's buffer for the `up` phase that follows.
+    const int stride = static_cast<int>(blockDim.x);
+#pragma unroll
+    for (int s = 0; s < ew_hyper_down_norm_streams; ++s) {
+        const long start = static_cast<long>(s) * hidden;
+        for (int i = static_cast<int>(threadIdx.x); i < hidden;
+             i += stride) {
+            const long index = start + i;
+            const float value = hyper_input[index] * scale[s] *
+                                (1.0f + ew_hc_weight(norm_weight[index]));
+            normed[index] = value;
+            if (blockIdx.x == 0) {
+                normed_out[index] = value;
+            }
+        }
+    }
+    __syncthreads();
+    // One `down` output row a warp, the split's own grid order: the `lowrank`
+    // silu rows first, then one injection row per stream.
+    const float divisor = static_cast<float>(streams);
+    const int row = static_cast<int>(blockIdx.x) * warps + warp;
+    float *tile = tiles + warp * ew_chain_tile_floats;
+    if (row < lowrank) {
+        float sum;
+        if constexpr (Hc8) {
+            assert(mix_down_scales != nullptr);
+            assert(hyper % hyper_hc8_block == 0);
+            const int8_t *codes = static_cast<const int8_t *>(mix_down);
+            const int blocks = hyper / hyper_hc8_block;
+            sum = ew_chain_dot_hc8(
+                normed, codes + static_cast<long>(row) * hyper,
+                mix_down_scales + static_cast<long>(row) * blocks, tile, hyper);
+        } else {
+            assert(mix_down_scales == nullptr);
+            const __nv_bfloat16 *weights =
+                static_cast<const __nv_bfloat16 *>(mix_down);
+            sum = ew_chain_dot_bf16(
+                normed, weights + static_cast<long>(row) * hyper, tile, hyper);
+        }
+        sum = ew_warp_sum(sum);
+        if (lane == 0) {
+            lowrank_values[row] = ew_activate(sum / divisor, activation_silu);
+        }
+        return;
+    }
+    const int stream = row - lowrank;
+    if (stream < streams && inject_weight != nullptr) {
+        assert(injection != nullptr);
+        float sum = ew_chain_dot_bf16(
+            normed, inject_weight + static_cast<long>(stream) * hyper, tile,
+            hyper);
+        sum = ew_warp_sum(sum);
+        if (lane == 0) {
+            injection[stream] = 2.0f * ew_sigmoid(sum / divisor);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(ew_hyper_down_norm_threads, 1)
+ew_hyper_down_norm_bf16(const float *__restrict__ hyper_input,
+                         const __nv_bfloat16 *__restrict__ norm_weight,
+                         const __nv_bfloat16 *__restrict__ mix_down,
+                         const __nv_bfloat16 *__restrict__ inject_weight,
+                         float *__restrict__ normed_out,
+                         float *__restrict__ lowrank_values,
+                         float *__restrict__ injection, int hidden, int streams,
+                         int lowrank, float eps) {
+    extern __shared__ float shared[];
+    assert(mix_down != nullptr);
+    assert(normed_out != nullptr);
+    ew_hyper_down_norm_body<false>(
+        hyper_input, norm_weight, mix_down, nullptr, inject_weight, normed_out,
+        lowrank_values, injection, hidden, streams, lowrank, eps, shared);
+}
+
+extern "C" __global__ void __launch_bounds__(ew_hyper_down_norm_threads, 1)
+ew_hyper_down_norm_hc8(const float *__restrict__ hyper_input,
+                        const __nv_bfloat16 *__restrict__ norm_weight,
+                        const int8_t *__restrict__ mix_down,
+                        const __half *__restrict__ mix_down_scales,
+                        const __nv_bfloat16 *__restrict__ inject_weight,
+                        float *__restrict__ normed_out,
+                        float *__restrict__ lowrank_values,
+                        float *__restrict__ injection, int hidden, int streams,
+                        int lowrank, float eps) {
+    extern __shared__ float shared[];
+    assert(mix_down != nullptr);
+    assert(mix_down_scales != nullptr);
+    assert(normed_out != nullptr);
+    ew_hyper_down_norm_body<true>(
+        hyper_input, norm_weight, mix_down, mix_down_scales, inject_weight,
+        normed_out, lowrank_values, injection, hidden, streams, lowrank, eps,
+        shared);
+}
+
+// ---------------------------------------------------------------------------
 // The **row-batched** decode split of the hyper-connection mix: the three
 // phases above over `rows` token rows of the decode form (a speculative
 // verify's `k + 1` rows, 2..5) in one launch each.
