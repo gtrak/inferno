@@ -54,10 +54,24 @@
 //! in the kernel. The cost is at most one fp16 ulp of the scale, i.e. `2^-11`
 //! of it, against an int8 grid whose step is `1/127`.
 //!
-//! `INFERNO_HYPER_HC8` is the switch and it is **OFF by default**: the shipped
-//! path stays the checkpoint's BF16, byte for byte, and the arm is an arithmetic
-//! change that owes its KLD number (rule 20: the decode path is T=1, the T=66
-//! gate does not reach a decode-only kernel).
+//! `INFERNO_HYPER_HC8` is the switch and its default is **`down`** — the 97
+//! `mix_down` matrices of the 48 layers' two blocks and the final mixer, plus
+//! the draft module's three, which is the arm W21-RAWHYPER measured:
+//!
+//! * **KLD 0.05522** at T=66 100 chunks, 0.00046 inside the 0.05568 bar and
+//!   0.00059 *below* the then-default B-RN 0.05581, with the paired chunk-cluster
+//!   bootstrap CI [−0.00067, +0.00144] including 0, and the rows byte-identical
+//!   to the W19-OPTSET arm of the same name (`.agents/tasks/w21-rawhyper-2026-12-24.md`);
+//! * **raw decode 17.8441 → 17.4616 ms/token** (−0.3825 ms/token, −2.14 %) paired
+//!   over a 64-step burst, and −0.862 / −0.537 ms/token on the fixture `off/raw`
+//!   conv / prose cells;
+//! * the `up` half is *not* claimed: alone it is as fast in wall (−0.3968
+//!   ms/token) but its delta sits outside the bar on the old tree (+0.00039 at
+//!   the old control) and `both` reads 0.05622, 0.00054 outside the bar.
+//!
+//! `INFERNO_HYPER_HC8=off` is the rollback: the shipped path is then the
+//! checkpoint's BF16, byte for byte. An unset variable is the `down` arm above,
+//! and the mode is an arithmetic change that owes its KLD number (rule 20).
 //!
 //! **Where the format is read.** The decode form's two phases
 //! (`ew_hyper_down_hc8`, `ew_hyper_up_hc8` and their row-batched `_rows`
@@ -134,11 +148,14 @@ var draft_override: ?bool = null;
 /// sensitivity, so the cheap half is selected on the measurement, not the
 /// arithmetic.
 pub const Mode = enum {
-    /// The switch is off: all 194 matrices stay the checkpoint's BF16.
+    /// The switch is off: all 194 matrices stay the checkpoint's BF16. The
+    /// rollback (`INFERNO_HYPER_HC8=off`).
     off,
     /// The `down` matrix `[hc_lowrank, hyper]` of both blocks of every layer,
-    /// plus the final mixer's: 97 of 194. Measured +0.00122 at T=66 — outside
-    /// the 0.05568 bar.
+    /// plus the final mixer's: 97 of 194. **The default.** Measured at T=66 on
+    /// the shipped dense default: **0.05522**, 0.00046 inside the 0.05568 bar
+    /// and below the BF16 path's own 0.05581 (W21-RAWHYPER / W19-OPTSET);
+    /// −0.3825 ms/token raw decode.
     down,
     /// The `up` matrix `[hyper, hc_lowrank]` of both blocks of every layer, plus
     /// the final mixer's: 97 of 194, the same 297,984,000 B a token window.
@@ -148,15 +165,15 @@ pub const Mode = enum {
     both,
 };
 
-/// `INFERNO_HYPER_HC8`'s value as a mode. **OFF by default**: absent, empty,
-/// `0` and `off` are off; `down` and `up` select one matrix of each block, and
-/// `1` / `all` / `both` select all 194. **Any other value is a refusal** — a
-/// switch that fell back to off on a typo would be an arm that measured the
-/// control and read as a null result.
+/// `INFERNO_HYPER_HC8`'s value as a mode. **`down` by default** (W21-RAWHYPER:
+/// KLD 0.05522 inside the bar, −0.3825 ms/token raw decode); an explicit empty
+/// value, `0` or `off` is the BF16 rollback, `down` and `up` select one matrix
+/// of each block, and `1` / `all` / `both` select all 194. **Any other value is
+/// a refusal** — a switch that fell back to a default on a typo would be an arm
+/// that measured something else and read as a null result.
 ///
 /// The arm changes the arithmetic of the model's residual mix, so it is a KLD
-/// arm (rule 20), not a build option; the default flip is the orchestrator's
-/// call on its number.
+/// arm (rule 20), not a build option.
 pub fn mode() error{HyperHc8ModeInvalid}!Mode {
     assert(enable_variable.len > 0);
     assert(block_elements > 0);
@@ -972,15 +989,16 @@ pub fn dequantise(converted: Converted, rows: u32, cols: u32, out: []f32) void {
     assert(out.len == @as(usize, rows) * cols);
 }
 
-test "the switch reads as a mode, is off unless asked, and refuses a typo" {
+test "the switch reads as a mode, is down unless asked away, and refuses a typo" {
     setEnabledForTest(null);
     defer setEnabledForTest(null);
 
-    // Absent, empty, `0` and `off` are the shipped BF16 path: a silent flip of
-    // this default fails here rather than in a checkpoint run. `down` and `up`
-    // select one matrix of each block, `1` / `all` / `both` the whole set, and
-    // anything else is a refusal — never a fallback to off.
-    try std.testing.expectEqual(Mode.off, try switchMode(null));
+    // Unset is the shipped arm (`down`, W21-RAWHYPER). An explicit empty value,
+    // `0` or `off` is the BF16 rollback: a silent flip of that default fails
+    // here rather than in a checkpoint run. `down` and `up` select one matrix of
+    // each block, `1` / `all` / `both` the whole set, and anything else is a
+    // refusal — never a fallback to the default.
+    try std.testing.expectEqual(Mode.down, try switchMode(null));
     try std.testing.expectEqual(Mode.off, try switchMode(""));
     try std.testing.expectEqual(Mode.off, try switchMode("0"));
     try std.testing.expectEqual(Mode.off, try switchMode("off"));
@@ -991,7 +1009,7 @@ test "the switch reads as a mode, is off unless asked, and refuses a typo" {
     try std.testing.expectEqual(Mode.both, try switchMode("both"));
     try std.testing.expectError(error.HyperHc8ModeInvalid, switchMode("dn"));
     try std.testing.expectError(error.HyperHc8ModeInvalid, switchMode("yes"));
-    try std.testing.expectEqual(false, try enabled());
+    try std.testing.expectEqual(true, try enabled());
 
     // The whitelist halves follow the mode, and only `both` needs the mirror to
     // hold two matrices.
@@ -1021,7 +1039,7 @@ fn switchMode(text: ?[]const u8) error{HyperHc8ModeInvalid}!Mode {
     assert(enable_variable.len > 0);
     assert(block_elements > 0);
 
-    const value = text orelse return .off;
+    const value = text orelse return .down;
     if (value.len == 0) return .off;
     if (std.mem.eql(u8, value, "0") or std.mem.eql(u8, value, "off")) return .off;
     if (std.mem.eql(u8, value, "down")) return .down;
