@@ -361,8 +361,8 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
                 return Err(RoundError::MtpSeedUnavailable);
             };
             device.seed_draft(at)?;
-            let most = max_drafts + 1;
             let steps = max_drafts.min(portfolio.config().mtp_draft_k);
+            let most = steps + 1;
             let (advance, advance_band) = device.draft_advance(at.last_token)?;
             draft_ns.push(advance);
             band_ns.push(advance_band);
@@ -430,7 +430,7 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
             let accepted = accept_sampled(&proposals, &rows.rows, sampler, &mut emitted)?;
             let verify = settle_round(device, &rows, drafts.len(), accepted, emitted)?;
             let stood = usize::try_from(verify.drafted).expect("a drafted count");
-            let rows_ns = elapsed_ns(started) - chain_ns;
+            let rows_ns = elapsed_ns(started).saturating_sub(chain_ns);
             portfolio.observe_lookup(drafts.len() + 1, stood, matched, rows_ns);
             let mut all_rows = Vec::with_capacity(drafts.len() + 1);
             all_rows.push(pending);
@@ -462,7 +462,7 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
             });
             let verify = settle_round(device, &rows, drafts.len(), accepted, emitted)?;
             let stood = usize::try_from(verify.drafted).expect("a drafted count");
-            let rows_ns = elapsed_ns(started) - chain_ns;
+            let rows_ns = elapsed_ns(started).saturating_sub(chain_ns);
             portfolio.observe_mtp(&chance, drafts.len() + 1, stood, rows_ns, chain_ns);
             let mut all_rows = Vec::with_capacity(drafts.len() + 1);
             all_rows.push(pending);
@@ -514,7 +514,7 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
                 last_token: pending,
                 last_position: device.position() - 1,
             });
-            let rows_ns = elapsed_ns(started) - chain_ns;
+            let rows_ns = elapsed_ns(started).saturating_sub(chain_ns);
             portfolio.observe_plain(rows_ns);
             DraftedRound {
                 kind: DrafterKind::Plain,

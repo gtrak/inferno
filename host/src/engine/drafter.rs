@@ -869,8 +869,8 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
                 return Err(RoundError::MtpSeedUnavailable);
             };
             device.seed_draft(at)?;
-            let most = cap + 1;
             let steps = cap.min(portfolio.config().mtp_draft_k);
+            let most = steps + 1;
             let (advance, advance_band) = device.draft_advance(at.last_token)?;
             draft_ns.push(advance);
             band_ns.push(advance_band);
@@ -909,7 +909,7 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
         Plan::Suffix { matched, drafts } => {
             let verify = device.verify_round(pending, &drafts)?;
             let stood = usize::try_from(verify.drafted).expect("a drafted count");
-            let rows_ns = elapsed_ns(started) - chain_ns;
+            let rows_ns = elapsed_ns(started).saturating_sub(chain_ns);
             portfolio.observe_lookup(drafts.len() + 1, stood, matched, rows_ns);
             let mut rows = Vec::with_capacity(drafts.len() + 1);
             rows.push(pending);
@@ -934,7 +934,7 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
         Plan::Mtp { drafts } => {
             let verify = device.verify_round(pending, &drafts)?;
             let stood = usize::try_from(verify.drafted).expect("a drafted count");
-            let rows_ns = elapsed_ns(started) - chain_ns;
+            let rows_ns = elapsed_ns(started).saturating_sub(chain_ns);
             portfolio.observe_mtp(&chance, drafts.len() + 1, stood, rows_ns, chain_ns);
             let mut rows = Vec::with_capacity(drafts.len() + 1);
             rows.push(pending);
@@ -967,7 +967,7 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
         }
         Plan::Plain => {
             let round = plain_round(device, pending, seed)?;
-            let rows_ns = elapsed_ns(started) - chain_ns;
+            let rows_ns = elapsed_ns(started).saturating_sub(chain_ns);
             portfolio.observe_plain(rows_ns);
             round
         }
