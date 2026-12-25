@@ -3003,3 +3003,46 @@ Also left unattacked: hyper down 0.407 ms (two output rows a warp), shared 0.31,
   Default path untouched (INFERNO_HYPER_HC8 off).
 - Next candidate: evaluate flipping hc8 up (and/or down with the old down body) on the current drafter: does the
   acceptance regression that blocked down persist for up? If up-only keeps acceptance, -0.19 ms raw is free.
+
+## 02:55 (12-25) — W21-RAWHYPER merged (`f1c5665`): hc8 hyper `down` is the default; raw −0.38 ms/token; arm 2 fused-hyper refuted
+
+- **Arm 1 flip**: `INFERNO_HYPER_HC8` unset → `down` (97 mix_down matrices, int8 + fp16 block-32 scales). Paired
+  perfbench 64-step burst 17.8441 → 17.4616 ms/token (−0.3825, −2.14 %); fixture `off/raw` conv 49.05 → 51.22,
+  prose 50.96 → 52.40; `up` alone 17.4473, `both` 17.0707 (raw only; `up` KLD on this tree still owed, `both`
+  0.05622 outside the bar). T=66 100-chunk KLD `down` = **0.05522** (0.00046 inside 0.05568; rows byte-identical
+  to W19's gated arm); rollback `INFERNO_HYPER_HC8=off`.
+- **Arm 2 fused hyper norm+down: refuted** (bit-identical but 32.02 µs vs 24.03 bf16 and 40.45 vs 21.92 hc8): the
+  two-launch split is already 18.18 µs = 370 GB/s = 85 % of roof; each of 36 blocks ran its own reductions (8
+  barriers) at one block/SM. Reverted.
+- **Arm 3 shared gate/up pair: not reached** (already one launch; 40 blocks = 1.1 blocks/SM; prize −0.03…−0.10).
+- **Margin probe**: raw 16-id PROMPT_A top-1 1596→1596 (wait: raw is 279, margin 1.125) and 67-id templated 1596
+  top-1 unchanged, margins 4.500→4.375 — hc8-down perturbation ≤0.375 logit (one bf16 step). Neither position is
+  the served-A flip; the served-A acceptance change (.841→.609) is the branch flip, not a decode-path defect.
+- **Consequence for the assisted path**: the `down` default flips the served-A/conv sampled stream branch; on the
+  new branch acceptance is ~.61 (basalt's conv accept is .637) — report both streams, not as a drafter regression.
+
+## 03:05 (12-25) — Operator directive (overnight): beat basalt; rewrite bad implementations, not knob sweeps; three lanes on the lock
+
+- Operator: "be relentless in beating basalt. do not hesitate to rewrite a bad impl instead of hill climbing to
+  nowhere. beat basalt or I will kill the project."
+- Scoreboard gap (same box, same fixtures): ours fixture `auto` conv 54.4 / prose 55.5 / struct 84.3 t/s vs basalt
+  spec-8 **104.52 / 102.72 / 161.05** (their served pack row: 121 / 102 / 203); ours raw fixture conv 51.22 /
+  prose 52.40 vs basalt **60.3–61.3** (16.3–16.6 ms). Our raw short burst 17.46 (57.3 t/s).
+- Round budget (fixture auto, ours): conv 41.42 = verify 31.37 + draft 3.74 + **other 6.31**; prose 35.40 =
+  26.58 + 2.96 + **other 5.86**; struct (greedy) 44.30 = 39.25 + 4.69 + other 0.36. Basalt conv round 25.68 ms,
+  prose 22.32, struct 47.05 (T 7.74).
+- Three named levers, lanes active:
+  1. **W21-DRAFTV2** (slot-16, `lane/w21-draftv2`, continuing): stale-seed/stated-chance diagnosis, fix the
+     served B/structured regression (must recover to trunk 109.15/99.24), struct suffix recovery; merge criteria
+     sent by steer (rebase on f1c5665 first; revert default to the trunk ladder if the rebuild cannot recover).
+  2. **W21-VERIFYTAX** (slot-17, `lane/w21-verifytax`, run `daef6799`): the sampled-path `other` 6.3 ms/round
+     (suspect: host `wide_distribution`/`ranked()` sorts the whole 248,320-vocab row per verified position in
+     `host/src/sampling.rs`; greedy struct has other 0.36), the verify ~1.8 ms/row "other" + context scaling,
+     the 2 ms per MTP draft step. Target conv round ≤30 ms (≥70 t/s), prose ≤26 ms.
+  3. **W21-SUFFIX** (slot-21, `lane/w21-suffix`, run `ad31f4b4`): struct T 3.735 vs basalt 7.74 — rewrite the
+     suffix proposal (basalt's `suffix_drafter.cpp` semantics: trigram+8-gram keys, WAYS newest, continuation
+     may overlap `cur`) device-free via `structprobe`; owns `host/src/engine/suffix.rs` only; policy integration
+     (bucket priors, window pricing) handed to the orchestrator. Target struct T ≥6 (≥110–120 t/s).
+- Not yet scheduled: hc8 `up` KLD pair (80 min lock, raw −0.39 ms; also flips streams — decide after spec wins);
+  shared gate/up pair split-K (−0.03…−0.10). Graph/PDL closed (ceiling 0.14–0.27). Residency/tier closed by
+  operator. `real_layers:1373` remains the documented pre-existing red.
