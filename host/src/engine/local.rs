@@ -2451,6 +2451,7 @@ fn run_open_sequence(
                     emitted = ?round.emitted,
                     drafted = round.verify.as_ref().map(|verify| verify.drafted),
                     matched = round.matched,
+                    chance = ?round.chance,
                     "spec round"
                 );
                 inner.stats.speculation.record(&round);
@@ -4430,6 +4431,7 @@ mod tests {
                 all_finite: true,
             }),
             mtp: None,
+            chance: Vec::new(),
             step_ns: 0,
             all_finite: true,
             diag: Default::default(),
@@ -4442,6 +4444,7 @@ mod tests {
             matched: 0,
             verify: None,
             mtp: None,
+            chance: Vec::new(),
             step_ns: 500_000,
             all_finite: true,
             diag: Default::default(),
@@ -4521,6 +4524,7 @@ mod tests {
                 all_finite: true,
             }),
             mtp: None,
+            chance: Vec::new(),
             step_ns: 0,
             all_finite: true,
             diag: Default::default(),

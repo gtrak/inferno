@@ -448,6 +448,7 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
                 all_finite: verify.all_finite,
                 verify: Some(verify),
                 mtp: None,
+                chance: Vec::new(),
                 step_ns: 0,
                 diag,
             }
@@ -490,6 +491,7 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
                 all_finite: verify.all_finite,
                 verify: Some(verify),
                 mtp: Some(round),
+                chance,
                 step_ns: 0,
                 diag,
             }
@@ -524,6 +526,7 @@ pub fn run_sampled_round<D: SampledDevice + ?Sized>(
                 all_finite: verify.all_finite,
                 verify: None,
                 mtp: None,
+                chance: Vec::new(),
                 step_ns: rows.verify_ns,
                 diag,
             }

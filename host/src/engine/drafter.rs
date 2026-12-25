@@ -669,6 +669,11 @@ pub struct DraftedRound {
     pub verify: Option<RoundOutcome>,
     /// The draft module's record, when the MTP drafter proposed.
     pub mtp: Option<MtpRound>,
+    /// The stated chance of each draft the module's chain made this round, in
+    /// order (`0.0`..`1.0`): what the window policy priced and what an
+    /// observation attributes the round's acceptance to. Empty for a suffix or
+    /// plain round.
+    pub chance: Vec<f32>,
     /// Wall of the single-token forward, when the round was plain.
     pub step_ns: u64,
     /// True when every layer stayed finite through the round's forward(s).
@@ -767,6 +772,7 @@ fn plain_round<D: RoundDevice + ?Sized>(
         all_finite: outcome.all_finite,
         verify: None,
         mtp: None,
+        chance: Vec::new(),
         step_ns: outcome.verify_ns,
         diag: DraftDiag::default(),
     })
@@ -927,6 +933,7 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
                 all_finite: verify.all_finite,
                 verify: Some(verify),
                 mtp: None,
+                chance: Vec::new(),
                 step_ns: 0,
                 diag,
             }
@@ -961,6 +968,7 @@ pub fn run_drafted_round_budget<D: RoundDevice + ?Sized>(
                 all_finite: verify.all_finite,
                 verify: Some(verify),
                 mtp: Some(round),
+                chance,
                 step_ns: 0,
                 diag,
             }
